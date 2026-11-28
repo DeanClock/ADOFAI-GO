@@ -6,7 +6,7 @@ import stat
 import time
 import zipfile
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, BinaryIO
 from urllib.parse import urlparse
 
 import requests
@@ -269,16 +269,19 @@ class LevelLookup:
                     first = piece
                     break
             suffix = _download_suffix(response, first)
-            target = build_level_path(
+            candidate = build_level_path(
                 dest,
                 level,
                 filename_template,
                 organize=organize,
                 package_suffix=suffix,
             )
+            # 候选路径可能已被另一下载占用；独占创建成功后才拥有清理权限。
+            target, handle = _reserve_download_file(candidate)
             total = 0
             last_report = 0.0
-            with open(target, "wb") as handle:
+            with handle:
+                _raise_if_cancelled(cancel_event)
                 if first:
                     total += len(first)
                     handle.write(first)
@@ -329,17 +332,16 @@ class LevelLookup:
             if callable(stage):
                 stage("done")
             return target
-        except LookupError:
-            try:
-                if not completed and target is not None and target.exists():
-                    target.unlink()
-            except OSError:
-                pass
-            raise
         except requests.RequestException as exc:
             raise LookupError(f"下载失败：{exc}") from exc
         except OSError as exc:
             raise LookupError(f"无法写入谱面文件：{exc}") from exc
+        finally:
+            if not completed and target is not None:
+                try:
+                    target.unlink()
+                except OSError:
+                    pass
 
 
 def _looks_like_chart(value: Any) -> bool:
@@ -421,6 +423,18 @@ def _unique_path(path: Path) -> Path:
         if not candidate.exists():
             return candidate
         counter += 1
+
+
+def _reserve_download_file(path: Path) -> tuple[Path, BinaryIO]:
+    """原子占用文件名，并保留同一写入句柄，避免检查后重开造成覆盖。"""
+    candidate = path
+    counter = 1
+    while True:
+        try:
+            return candidate, candidate.open("xb")
+        except FileExistsError:
+            candidate = path.with_name(f"{path.stem}-{counter}{path.suffix}")
+            counter += 1
 
 
 def build_level_path(

@@ -3446,6 +3446,123 @@ def test_chart_library_collection_filter_and_empty_collection_names():
     app.processEvents()
 
 
+def test_bind_save_conflict_rebases_detail_and_reenables_retry(tmp_path, monkeypatch):
+    from adofai_publisher.level_library import LevelLibraryDB
+
+    monkeypatch.setenv("ADOFAI_TUF_HOME", str(tmp_path))
+    monkeypatch.setenv("ADOFAI_NO_AUTOLOGIN", "1")
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(Settings(tmp_path / "settings.json"))
+    chart = tmp_path / "levels" / "Incoming" / "Song" / "level.adofai"
+    chart.parent.mkdir(parents=True)
+    chart.write_text("{}", encoding="utf-8")
+    entry = window.library_db.upsert(LevelInfo(song="Local Song"), chart,
+                                     {"source": "scan", "folder": str(chart.parent)})
+    window.library_db.save()
+    item = ChartItem(LevelInfo.from_dict(entry), source="local", entry=dict(entry), downloaded=True)
+    dialog = ChartDetailDialog(item, {}, [], window)
+    level = LevelInfo(tuf_id=54321, song="TUF Song", dl_link="https://example.invalid/chart")
+    dialog.set_bind_results([level])
+    dialog.bind_button.setEnabled(False)
+    concurrent = LevelLibraryDB(window.library_db.path)
+    original_save = window._save_library
+
+    def concurrent_edit_then_save():
+        latest = concurrent.get(entry["key"])
+        latest["review_note"] = "Preserve note"
+        concurrent.save()
+        return original_save()
+
+    monkeypatch.setattr(window, "_save_library", concurrent_edit_then_save)
+    window._apply_bind(dialog, item, level)
+    assert dialog.bind_button.isEnabled()
+    assert "并发修改冲突" in dialog.bind_status.text()
+    assert item.entry["review_note"] == "Preserve note"
+    assert item.entry["key"] == entry["key"]
+    dialog.close()
+    window.close()
+    app.processEvents()
+
+
+def test_bind_with_moved_key_closes_stale_detail_before_callback(tmp_path, monkeypatch):
+    _assert_bind_moved_detail(tmp_path, monkeypatch, before_callback=True)
+
+
+def test_bind_with_moved_key_closes_stale_detail_during_save(tmp_path, monkeypatch):
+    _assert_bind_moved_detail(tmp_path, monkeypatch, before_callback=False)
+
+
+def test_bind_with_stable_tuf_key_and_changed_path_closes_detail(tmp_path, monkeypatch):
+    _assert_bind_moved_detail(tmp_path, monkeypatch, before_callback=False, tuf_id=54321)
+
+
+def _assert_bind_moved_detail(tmp_path, monkeypatch, *, before_callback, tuf_id=None):
+    from adofai_publisher.level_library import LevelLibraryDB
+
+    monkeypatch.setenv("ADOFAI_TUF_HOME", str(tmp_path))
+    monkeypatch.setenv("ADOFAI_NO_AUTOLOGIN", "1")
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(Settings(tmp_path / "settings.json"))
+    source = tmp_path / "levels" / "Incoming" / "Song"
+    source.mkdir(parents=True)
+    chart = source / "level.adofai"
+    chart.write_text("{}", encoding="utf-8")
+    entry = window.library_db.upsert(LevelInfo(song="Local Song", tuf_id=tuf_id), chart,
+                                     {"source": "scan", "folder": str(source)})
+    window.library_db.save()
+    key = entry["key"]
+    item = ChartItem(LevelInfo.from_dict(entry), source="local", entry=dict(entry), downloaded=True)
+    dialog = ChartDetailDialog(item, {}, [], window)
+    level = LevelInfo(tuf_id=54321, song="TUF Song", dl_link="https://example.invalid/chart")
+    if tuf_id is None:
+        dialog.set_bind_results([level])
+        dialog.bind_button.setEnabled(False)
+    # Numbered details have fill/unbind controls, not bind controls. Exercise
+    # the late callback directly so a stable key cannot hide a changed path.
+    dialog.show()
+    app.processEvents()
+    concurrent = LevelLibraryDB(window.library_db.path)
+    target = tmp_path / "levels" / "Moved Song"
+
+    def move():
+        source.rename(target)
+        new = concurrent.move_entry(key, target, target / chart.name)
+        concurrent.save()
+        if tuf_id is None:
+            assert new["key"] != key
+        else:
+            assert new["key"] == key
+        assert new["path"] == str(target / chart.name)
+
+    if before_callback:
+        move()
+        # Worker completion refreshed the window DB while lookup was pending.
+        window.library_db.load()
+    else:
+        save = window._save_library
+
+        def moved_then_save():
+            move()
+            return save()
+
+        monkeypatch.setattr(window, "_save_library", moved_then_save)
+    window._apply_bind(dialog, item, level)
+    assert not dialog.isVisible()
+    assert item.entry is None
+    latest = LevelLibraryDB(window.library_db.path)
+    moved = latest.find_by_folder(target)
+    assert moved is not None and moved[1]["tuf_id"] == tuf_id
+    assert moved[1]["path"] == str(target / chart.name)
+    assert moved[1]["song"] == "Local Song"
+    if tuf_id is None:
+        assert latest.get(key) is None
+    else:
+        assert latest.get(key) == moved[1]
+    dialog.close()
+    window.close()
+    app.processEvents()
+
+
 def test_chart_detail_emits_collection_assignment():
     app = QApplication.instance() or QApplication([])
     entry = LevelInfo(song="Local Song", difficulty="P10").to_dict()

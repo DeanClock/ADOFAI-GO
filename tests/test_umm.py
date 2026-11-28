@@ -844,6 +844,7 @@ def _make_update_zip_bytes() -> bytes:
         zf.writestr("UnityModManager.exe", b"exe")
         zf.writestr("UnityModManager.dll", b"dll")
         zf.writestr("0Harmony.dll", b"harmony")
+        zf.writestr("winhttp_x64.dll", b"proxy")
     return buffer.getvalue()
 
 

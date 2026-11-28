@@ -1169,7 +1169,8 @@ class MainWindow(QMainWindow):
                 "parse_error": payload.get("parse_error"),
             },
         )
-        self.library_db.save()
+        if not self._save_library():
+            return
         size = int(entry.get("size") or 0)
         if not size and path:
             try:
@@ -1448,7 +1449,8 @@ class MainWindow(QMainWindow):
                 **local,
             },
         )
-        self.library_db.save()
+        if not self._save_library():
+            return
         self._refresh_library()
         dialog.set_status(
             f"已加入本地谱面库：{entry.get('song') or path.name}"
@@ -1519,7 +1521,8 @@ class MainWindow(QMainWindow):
                 f"合集更新失败：{exc}",
             )
             return
-        self.library_db.save()
+        if not self._save_library():
+            return
         self._refresh_library()
         collection = str(entry.get("collection") or "")
         message = (
@@ -1544,7 +1547,8 @@ class MainWindow(QMainWindow):
             except ValueError as exc:
                 dialog.set_status(str(exc))
                 return
-            self.library_db.save()
+            if not self._save_library():
+                return
             refresh(f"已新建合集「{created}」。")
 
         def rename(old: str, new: str) -> None:
@@ -1553,7 +1557,8 @@ class MainWindow(QMainWindow):
             except ValueError as exc:
                 dialog.set_status(str(exc))
                 return
-            self.library_db.save()
+            if not self._save_library():
+                return
             refresh(f"已改名「{old}」→「{new}」，更新 {changed} 条谱面。")
 
         def dissolve(name: str) -> None:
@@ -1562,7 +1567,8 @@ class MainWindow(QMainWindow):
             except ValueError as exc:
                 dialog.set_status(str(exc))
                 return
-            self.library_db.save()
+            if not self._save_library():
+                return
             refresh(f"已解散「{name}」，{changed} 条谱面回到原分类。")
 
         dialog.createRequested.connect(create)
@@ -1893,11 +1899,28 @@ class MainWindow(QMainWindow):
         if not key or not level.tuf_id:
             dialog.reset_bind_action("绑定失败：条目缺少 key 或 TUF 编号")
             return
+        current = self.library_db.get(key)
+        if current is None or current.get("path") != (item.entry or {}).get("path"):
+            item.entry = None
+            dialog.reject()
+            self.toast.show_message("条目已移动或移除，请从谱面库重新打开详情。", "bad", 8000)
+            return
         ok, merged, message = self._bind_entry_to_level(key, level, dialog)
         if not ok:
             dialog.reset_bind_action(message)
             return
-        self.library_db.save()
+        if not self._save_library():
+            current = self.library_db.get(key)
+            if current is not None and current.get("path") == (item.entry or {}).get("path"):
+                dialog.refresh_entry(dict(current))
+                dialog.reset_bind_action("绑定未保存：并发修改冲突或写入失败，已刷新条目，请重试。")
+            else:
+                # A worker may have moved/deleted/rekeyed the chart. Do not leave
+                # the open detail dialog able to bind using its obsolete key.
+                item.entry = None
+                dialog.reject()
+                self.toast.show_message("绑定未保存：条目已移动或移除，请从谱面库重新打开详情。", "bad", 8000)
+            return
         self._refresh_library()
         note = f"，已合并 {merged} 条重复记录" if merged else ""
         self.toast.show_message(f"已绑定 TUF #{level.tuf_id}{note}", "ok")
@@ -1969,7 +1992,8 @@ class MainWindow(QMainWindow):
         ) != QMessageBox.StandardButton.Yes:
             return
         self.library_db.unbind_tuf(key)
-        self.library_db.save()
+        if not self._save_library():
+            return
         self._refresh_library()
         self.toast.show_message("已解除 TUF 绑定", "ok")
         dialog.accept()
@@ -1992,7 +2016,8 @@ class MainWindow(QMainWindow):
         except (KeyError, OSError, ValueError) as exc:
             dialog.set_variant_error(f"切换失败：{exc}")
             return
-        self.library_db.save()
+        if not self._save_library():
+            return
         self._refresh_library()
         item.entry = entry
         level = LevelInfo.from_dict(entry)
@@ -2058,7 +2083,8 @@ class MainWindow(QMainWindow):
         except (KeyError, OSError) as exc:
             dialog.set_tuf_fill_status(f"补齐失败：{exc}", error=True)
             return
-        self.library_db.save()
+        if not self._save_library():
+            return
         self._refresh_library()
         updated = self.library_db.get(key) or {}
         item.entry = updated
@@ -2188,7 +2214,8 @@ class MainWindow(QMainWindow):
             else:
                 skipped += 1
         if bound_keys:
-            self.library_db.save()
+            if not self._save_library():
+                return
             self._refresh_library()
         self.toast.show_message(
             f"批量绑定完成：成功 {len(bound_keys)} 条，未绑定 {skipped} 条",
@@ -2237,6 +2264,17 @@ class MainWindow(QMainWindow):
             self.toast.show_message(str(exc), "bad", 6000)
             return
         self.toast.show_message(f"已启动 ADOFAI：{exe.name}", "ok")
+
+    def _save_library(self) -> bool:
+        try:
+            self.library_db.save()
+        except (OSError, ValueError) as exc:
+            # 同条目并发修改明确失败，刷新旧 UI 快照后由用户重试。
+            self.library_db.load()
+            self._refresh_library()
+            self.toast.show_message(f"谱面库未保存：{exc}", "bad", 8000)
+            return False
+        return True
 
     def _refresh_library(self) -> None:
         self.library.set_collection_names(
@@ -2385,7 +2423,8 @@ class MainWindow(QMainWindow):
         if not removed:
             self.toast.show_message("没有失效条目", "ok")
             return
-        self.library_db.save()
+        if not self._save_library():
+            return
         self._refresh_library()
         self.toast.show_message(f"已清理 {len(removed)} 个失效条目", "ok")
 
@@ -2408,7 +2447,8 @@ class MainWindow(QMainWindow):
         ) != QMessageBox.StandardButton.Yes:
             return
         self.library_db.delete(key, delete_file=False)
-        self.library_db.save()
+        if not self._save_library():
+            return
         self._refresh_library()
 
     def _delete_library_entries(self, keys: list[str]) -> None:
@@ -2432,7 +2472,8 @@ class MainWindow(QMainWindow):
         )
         if not removed:
             return
-        self.library_db.save()
+        if not self._save_library():
+            return
         self._refresh_library()
         self.toast.show_message(
             f"已从谱面库移除 {removed} 个谱面，本地文件未删除",

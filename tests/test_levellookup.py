@@ -1,4 +1,12 @@
-from adofai_publisher.levellookup import LevelLookup
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+import requests
+
+from adofai_publisher import levellookup
+from adofai_publisher.levellookup import DownloadCancelled, LevelLookup
 from adofai_publisher.models import LevelInfo
 
 
@@ -116,6 +124,285 @@ def test_download_level_keeps_zip_suffix(tmp_path):
 
     assert target == tmp_path / "P" / "P10" / "SUGARPOT" / "SUGARPOT - 3.14 (17643).zip"
     assert target.is_file()
+
+
+class _StreamResponse:
+    status_code = 200
+    url = "https://example.test/chart.adofai"
+    headers = {}
+
+    def __init__(self, chunks):
+        self.chunks = chunks
+
+    def iter_content(self, chunk_size=65536):
+        yield from self.chunks
+
+
+def _download_lookup(chunks):
+    lookup = LevelLookup()
+    lookup.session = _ChartSession(_StreamResponse(chunks))
+    return lookup
+
+
+def _same_named_level(level_id):
+    return LevelInfo(
+        tuf_id=level_id,
+        song="Same Song",
+        dl_link=f"https://example.test/{level_id}",
+    )
+
+
+def _interleave_same_named_downloads(monkeypatch, tmp_path, cancel_second=False):
+    """两任务先取到相同候选路径，再让第二任务等第一任务成功后写入。"""
+    build_path = levellookup.build_level_path
+    candidates_ready = threading.Barrier(2)
+    first_finished = threading.Event()
+    candidates = {}
+    payloads = (b'{"chart": 1}', b'{"chart": 2}')
+    cancelled = threading.Event()
+
+    def stale_candidate(dest, level, *args, **kwargs):
+        candidate = build_path(dest, level, *args, **kwargs)
+        candidates[level.tuf_id] = candidate
+        candidates_ready.wait(timeout=10)
+        if level.tuf_id == 2:
+            assert first_finished.wait(timeout=10), "first download did not finish"
+        return candidate
+
+    monkeypatch.setattr(levellookup, "build_level_path", stale_candidate)
+
+    def download(level_id):
+        try:
+            return _download_lookup([payloads[level_id - 1]]).download_level(
+                level_id,
+                tmp_path,
+                "{song}",
+                level=_same_named_level(level_id),
+                organize=False,
+                cancel_event=cancelled if level_id == 2 else None,
+                progress=(
+                    (lambda *_: cancelled.set())
+                    if level_id == 2 and cancel_second else None
+                ),
+            )
+        finally:
+            if level_id == 1:
+                first_finished.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(download, 1)
+        second = pool.submit(download, 2)
+        first_path = first.result(timeout=15)
+        if cancel_second:
+            with pytest.raises(DownloadCancelled):
+                second.result(timeout=15)
+            second_path = None
+        else:
+            second_path = second.result(timeout=15)
+    assert candidates[1] == candidates[2] == tmp_path / "Same Song.adofai"
+    return first_path, second_path, payloads
+
+
+def test_download_same_named_levels_reserve_distinct_paths(tmp_path, monkeypatch):
+    first, second, payloads = _interleave_same_named_downloads(monkeypatch, tmp_path)
+
+    assert first != second
+    assert first.read_bytes() == payloads[0]
+    assert second.read_bytes() == payloads[1]
+    assert set(tmp_path.iterdir()) == {first, second}
+
+
+def test_cancel_same_named_download_keeps_other_success(tmp_path, monkeypatch):
+    first, _second, payloads = _interleave_same_named_downloads(
+        monkeypatch, tmp_path, cancel_second=True
+    )
+
+    assert first.is_file(), "cancelling another task removed the successful download"
+    assert first.read_bytes() == payloads[0]
+    assert list(tmp_path.iterdir()) == [first]
+
+
+def test_download_keeps_preexisting_files_and_uses_next_suffix(tmp_path):
+    existing = tmp_path / "Same Song.adofai"
+    numbered = tmp_path / "Same Song-1.adofai"
+    existing.write_bytes(b"user chart")
+    numbered.write_bytes(b"another user chart")
+    payload = b'{"chart": 3}'
+
+    target = _download_lookup([b"", payload]).download_level(
+        3, tmp_path, "{song}", level=_same_named_level(3), organize=False
+    )
+
+    assert target == tmp_path / "Same Song-2.adofai"
+    assert target.read_bytes() == payload
+    assert existing.read_bytes() == b"user chart"
+    assert numbered.read_bytes() == b"another user chart"
+
+
+def test_download_keeps_file_created_after_candidate_check(tmp_path, monkeypatch):
+    build_path = levellookup.build_level_path
+    existing = tmp_path / "Same Song.adofai"
+
+    def occupied_candidate(*args, **kwargs):
+        candidate = build_path(*args, **kwargs)
+        candidate.write_bytes(b"created by another writer")
+        return candidate
+
+    monkeypatch.setattr(levellookup, "build_level_path", occupied_candidate)
+    payload = b'{"chart": 3}'
+    target = _download_lookup([payload]).download_level(
+        3, tmp_path, "{song}", level=_same_named_level(3), organize=False
+    )
+
+    assert existing.read_bytes() == b"created by another writer"
+    assert target == tmp_path / "Same Song-1.adofai"
+    assert target.read_bytes() == payload
+
+
+@pytest.mark.parametrize(
+    "error, expected_type, message",
+    [
+        (requests.ConnectionError("broken stream"), levellookup.LookupError, "下载失败"),
+        (OSError("broken disk"), levellookup.LookupError, "无法写入"),
+        (RuntimeError("unexpected stream error"), RuntimeError, "unexpected stream"),
+    ],
+)
+def test_download_stream_failure_cleans_only_owned_file(
+    tmp_path, error, expected_type, message
+):
+    existing = tmp_path / "Same Song.adofai"
+    existing.write_bytes(b"user chart")
+
+    def chunks():
+        yield b'{"angleData":'
+        raise error
+
+    with pytest.raises(expected_type, match=message):
+        _download_lookup(chunks()).download_level(
+            3, tmp_path, "{song}", level=_same_named_level(3), organize=False
+        )
+
+    assert list(tmp_path.iterdir()) == [existing]
+    assert existing.read_bytes() == b"user chart"
+
+
+def test_download_write_error_closes_and_cleans_reserved_file(tmp_path, monkeypatch):
+    real_open = Path.open
+    handles = []
+
+    class FailingWriter:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def __enter__(self):
+            self.handle.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.handle.__exit__(*args)
+
+        def write(self, data):
+            self.handle.write(data[:3])
+            raise OSError("disk full")
+
+    def fail_write(path, mode="r", *args, **kwargs):
+        handle = real_open(path, mode, *args, **kwargs)
+        if path.parent == tmp_path and mode == "xb":
+            handles.append(handle)
+            return FailingWriter(handle)
+        return handle
+
+    monkeypatch.setattr(Path, "open", fail_write)
+    with pytest.raises(levellookup.LookupError, match="无法写入"):
+        _download_lookup([b'{"chart": true}']).download_level(
+            3, tmp_path, "{song}", level=_same_named_level(3), organize=False
+        )
+
+    assert len(handles) == 1 and handles[0].closed
+    assert not list(tmp_path.iterdir())
+
+
+def test_failed_reservation_does_not_clean_unowned_candidate(tmp_path, monkeypatch):
+    existing = tmp_path / "Same Song.adofai"
+    existing.write_bytes(b"user chart")
+    real_open = Path.open
+    monkeypatch.setattr(levellookup, "build_level_path", lambda *a, **kw: existing)
+
+    def denied_open(path, mode="r", *args, **kwargs):
+        if path == existing and mode == "xb":
+            raise PermissionError("cannot reserve this path")
+        return real_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", denied_open)
+    with pytest.raises(levellookup.LookupError, match="无法写入"):
+        _download_lookup([b'{"chart": true}']).download_level(
+            3, tmp_path, "{song}", level=_same_named_level(3), organize=False
+        )
+
+    assert existing.read_bytes() == b"user chart"
+    assert list(tmp_path.iterdir()) == [existing]
+
+
+@pytest.mark.parametrize("phase", ["before_first", "prefetch", "stream", "progress"])
+def test_download_cancellation_cleans_only_its_reservation(tmp_path, phase):
+    cancelled = threading.Event()
+    existing = tmp_path / "Same Song.adofai"
+    existing.write_bytes(b"user chart")
+
+    def chunks():
+        if phase == "before_first":
+            cancelled.set()
+            yield b""
+        if phase == "prefetch":
+            cancelled.set()
+        yield b'{"angleData":'
+        if phase == "stream":
+            cancelled.set()
+        yield b"[0]}"
+
+    def progress(*_args):
+        if phase == "progress":
+            cancelled.set()
+
+    with pytest.raises(DownloadCancelled):
+        _download_lookup(chunks()).download_level(
+            3,
+            tmp_path,
+            "{song}",
+            level=_same_named_level(3),
+            organize=False,
+            cancel_event=cancelled,
+            progress=progress,
+        )
+
+    assert list(tmp_path.iterdir()) == [existing]
+    assert existing.read_bytes() == b"user chart"
+
+
+@pytest.mark.parametrize("chunks", [[], [b"<html>not a chart</html>"]])
+def test_download_invalid_response_cleans_reservation(tmp_path, chunks):
+    with pytest.raises(levellookup.LookupError):
+        _download_lookup(chunks).download_level(
+            3, tmp_path, "{song}", level=_same_named_level(3), organize=False
+        )
+
+    assert not list(tmp_path.iterdir())
+
+
+def test_download_preserves_prefetched_bom_and_final_progress(tmp_path):
+    payload = b'\xef\xbb\xbf{"angleData":[0]}'
+    progress = []
+    target = _download_lookup([b"", payload[:6], b"", payload[6:]]).download_level(
+        3,
+        tmp_path,
+        "{song}",
+        level=_same_named_level(3),
+        organize=False,
+        progress=lambda received, total: progress.append((received, total)),
+    )
+
+    assert target.read_bytes() == payload
+    assert progress[-1] == (len(payload), len(payload))
 
 
 class _QuerySession:

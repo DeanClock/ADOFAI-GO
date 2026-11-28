@@ -5,6 +5,8 @@ import logging
 import os
 import re
 import uuid
+import threading
+from copy import deepcopy
 from collections import Counter
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -377,16 +379,34 @@ def library_path() -> Path:
     return base_dir() / "level_library.json"
 
 
+# 同一进程中的 UI / worker 只在读取最新索引与原子提交期间互斥。
+# 不覆盖独立应用进程的并发写入；解析、扫描和目录搬移不持有此锁。
+_COMMIT_LOCKS: dict[str, Any] = {}
+_COMMIT_LOCKS_GUARD = threading.Lock()
+
+
+class LibraryConflictError(ValueError):
+    """快照中的同一条目已被其他提交更新/删除，整次提交拒绝。"""
+
+
 class LevelLibraryDB:
     def __init__(self, path: Path | str | None = None) -> None:
         self.path = Path(path) if path else library_path()
         self._entries: dict[str, dict[str, Any]] = {}
         self._collection_names: set[str] = set()
+        self._baseline_entries: dict[str, dict[str, Any]] = {}
+        self._baseline_collections: set[str] = set()
+        with _COMMIT_LOCKS_GUARD:
+            self._commit_lock = _COMMIT_LOCKS.setdefault(
+                _normalize_location(self.path), threading.RLock()
+            )
         self.load()
 
     def load(self) -> dict[str, dict[str, Any]]:
         self._entries = {}
         self._collection_names = set()
+        self._baseline_entries = {}
+        self._baseline_collections = set()
         if not self.path.is_file():
             return self._entries
         try:
@@ -407,18 +427,20 @@ class LevelLibraryDB:
         if isinstance(rows, dict):
             for key, entry in rows.items():
                 if isinstance(entry, dict):
-                    normalized = self._normalize(entry)
+                    normalized = self._normalize(entry, fallback_key=str(key))
                     self._entries[key] = normalized
                     collection = str(normalized.get("collection") or "").strip()
                     if collection:
                         self._collection_names.add(collection)
+        self._baseline_entries = deepcopy(self._entries)
+        self._baseline_collections = set(self._collection_names)
         self.dedupe_locations()
         if schema_version < LIBRARY_SCHEMA_VERSION:
             self._migrate_entries(schema_version)
             try:
                 self.save()
-            except OSError:
-                logger.warning("谱面库迁移：写入失败，下次启动会重试", exc_info=True)
+            except (OSError, LibraryConflictError):
+                logger.warning("谱面库迁移：写入失败或并发冲突，下次启动会重试", exc_info=True)
         return self._entries
 
     def _migrate_entries(self, from_version: int) -> int:
@@ -479,11 +501,15 @@ class LevelLibraryDB:
             return parse_chart_member(container, member)
         return parse_ard(str(path))
 
-    def _normalize(self, entry: dict[str, Any]) -> dict[str, Any]:
+    def _normalize(
+        self, entry: dict[str, Any], *, fallback_key: str = ""
+    ) -> dict[str, Any]:
         item = dict(entry)
-        item.setdefault("key", uuid.uuid4().hex[:12])
-        item.setdefault("added_at", item.get("updated_at") or _now())
-        item.setdefault("updated_at", item.get("added_at"))
+        # Older indexes may omit these fields. Defaults must be deterministic across
+        # separate loads, otherwise a harmless edit looks like a concurrent conflict.
+        item.setdefault("key", fallback_key or uuid.uuid4().hex[:12])
+        item.setdefault("added_at", item.get("updated_at") or "")
+        item.setdefault("updated_at", item.get("added_at") or "")
         item.setdefault("tuf_id", None)
         item.setdefault("path", "")
         item.setdefault("size", 0)
@@ -506,16 +532,66 @@ class LevelLibraryDB:
         return item
 
     def save(self) -> None:
-        payload = {
-            "version": 1,
-            "schema_version": LIBRARY_SCHEMA_VERSION,
-            "collections": sorted(self._collection_names),
-            "entries": self._entries,
+        """提交相对于 load/上次 save 的差异，不把旧快照当成整库覆盖。
+
+        不相交的条目修改合并；同一条目的更新/删除冲突（含改 key）整批拒绝。
+        未修改的旧条目既不会复活已删除项，也不会覆盖 worker 的新位置。
+        """
+        local = {
+            key: self._normalize(entry, fallback_key=key)
+            for key, entry in self._entries.items()
         }
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(self.path)
+        baseline = self._baseline_entries
+        changed = {
+            key for key in set(baseline) | set(local)
+            if baseline.get(key) != local.get(key)
+        }
+        with self._commit_lock:
+            current: dict[str, dict[str, Any]] = {}
+            names: set[str] = set()
+            if self.path.exists():
+                # 读取失败不能按空库提交；保持磁盘原状并明确报错。
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict) or not isinstance(raw.get("entries"), dict):
+                    raise ValueError("谱面库格式不正确，未保存")
+                current = {
+                    key: self._normalize(entry, fallback_key=key)
+                    for key, entry in raw["entries"].items()
+                    if isinstance(entry, dict)
+                }
+                names = set(raw.get("collections") or [])
+                names.update(str(entry.get("collection") or "") for entry in current.values())
+                names.discard("")
+            conflicts = [
+                key for key in changed
+                if current.get(key) != baseline.get(key) and current.get(key) != local.get(key)
+            ]
+            if conflicts:
+                raise LibraryConflictError("谱面库并发修改冲突，请刷新后重试：" + ", ".join(sorted(conflicts)))
+            for key in changed:
+                if key in local:
+                    current[key] = local[key]
+                else:
+                    current.pop(key, None)
+            names.difference_update(self._baseline_collections - self._collection_names)
+            names.update(self._collection_names - self._baseline_collections)
+            payload = {
+                "version": 1,
+                "schema_version": LIBRARY_SCHEMA_VERSION,
+                "collections": sorted(names),
+                "entries": current,
+            }
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_name(self.path.name + "." + uuid.uuid4().hex + ".tmp")
+            try:
+                tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+                tmp.replace(self.path)
+            finally:
+                tmp.unlink(missing_ok=True)
+            self._entries = current
+            self._collection_names = names
+            self._baseline_entries = deepcopy(current)
+            self._baseline_collections = set(names)
 
     def all(self) -> list[dict[str, Any]]:
         return sorted(

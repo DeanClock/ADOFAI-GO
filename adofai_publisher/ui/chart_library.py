@@ -678,14 +678,31 @@ class ChartCardDelegate(QStyledItemDelegate):
         painter.drawRoundedRect(badge, 9, 9)
         badge_font = QFont("Microsoft YaHei UI", 11 if self._compact else 12)
         badge_font.setBold(True)
+        badge_text = self.badge_text(item)
+        text_rect = badge.adjusted(3, 3, -3, -3)
+        device = painter.device()
+        metrics = QFontMetrics(badge_font, device)
+        if (
+            metrics.horizontalAdvance(badge_text) > text_rect.width()
+            or metrics.height() > text_rect.height()
+        ):
+            # 仅缩小放不下的文字；按设备 DPI 从 point 转为逻辑像素，兼容缩放。
+            pixel_size = max(10, round(badge_font.pointSizeF() * device.logicalDpiY() / 72))
+            while True:
+                badge_font.setPixelSize(pixel_size)
+                metrics = QFontMetrics(badge_font, device)
+                if (
+                    metrics.horizontalAdvance(badge_text) <= text_rect.width()
+                    and metrics.height() <= text_rect.height()
+                ) or pixel_size <= 10:
+                    break
+                pixel_size -= 1
+        if metrics.horizontalAdvance(badge_text) > text_rect.width():
+            badge_text = metrics.elidedText(
+                badge_text, Qt.TextElideMode.ElideRight, text_rect.width()
+            )
         painter.setFont(badge_font)
         painter.setPen(diff_color)
-        badge_text = self.badge_text(item)
-        metrics = QFontMetrics(badge_font)
-        if metrics.horizontalAdvance(badge_text) > badge.width() - 6:
-            badge_text = metrics.elidedText(
-                badge_text, Qt.TextElideMode.ElideRight, badge.width() - 6
-            )
         painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, badge_text)
 
     def _draw_pill(

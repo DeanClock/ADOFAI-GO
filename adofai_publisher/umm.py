@@ -395,13 +395,32 @@ def _proxy_url(mirror: str | None, url: str) -> str:
 
 
 def umm_installer_ready(source: Path | None) -> bool:
-    """安装器目录里是否具备安装所需的关键文件。"""
+    """安装器目录里是否有可读取的关键文件。
+
+    只检查 ``Path.exists`` 会把目录和空文件当成可用安装器；更新包另做完整
+    ZIP CRC 校验。这里至少读取 UMM 管理器与一份 doorstop 代理；架构选择仍由
+    ``_doorstop_source`` 负责，x86-only 与 x64-only 安装包都保持兼容。
+    """
     if source is None:
         return False
-    return (
-        _installer_file(source, "UnityModManager.dll") is not None
-        and _doorstop_source(source, "x64") is not None
+    manager = _installer_file(source, "UnityModManager.dll")
+    doorstop = _doorstop_source(source, "x64")
+    return _usable_installer_file(manager) and bool(
+        doorstop is not None and _usable_installer_file(doorstop[1])
     )
+
+
+def _usable_installer_file(path: Path | None) -> bool:
+    """判断安装器关键文件是非空普通文件且至少能读一个字节。"""
+    if path is None:
+        return False
+    try:
+        if not path.is_file() or path.stat().st_size <= 0:
+            return False
+        with path.open("rb") as handle:
+            return bool(handle.read(1))
+    except OSError:
+        return False
 
 
 def _is_managed_installer_dir(source: Path) -> bool:
@@ -482,13 +501,10 @@ def fetch_umm_update(
             progress(f"正在下载 UMM v{version}…", 5)
             archive = _download_umm_zip(source, progress, cancel)
             target = installer_dir()
-            target.mkdir(parents=True, exist_ok=True)
-            with zipfile.ZipFile(archive) as zf:
-                _extract_zip_safe(archive, target)
             try:
-                archive.unlink(missing_ok=True)
-            except OSError:
-                pass
+                _install_umm_archive(archive, target, cancel=cancel)
+            finally:
+                _remove_quietly(archive)
             logger.info("UMM 在线更新完成 v%s（%s）", version, target)
             return version, target
         except UmmCancelled:
@@ -636,22 +652,147 @@ def _write_thunderstore_files(
                 raise zipfile.BadZipFile(f"压缩包条目越界：{source_name}")
             dest.parent.mkdir(parents=True, exist_ok=True)
             with zf.open(source_name) as src, open(dest, "wb") as out:
-                shutil.copyfileobj(src, out)
+                _copy_umm_zip_member(src, out, cancel)
 
 
-def _install_umm_archive(archive: Path, target: Path, *, cancel=None) -> bool:
-    """把 UMM 更新包解压到安装器目录，返回是否按 Thunderstore 布局归一化。
+def _copy_umm_zip_member(src, out, cancel) -> None:
+    """分块复制，官方与 Thunderstore 暂存写入都能在大文件中途取消。"""
+    while True:
+        if cancel():
+            raise UmmCancelled("已取消在线更新")
+        chunk = src.read(1024 * 1024)
+        if not chunk:
+            return
+        out.write(chunk)
+
+
+def _validate_zip_archive(archive: Path, *, cancel=None) -> None:
+    """完整读取 ZIP 内所有文件，提前触发 CRC 校验而不写入目标目录。"""
+    cancel = cancel or (lambda: False)
+    with zipfile.ZipFile(archive) as zf:
+        for member in zf.infolist():
+            if cancel():
+                raise UmmCancelled("已取消在线更新")
+            if member.is_dir():
+                continue
+            with zf.open(member) as src:
+                while src.read(1024 * 1024):
+                    if cancel():
+                        raise UmmCancelled("已取消在线更新")
+
+
+def _remove_tree_quietly(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        shutil.rmtree(path)
+    except OSError:
+        pass
+
+
+def _commit_staged_directory(staged: Path, target: Path) -> None:
+    """同卷暂存目录提交；第二次改名失败时回滚，回滚失败则保留备份。
+
+    两次目录改名不是一个原子事务，不保证进程被杀或断电时自动恢复；这里承诺
+    的是正常执行中的 I/O 异常恢复。Windows 文件占用导致改名失败也走此路径。
+    提交开始后不再响应取消，以免取消打断恢复。
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    backup: Path | None = None
+    if target.exists():
+        backup = Path(
+            tempfile.mkdtemp(prefix=f".{target.name}.backup-", dir=target.parent)
+        )
+        backup.rmdir()
+        try:
+            os.replace(target, backup)
+        except OSError as exc:
+            _remove_tree_quietly(backup)
+            raise UmmError(f"准备提交 UMM 安装器失败：{exc}") from exc
+    try:
+        os.replace(staged, target)
+    except OSError as exc:
+        if backup is not None:
+            try:
+                if not target.exists():
+                    os.replace(backup, target)
+                    backup = None
+                else:
+                    raise OSError("提交失败后目标目录仍存在，无法安全恢复")
+            except OSError as restore_exc:
+                raise UmmError(
+                    f"提交 UMM 安装器失败：{exc}；恢复旧安装器也失败：{restore_exc}\n"
+                    f"旧文件完整保留在：{backup}\n请关闭占用程序后将该目录恢复为：{target}"
+                ) from exc
+        raise UmmError(f"提交 UMM 安装器失败：{exc}") from exc
+    if backup is not None:
+        try:
+            shutil.rmtree(backup)
+        except OSError as exc:
+            # 新目录已完整提交；保留备份比删除失败后破坏新目录更安全。
+            logger.warning("删除 UMM 安装器旧目录备份失败：%s（%s）", backup, exc)
+
+
+def _install_umm_archive(
+    archive: Path,
+    target: Path,
+    *,
+    cancel=None,
+    preserve_source: bool = False,
+) -> bool:
+    """完整校验并暂存 UMM 包，成功后才替换安装器目录。
 
     Thunderstore 的 ADOFAI 包（``UMM/Core/*`` + 根目录 ``winhttp.dll``）先归一化
     成安装器目录结构；UMM 官方 ``umm_update.zip`` 等其它布局按原样安全解压。
+    ``preserve_source`` 用于本地更新包：交换目录时把原 ZIP 一并带入新目录。
     """
-    with zipfile.ZipFile(archive) as zf:
-        plan = _thunderstore_layout_plan(zf.namelist())
-    if plan is None:
-        _extract_zip_safe(archive, target)
-        return False
-    _write_thunderstore_files(archive, target, plan, cancel=cancel)
-    return True
+    cancel = cancel or (lambda: False)
+    if cancel():
+        raise UmmCancelled("已取消在线更新")
+    _validate_zip_archive(archive, cancel=cancel)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staged = Path(tempfile.mkdtemp(prefix=f".{target.name}.staging-", dir=target.parent))
+    committed = False
+    try:
+        with zipfile.ZipFile(archive) as zf:
+            plan = _thunderstore_layout_plan(zf.namelist())
+        if plan is None:
+            _extract_zip_safe(archive, staged, cancel=cancel)
+            normalized = False
+        else:
+            _write_thunderstore_files(archive, staged, plan, cancel=cancel)
+            normalized = True
+        if not umm_installer_ready(staged):
+            raise UmmError("UMM 更新包缺少可用的 UnityModManager.dll 或 doorstop 代理")
+        if preserve_source:
+            shutil.copy2(archive, staged / archive.name)
+        # 保留随安装器分发的模组包、本地 ZIP 与非运行库文件；不能把旧 DLL、
+        # 配置和 lib/Harmony 源码布局合回去，否则官方与 fork 会再次混装。
+        runtime_names = {
+            name.casefold()
+            for name in (
+                *UMM_SOURCE_FILES, "Config.xml", "lib", "Harmony", "Managed", "UMM"
+            )
+        }
+        if target.is_dir():
+            for old in target.iterdir():
+                if cancel():
+                    raise UmmCancelled("已取消在线更新")
+                destination = staged / old.name
+                if old.name.casefold() in runtime_names or destination.exists():
+                    continue
+                if old.is_dir():
+                    shutil.copytree(old, destination)
+                else:
+                    shutil.copy2(old, destination)
+        if cancel():
+            raise UmmCancelled("已取消在线更新")
+        _commit_staged_directory(staged, target)
+        committed = True
+        return normalized
+    finally:
+        if not committed:
+            _remove_tree_quietly(staged)
 
 
 def fetch_umm_thunderstore(
@@ -708,11 +849,12 @@ def fetch_umm_thunderstore(
     return label, target
 
 
-def install_local_update() -> Path:
+def install_local_update(*, cancel=None) -> Path:
     """从数据目录里的 umm_update.zip 安装到安装器目录，返回安装器目录。
 
     本地包可以是 UMM 官方更新包，也可以是 Thunderstore 的 UMM_ADOFAI 包
-    （``UMM/Core/*`` 布局），两种布局都会归一化成安装器目录结构。
+    （``UMM/Core/*`` 布局），两种布局都会归一化成安装器目录结构。取消时
+    只丢弃暂存目录，不改动已有安装器。
     """
     archive = installer_dir() / "umm_update.zip"
     if not archive.is_file():
@@ -721,7 +863,12 @@ def install_local_update() -> Path:
             f"请把 umm_update.zip 放到：\n{installer_dir()}\\umm_update.zip"
         )
     try:
-        _install_umm_archive(archive, installer_dir())
+        _install_umm_archive(
+            archive,
+            installer_dir(),
+            cancel=cancel,
+            preserve_source=True,
+        )
     except UmmError:
         raise
     except (OSError, zipfile.BadZipFile) as exc:
@@ -2397,11 +2544,14 @@ def _find_mod(settings: Settings, mod_id: str) -> dict[str, Any] | None:
     return None
 
 
-def _extract_zip_safe(archive: Path, target: Path) -> None:
-    """安全解压：拒绝 ..、绝对路径与符号链接条目；顶层单目录且含 Info.json 时拍平。"""
+def _extract_zip_safe(archive: Path, target: Path, *, cancel=None) -> None:
+    """安全解压：拒绝越界条目；顶层单目录且无根文件时拍平。"""
+    cancel = cancel or (lambda: False)
     target.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(archive) as zf:
         for member in zf.infolist():
+            if cancel():
+                raise UmmCancelled("已取消在线更新")
             if member.is_dir():
                 continue
             name = member.filename.replace("\\", "/")
@@ -2412,19 +2562,24 @@ def _extract_zip_safe(archive: Path, target: Path) -> None:
                 raise zipfile.BadZipFile(f"压缩包条目越界：{member.filename}")
             dest.parent.mkdir(parents=True, exist_ok=True)
             with zf.open(member) as src, open(dest, "wb") as out:
-                shutil.copyfileobj(src, out)
+                _copy_umm_zip_member(src, out, cancel)
     _flatten_single_top_dir(target)
 
 
 def _flatten_single_top_dir(target: Path) -> None:
-    """若目标目录里只有一个顶层目录且其中直接含 Info.json，则把内容上移一层。"""
-    children = [child for child in target.iterdir() if child.is_dir()]
-    if len(children) != 1:
+    """仅把真正的单包装目录上移，根文件或目标冲突时保持原样。"""
+    entries = list(target.iterdir())
+    files = [entry for entry in entries if not entry.is_dir()]
+    children = [entry for entry in entries if entry.is_dir()]
+    if files or len(children) != 1:
         return
     single = children[0]
     if not (single / "Info.json").is_file():
         return
-    for child in list(single.iterdir()):
+    child_entries = list(single.iterdir())
+    if any((target / child.name).exists() for child in child_entries):
+        return
+    for child in child_entries:
         try:
             shutil.move(str(child), str(target / child.name))
         except OSError:

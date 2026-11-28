@@ -12,6 +12,8 @@ from adofai_publisher.umm import (
     THUNDERSTORE_UMM_PACKAGE_URL,
     UmmCancelled,
     UmmError,
+    _extract_zip_safe,
+    _flatten_single_top_dir,
     fetch_umm_thunderstore,
     install_local_update,
     installer_dir,
@@ -248,6 +250,35 @@ def test_install_local_update_accepts_official_layout(tmp_path, monkeypatch):
     assert (target / "UnityModManager.exe").read_bytes() == b"exe"
     assert (target / "winhttp_x64.dll").read_bytes() == b"proxy"
     assert umm_installer_ready(target) is True
+
+
+def test_flatten_single_top_dir_keeps_root_file_and_conflicts(tmp_path):
+    target = tmp_path / "mod"
+    wrapper = target / "Wrapper"
+    wrapper.mkdir(parents=True)
+    (target / "Info.json").write_text("root", encoding="utf-8")
+    (wrapper / "Info.json").write_text("nested", encoding="utf-8")
+    (wrapper / "mod.dll").write_bytes(b"nested")
+
+    _flatten_single_top_dir(target)
+
+    assert (target / "Info.json").read_text(encoding="utf-8") == "root"
+    assert (wrapper / "Info.json").is_file()
+    assert (wrapper / "mod.dll").is_file()
+
+
+def test_extract_zip_safe_flattens_true_wrapper(tmp_path):
+    archive = tmp_path / "mod.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("Wrapper/Info.json", "nested")
+        zf.writestr("Wrapper/mod.dll", b"nested")
+    target = tmp_path / "target"
+
+    _extract_zip_safe(archive, target)
+
+    assert (target / "Info.json").read_text(encoding="utf-8") == "nested"
+    assert (target / "mod.dll").read_bytes() == b"nested"
+    assert not (target / "Wrapper").exists()
 
 
 def test_install_local_update_missing_archive_is_readable(tmp_path, monkeypatch):

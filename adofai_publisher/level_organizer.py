@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+import errno
+import hashlib
 import json
 import re
 import shutil
+import uuid
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .level_library import LevelLibraryDB
+from .ard_parser import parse_ard
+from .level_library import ARCHIVE_SUFFIXES, LevelLibraryDB
 from .level_paths import entry_band, entry_category, target_chart_folder
 from .models import LevelInfo
 
@@ -290,6 +295,311 @@ def _manifest_stamp() -> str:
     return datetime.now().strftime("%Y%m%d-%H%M%S-%f")
 
 
+# 意图状态必须在目录改名之前持久化，直到索引提交成功才结束。
+_RECOVERABLE = {"moving", "moved", "undoing"}
+# Recovery identifies the chart, not the entire mutable metadata record. In
+# particular tags, review notes, difficulty and counters may change concurrently.
+_ENTRY_IDENTITY_FIELDS = ("song", "artist", "charter", "tuf_id", "added_at", "variant")
+
+
+def _row_paths(row: dict[str, Any], root: Path) -> tuple[Path, Path, Path, Path]:
+    if not root.is_absolute() or ".." in root.parts:
+        raise ValueError("整理记录的谱面根目录不合法")
+    paths = []
+    for name in ("source_folder", "target_folder", "source_path", "target_path"):
+        value = str(row.get(name) or "")
+        path = Path(value)
+        if not value or not path.is_absolute() or ".." in path.parts:
+            raise ValueError("整理记录路径不合法")
+        paths.append(path)
+    source, target, source_path, target_path = paths
+    if source.resolve() == target.resolve() or _within(source, target) or _within(target, source):
+        raise ValueError("源目录与目标目录不能互相包含")
+    if target.resolve() == root.resolve() or not _within(target, root):
+        raise ValueError("目标目录超出谱面根目录")
+    if source.resolve() == root.resolve() or _within(root, source):
+        raise ValueError("源目录包含谱面根目录")
+    if not _within(source_path, source) or not _within(target_path, target):
+        raise ValueError("主谱面路径超出对应目录")
+    if source_path.resolve().relative_to(source.resolve()) != target_path.resolve().relative_to(target.resolve()):
+        raise ValueError("主谱面相对路径不一致")
+    return source, target, source_path, target_path
+
+
+def _folder_identity(folder: Path, chart: Path) -> dict[str, Any]:
+    """原子同卷改名保持目录文件号；加主谱面摘要防止目录内容被替换。"""
+    stat = folder.stat()
+    # Windows 目录联接也是 reparse point，不能只用 is_symlink 判断。
+    reparse = getattr(folder.lstat(), "st_file_attributes", 0) & 0x400
+    if not stat.st_ino or reparse or folder.is_symlink() or chart.is_symlink() or not chart.is_file():
+        raise ValueError("无法确认谱面目录身份")
+    return {"device": stat.st_dev, "inode": stat.st_ino,
+            "chart_sha256": hashlib.sha256(chart.read_bytes()).hexdigest()}
+
+
+def _matching_entry(db: LevelLibraryDB, row: dict[str, Any], source: Path,
+                    target: Path, source_path: Path, target_path: Path) -> tuple[str, dict[str, Any]]:
+    snapshot = row.get("entry_before")
+    keys = {str(row.get("key") or ""), str(row.get("new_key") or "")}
+    candidates = []
+    for key in keys - {""}:
+        entry = db.get(key)
+        if entry is None:
+            continue
+        location = (Path(str(entry.get("folder") or "")).resolve(),
+                    Path(str(entry.get("path") or "")).resolve())
+        if location not in ((source.resolve(), source_path.resolve()),
+                            (target.resolve(), target_path.resolve())):
+            raise ValueError("谱面库条目位置与整理记录不符")
+        if isinstance(snapshot, dict):
+            if any(entry.get(field) != snapshot.get(field) for field in _ENTRY_IDENTITY_FIELDS):
+                raise ValueError("谱面库条目身份与整理记录不符")
+        else:
+            if str(entry.get("song") or "") != str(row.get("song") or ""):
+                raise ValueError("旧整理记录的谱面身份不符")
+            backup = Path(str(row.get("backup_path") or ""))
+            if not backup.is_file():
+                raise ValueError("旧整理记录缺少可验证的谱面库备份")
+            try:
+                payload = json.loads(backup.read_text(encoding="utf-8"))
+                prior = payload.get("entries", {}).get(str(row.get("key") or ""))
+            except (OSError, ValueError, AttributeError):
+                prior = None
+            if not isinstance(prior, dict):
+                raise ValueError("旧整理记录的备份中没有源条目")
+            for field in ("song", "tuf_id", "filename"):
+                if prior.get(field) != entry.get(field):
+                    raise ValueError("旧整理记录身份与谱面库备份不符")
+            try:
+                chart_path = source_path if source_path.is_file() else target_path
+                profile = parse_ard(str(chart_path))
+            except Exception as exc:
+                raise ValueError("无法验证旧谱面身份") from exc
+            if profile.error or (profile.song and profile.song != str(prior.get("song") or "")):
+                raise ValueError("旧谱面内容与谱面库备份身份不符")
+        if db.location_key(key, source, source_path) != str(row.get("key") or ""):
+            raise ValueError("源条目编号与整理记录不符")
+        candidates.append((key, entry))
+    if len(candidates) != 1:
+        raise ValueError("谱面库中找不到唯一对应条目")
+    key, entry = candidates[0]
+    for other in db.all():
+        if other.get("key") == key:
+            continue
+        if (Path(str(other.get("folder") or "")).resolve() in (source.resolve(), target.resolve())
+                or Path(str(other.get("path") or "")).resolve() in (source_path.resolve(), target_path.resolve())):
+            raise ValueError("源或目标位置已被其他谱面库条目占用")
+    return key, entry
+
+
+def _directory_id(folder: Path) -> dict[str, int]:
+    info = folder.lstat()
+    if (not folder.is_dir() or folder.is_symlink()
+            or getattr(info, "st_file_attributes", 0) & 0x400 or not info.st_ino):
+        raise ValueError("暂存目录身份无法验证")
+    return {"device": info.st_dev, "inode": info.st_ino}
+
+
+def _tree_inventory(folder: Path) -> dict[str, list[Any]]:
+    """Fingerprint ordinary files/directories; refuse links and reparse points."""
+    _directory_id(folder)
+    inventory = {}
+    for item in sorted(folder.rglob("*")):
+        info = item.lstat()
+        if item.is_symlink() or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise ValueError("跨卷整理不支持符号链接或目录联接")
+        relative = item.relative_to(folder).as_posix()
+        if item.is_dir():
+            value = [relative, "directory"]
+        elif item.is_file():
+            file_hash = hashlib.sha256()
+            with item.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    file_hash.update(chunk)
+            value = [relative, "file", info.st_size, file_hash.hexdigest()]
+        else:
+            raise ValueError("跨卷整理只支持普通文件和目录")
+        inventory[relative] = value
+    return inventory
+
+
+def _tree_digest(folder: Path) -> str:
+    digest = hashlib.sha256()
+    for relative, value in _tree_inventory(folder).items():
+        digest.update(json.dumps([relative, value], ensure_ascii=False).encode("utf-8") + b"\n")
+    return digest.hexdigest()
+
+
+def _copy_paths(transfer: dict[str, Any], source: Path, target: Path) -> tuple[Path, Path]:
+    token = str(transfer.get("token") or "")
+    if not re.fullmatch(r"[0-9a-f]{32}", token):
+        raise ValueError("跨卷暂存标识无效")
+    # Never trust arbitrary cleanup paths read from a manifest.
+    stage = target.with_name(f".{target.name}.adofai-copy-{token}")
+    retired = source.with_name(f".{source.name}.adofai-retired-{token}")
+    return stage, retired
+
+
+def _verified_tree(folder: Path, identity: dict[str, Any], digest: str,
+                   relative: Path) -> None:
+    if (_folder_identity(folder, folder / relative) != identity
+            or _tree_digest(folder) != digest):
+        raise ValueError("跨卷谱面目录身份或文件内容已改变")
+
+
+def _verify_owned(
+    folder: Path, identity: dict[str, Any], inventory: dict[str, Any] | None = None
+) -> None:
+    expected = {name: identity.get(name) for name in ("device", "inode")}
+    if _directory_id(folder) != expected:
+        raise ValueError("暂存或清理目录已被其他目录占用")
+    if inventory is not None:
+        # A stop in rmtree can remove any subset. Surviving files must still
+        # match the verified source; never delete new or edited user data.
+        remaining = _tree_inventory(folder)
+        if any(inventory.get(name) != value for name, value in remaining.items()):
+            raise ValueError("待清理目录包含新增或修改的文件，已保留")
+
+
+def _remove_owned(
+    folder: Path, identity: dict[str, Any], inventory: dict[str, Any] | None = None
+) -> None:
+    if folder.exists():
+        _verify_owned(folder, identity, inventory)
+        shutil.rmtree(folder)
+
+
+def _retain_unowned_stage(row: dict[str, Any], stage: Path, persist) -> None:
+    # mkdir and its identity journal cannot commit atomically. An interrupted
+    # unjournaled directory (even if empty) might now belong to someone else.
+    # Keep it untouched, record its exact location, and use a new token on retry.
+    retained = row.setdefault("retained_stages", [])
+    if str(stage) not in retained:
+        retained.append(str(stage))
+    row["recovery_note"] = "身份未提交的暂存目录已保留，未删除：" + str(stage)
+    persist()
+
+
+def _relocate_folder(source: Path, target: Path, relative: Path,
+                     row: dict[str, Any], persist, mode: str) -> None:
+    """Fast same-volume rename; EXDEV uses an owned, verified destination stage.
+
+    The source remains intact until the caller commits the index. Every directory
+    created/retired by a copy has a journaled file ID; retries never guess ownership.
+    """
+    transfer = row.get("transfer")
+    resuming = isinstance(transfer, dict) and transfer.get("mode") == mode and transfer.get("phase") != "complete"
+    if not resuming:
+        if target.exists():
+            raise ValueError("目标目录已存在")
+        try:
+            source.rename(target)
+            return
+        except OSError as exc:
+            if exc.errno != errno.EXDEV and getattr(exc, "winerror", None) != 17:
+                raise
+        transfer = {
+            "mode": mode, "phase": "copying", "token": uuid.uuid4().hex,
+            "source_identity": _folder_identity(source, source / relative),
+            "tree_digest": _tree_digest(source),
+            "source_inventory": _tree_inventory(source),
+        }
+        row["transfer"] = transfer
+        persist()
+    stage, _retired = _copy_paths(transfer, source, target)
+    identity = transfer.get("copy_identity")
+    if target.exists():
+        if not isinstance(identity, dict):
+            raise ValueError("目标目录已存在，无法确认其跨卷副本身份")
+        _verified_tree(target, identity, transfer["tree_digest"], relative)
+    else:
+        _verified_tree(source, transfer["source_identity"], transfer["tree_digest"], relative)
+        if stage.exists():
+            if not isinstance(transfer.get("stage_id"), dict):
+                _retain_unowned_stage(row, stage, persist)
+                transfer["token"] = uuid.uuid4().hex
+                transfer.pop("copy_identity", None)
+                transfer["phase"] = "copying"
+                persist()
+                stage, _retired = _copy_paths(transfer, source, target)
+                if stage.exists():
+                    raise ValueError("新的暂存目录已被占用")
+            else:
+                _remove_owned(
+                    stage, transfer["stage_id"],
+                    transfer["source_inventory"] if transfer.get("copy_identity") else None,
+                )
+        # A fresh attempt must not inherit the prior verified stage's identity.
+        # Journal this before mkdir/copy so another stop remains retryable.
+        transfer.pop("copy_identity", None)
+        transfer.pop("stage_id", None)
+        transfer["phase"] = "copying"
+        persist()
+        stage.mkdir()
+        transfer["stage_id"] = _directory_id(stage)
+        persist()
+        shutil.copytree(source, stage, dirs_exist_ok=True)
+        if _tree_digest(stage) != transfer["tree_digest"]:
+            raise ValueError("跨卷复制校验失败，原目录已保留")
+        _verified_tree(source, transfer["source_identity"], transfer["tree_digest"], relative)
+        transfer["copy_identity"] = _folder_identity(stage, stage / relative)
+        transfer["phase"] = "ready"
+        persist()
+        if target.exists():
+            raise ValueError("目标目录已存在")
+        stage.rename(target)
+    row["folder_identity"] = transfer["copy_identity"]
+    transfer["phase"] = "published"
+    persist()
+
+
+def _finish_copy(source: Path, target: Path, relative: Path,
+                 row: dict[str, Any], persist, mode: str) -> None:
+    transfer = row.get("transfer")
+    if not isinstance(transfer, dict) or transfer.get("mode") != mode or transfer.get("phase") == "complete":
+        return
+    stage, retired = _copy_paths(transfer, source, target)
+    _verified_tree(target, transfer["copy_identity"], transfer["tree_digest"], relative)
+    if stage.exists():
+        raise ValueError("发布后的暂存目录被重新占用，已保留")
+    if source.exists():
+        _verified_tree(source, transfer["source_identity"], transfer["tree_digest"], relative)
+        if retired.exists():
+            raise ValueError("清理暂存目录已被占用")
+        # Retire by a same-volume atomic rename before recursive cleanup. A stop
+        # halfway through deletion therefore never leaves a partial original path.
+        source.rename(retired)
+    _remove_owned(retired, transfer["source_identity"], transfer["source_inventory"])
+    transfer["phase"] = "complete"
+    persist()
+
+
+def _rollback_copy(source: Path, target: Path, relative: Path,
+                   row: dict[str, Any], persist) -> bool:
+    """Return true when an unfinished apply-copy left its original intact."""
+    transfer = row.get("transfer")
+    if (not isinstance(transfer, dict) or transfer.get("mode") != "apply"
+            or transfer.get("phase") == "complete" or not source.is_dir()):
+        return False
+    _verified_tree(source, transfer["source_identity"], transfer["tree_digest"], relative)
+    stage, _retired = _copy_paths(transfer, source, target)
+    if target.exists():
+        identity = transfer.get("copy_identity")
+        if not isinstance(identity, dict):
+            raise ValueError("目标目录被占用，不能认作跨卷副本")
+        _verified_tree(target, identity, transfer["tree_digest"], relative)
+    if stage.exists():
+        if not isinstance(transfer.get("stage_id"), dict):
+            _retain_unowned_stage(row, stage, persist)
+        else:
+            _verify_owned(
+                stage, transfer["stage_id"],
+                transfer["source_inventory"] if transfer.get("copy_identity") else None,
+            )
+    # Deletion happens only after the caller saves the restored index.
+    return True
+
+
 def apply_organize_plan(
     db: LevelLibraryDB,
     plan: OrganizePlan,
@@ -309,7 +619,7 @@ def apply_organize_plan(
     if selected_keys is not None:
         moves = [item for item in moves if item.key in selected_keys]
     manifest: dict[str, Any] = {
-        "version": 1,
+        "version": 2,
         "mode": "organize",
         "created_at": datetime.now().isoformat(timespec="seconds"),
         "root": str(root),
@@ -320,6 +630,7 @@ def apply_organize_plan(
                 **item.to_dict(),
                 "status": "pending",
                 "error": "",
+                "backup_path": str(backup_path) if backup_path.is_file() else "",
             }
             for item in moves
         ],
@@ -335,45 +646,36 @@ def apply_organize_plan(
 
     for index, item in enumerate(moves):
         row = manifest["items"][index]
-        source = Path(item.source_folder)
-        target = Path(item.target_folder)
-        target_path = Path(item.target_path)
         try:
-            if not _within(target, root):
-                raise ValueError("目标目录超出谱面根目录")
-            if source.resolve() == root.resolve() or _within(root, source):
-                raise ValueError("源目录包含谱面根目录")
+            source, target, source_path, target_path = _row_paths(row, root)
             if not source.is_dir():
                 raise ValueError("源目录已不存在")
             if target.exists():
                 raise ValueError("目标目录已存在")
-            new_key = db.location_key(item.key, target, target_path)
-            if new_key != item.key and db.get(new_key) is not None:
-                raise ValueError(f"目标条目编号 {new_key} 已被占用")
+            row["new_key"] = db.location_key(item.key, target, target_path)
+            row["entry_before"] = deepcopy(db.get(item.key))
+            _matching_entry(db, row, source, target, source_path, target_path)
+            row["folder_identity"] = _folder_identity(source, source_path)
+            row["status"] = "moving"
+            _write_json(manifest_path, manifest)
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(source), str(target))
-            try:
-                entry = db.move_entry(
-                    item.key,
-                    target,
-                    target_path,
-                    category=item.old_category,
-                    band=item.old_band,
-                    collection=item.old_collection,
-                )
-            except Exception as exc:
-                try:
-                    shutil.move(str(target), str(source))
-                except Exception as rollback_exc:
-                    raise RuntimeError(
-                        f"数据库更新失败，且回滚失败：{exc}；{rollback_exc}"
-                    ) from exc
-                raise
+            persist = lambda: _write_json(manifest_path, manifest)
+            relative = source_path.relative_to(source)
+            _relocate_folder(source, target, relative, row, persist, "apply")
+            db.move_entry(
+                item.key, target, target_path,
+                category=item.old_category, band=item.old_band,
+                collection=item.old_collection,
+            )
+            db.save()
+            _finish_copy(source, target, relative, row, persist, "apply")
             row["status"] = "moved"
-            row["new_key"] = str(entry.get("key") or "")
             result.moved += 1
         except Exception as exc:
-            row["status"] = "failed"
+            # 已落盘的意图保留，可在下次启动恢复；不得伪装成不可撤销的 failed。
+            if row["status"] != "moving":
+                row["status"] = "failed"
+            db.load()
             row["error"] = str(exc)
             result.failed += 1
             result.errors.append(f"{item.song}: {exc}")
@@ -401,7 +703,7 @@ def latest_manifest(history_dir: Path | str) -> Path | None:
             continue
         items = payload.get("items")
         if isinstance(items, list) and any(
-            isinstance(item, dict) and item.get("status") == "moved"
+            isinstance(item, dict) and item.get("status") in _RECOVERABLE
             for item in items
         ):
             return path
@@ -437,13 +739,17 @@ def list_organize_manifests(history_dir: Path | str) -> list[dict[str, Any]]:
                 "root": str(payload.get("root") or ""),
                 "backup_path": str(payload.get("backup_path") or ""),
                 "total": len(items),
-                "moved": counts.get("moved", 0),
+                "moved": sum(counts.get(state, 0) for state in _RECOVERABLE),
                 "failed": counts.get("failed", 0),
                 "undone": counts.get("undone", 0),
                 "pending": counts.get("pending", 0),
                 "counts": counts,
-                "can_undo": counts.get("moved", 0) > 0,
-                "items": [row for row in items if isinstance(row, dict)],
+                "can_undo": any(counts.get(state, 0) for state in _RECOVERABLE),
+                "items": [
+                    {**row, "journal_status": row.get("status"),
+                     "status": "moved" if row.get("status") in _RECOVERABLE else row.get("status")}
+                    for row in items if isinstance(row, dict)
+                ],
             }
         )
     return records
@@ -471,12 +777,20 @@ def undo_manifest(
     def selected(row: dict[str, Any]) -> bool:
         return selected_keys is None or str(row.get("key") or "") in selected_keys
 
+    # Older v1 manifests stored the backup path only at the top level.
+    for row in items:
+        if isinstance(row, dict):
+            row.setdefault("backup_path", manifest.get("backup_path", ""))
+
     if not any(
         isinstance(row, dict)
-        and row.get("status") == "moved"
+        and row.get("status") in _RECOVERABLE
         and selected(row)
         for row in items
     ):
+        if any(isinstance(row, dict) and row.get("status") == "undone" and selected(row)
+               for row in items):
+            return OrganizeResult(mode="undo", manifest_path=str(path))
         raise ValueError(
             "没有可撤销的勾选条目"
             if selected_keys is not None
@@ -498,55 +812,83 @@ def undo_manifest(
         row = items[index]
         if (
             not isinstance(row, dict)
-            or row.get("status") != "moved"
+            or row.get("status") not in _RECOVERABLE
             or not selected(row)
         ):
             continue
-        current = Path(str(row.get("target_folder") or ""))
-        original = Path(str(row.get("source_folder") or ""))
-        original_path = Path(str(row.get("source_path") or ""))
         try:
-            if not current.is_dir():
-                raise ValueError("整理后的目录已不存在")
-            if original.exists():
-                raise ValueError("原目录位置已被占用")
-            if current.resolve() == root.resolve() or not _within(current, root):
-                raise ValueError("整理后的目录超出谱面根目录")
-            found = None
-            new_key = str(row.get("new_key") or "")
-            if new_key and db.get(new_key) is not None:
-                found = (new_key, db.get(new_key) or {})
-            if found is None:
-                found = db.find_by_folder(current)
-            if found is None:
-                raise ValueError("谱面库中找不到对应条目")
-            current_key, _entry = found
-            restored_key = db.location_key(current_key, original, original_path)
-            if restored_key != current_key and db.get(restored_key) is not None:
-                raise ValueError(f"原条目编号 {restored_key} 已被占用")
-            original.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(current), str(original))
-            try:
-                db.move_entry(
-                    current_key,
-                    original,
-                    original_path,
-                    category=str(row.get("old_category") or ""),
-                    band=str(row.get("old_band") or ""),
-                    collection=str(row.get("old_collection") or ""),
+            original, current, original_path, current_path = _row_paths(row, root)
+            current_key, entry = _matching_entry(
+                db, row, original, current, original_path, current_path
+            )
+            persist = lambda: _write_json(path, manifest)
+            relative = original_path.relative_to(original)
+            rollback_copy = _rollback_copy(original, current, relative, row, persist)
+            transfer = row.get("transfer") or {}
+            resume_undo_copy = transfer.get("mode") == "undo" and transfer.get("phase") != "complete"
+            at_original = original.is_dir() and not current.exists()
+            if not rollback_copy and not resume_undo_copy:
+                if original.exists() and current.exists():
+                    raise ValueError("原目录位置已被占用")
+                if at_original and row["status"] not in {"moving", "undoing"}:
+                    raise ValueError("原目录位置已被占用")
+                actual, chart = (original, original_path) if at_original else (current, current_path)
+                if not actual.is_dir():
+                    raise ValueError("谱面目录已不存在")
+                identity = row.get("folder_identity")
+                if identity:
+                    if _folder_identity(actual, chart) != identity:
+                        raise ValueError("谱面目录身份与整理记录不符")
+                else:
+                    # v1 cannot prove an interrupted old-source index's identity.
+                    if at_original or Path(str(entry.get("folder") or "")).resolve() != current.resolve():
+                        raise ValueError("旧整理记录缺少目录身份，不能安全恢复旧源索引")
+                    row["folder_identity"] = _folder_identity(actual, chart)
+                    row["entry_before"] = deepcopy(entry)
+                # An apply-copy may have been stopped during retired-source cleanup.
+                if transfer.get("mode") == "apply" and transfer.get("phase") != "complete":
+                    _finish_copy(original, current, relative, row, persist, "apply")
+            row["status"] = "undoing"
+            persist()
+            if resume_undo_copy or (not at_original and not rollback_copy):
+                original.parent.mkdir(parents=True, exist_ok=True)
+                _relocate_folder(current, original, relative, row, persist, "undo")
+            db.move_entry(
+                current_key, original, original_path,
+                category=str(row.get("old_category") or ""),
+                band=str(row.get("old_band") or ""),
+                collection=str(row.get("old_collection") or ""),
+            )
+            db.save()
+            if rollback_copy:
+                # Original remains verified and intact; retire only our published
+                # duplicate, after index recovery has committed successfully.
+                _verified_tree(original, transfer["source_identity"], transfer["tree_digest"], relative)
+                stage, _retired = _copy_paths(transfer, original, current)
+                rollback_retired = current.with_name(
+                    f".{current.name}.adofai-rollback-{transfer['token']}"
                 )
-            except Exception as exc:
-                try:
-                    shutil.move(str(original), str(current))
-                except Exception as rollback_exc:
-                    raise RuntimeError(
-                        f"数据库回滚失败：{exc}；{rollback_exc}"
-                    ) from exc
-                raise
+                if current.exists():
+                    _verified_tree(current, transfer["copy_identity"], transfer["tree_digest"], relative)
+                    if rollback_retired.exists():
+                        raise ValueError("回滚清理暂存目录已被占用")
+                    current.rename(rollback_retired)
+                if rollback_retired.exists():
+                    _remove_owned(rollback_retired, transfer["copy_identity"], transfer["source_inventory"])
+                if stage.exists() and isinstance(transfer.get("stage_id"), dict):
+                    _remove_owned(
+                        stage, transfer["stage_id"],
+                        transfer["source_inventory"] if transfer.get("copy_identity") else None,
+                    )
+                row["folder_identity"] = transfer["source_identity"]
+                transfer["phase"] = "complete"
+            else:
+                _finish_copy(current, original, relative, row, persist, "undo")
             row["status"] = "undone"
             row["undo_error"] = ""
             result.moved += 1
         except Exception as exc:
+            db.load()
             row["undo_error"] = str(exc)
             result.failed += 1
             result.errors.append(f"{row.get('song') or '谱面'}: {exc}")

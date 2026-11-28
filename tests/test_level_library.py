@@ -21,6 +21,115 @@ def _level(tuf_id=17776, song="Beneath the Vortex", charter="BeholdenEagle"):
     )
 
 
+def test_independent_snapshots_preserve_commits_and_stale_ui_save(tmp_path):
+    path = tmp_path / "library.json"
+    ui = LevelLibraryDB(path)
+    scan = LevelLibraryDB(path)
+    ui.upsert(_level(101), tmp_path / "download.ard")
+    ui.save()
+    scan.upsert(_level(102), tmp_path / "scanned.ard")
+    scan.save()
+    ui.upsert(_level(103), tmp_path / "later.ard")
+    ui.save()
+    assert {row["tuf_id"] for row in LevelLibraryDB(path).all()} == {101, 102, 103}
+
+
+@pytest.mark.parametrize("operation", ["update", "delete"])
+def test_conflicting_snapshot_never_resurrects_or_overwrites(tmp_path, operation):
+    path = tmp_path / "library.json"
+    first = LevelLibraryDB(path)
+    key = first.upsert(_level(), tmp_path / "chart.ard")["key"]
+    first.save()
+    stale = LevelLibraryDB(path)
+    if operation == "delete":
+        first.delete(key)
+    else:
+        first.get(key)["song"] = "New title"
+    first.save()
+    stale.get(key)["charter"] = "Stale edit"
+    with pytest.raises(ValueError, match="冲突"):
+        stale.save()
+    current = LevelLibraryDB(path).get(key)
+    assert current is None if operation == "delete" else current["song"] == "New title"
+
+
+def test_stale_unchanged_snapshot_does_not_restore_deleted_entry(tmp_path):
+    path = tmp_path / "library.json"
+    first = LevelLibraryDB(path)
+    key = first.upsert(_level(), tmp_path / "chart.ard")["key"]
+    first.save()
+    stale = LevelLibraryDB(path)
+    first.delete(key)
+    first.save()
+    stale.save()
+    assert LevelLibraryDB(path).get(key) is None
+
+
+def test_legacy_rows_with_missing_inner_key_and_timestamps_can_be_edited(tmp_path):
+    path = tmp_path / "library.json"
+    chart = tmp_path / "chart.ard"
+    chart.write_text("legacy", encoding="utf-8")
+    row = {"song": "Legacy", "path": str(chart), "source": "download"}
+    path.write_text(json.dumps({"schema_version": LIBRARY_SCHEMA_VERSION,
+                                "entries": {"file:legacy": row}}), encoding="utf-8")
+    db = LevelLibraryDB(path)
+    assert db.get("file:legacy")["key"] == "file:legacy"
+    db.get("file:legacy")["song"] = "Edited Legacy"
+    db.save()
+    again = LevelLibraryDB(path)
+    assert again.get("file:legacy")["song"] == "Edited Legacy"
+
+
+def test_legacy_row_missing_defaults_survives_schema_migration(tmp_path):
+    path = tmp_path / "library.json"
+    row = {"song": "Legacy Download", "path": str(tmp_path / "missing.ard"),
+           "source": "download"}
+    path.write_text(json.dumps({"schema_version": LIBRARY_SCHEMA_VERSION - 1,
+                                "entries": {"file:legacy": row}}), encoding="utf-8")
+    db = LevelLibraryDB(path)
+    assert db.get("file:legacy")["song"] == "Legacy Download"
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["schema_version"] == LIBRARY_SCHEMA_VERSION
+    assert saved["entries"]["file:legacy"]["key"] == "file:legacy"
+
+
+def test_legacy_defaults_are_stable_across_seconds_and_still_detect_conflicts(tmp_path, monkeypatch):
+    import adofai_publisher.level_library as library
+
+    path = tmp_path / "library.json"
+    path.write_text(json.dumps({"schema_version": LIBRARY_SCHEMA_VERSION,
+                                "entries": {"file:legacy": {"song": "Legacy"}}}), encoding="utf-8")
+    monkeypatch.setattr(library, "_now", lambda: "2026-11-28T12:00:00")
+    first = LevelLibraryDB(path)
+    monkeypatch.setattr(library, "_now", lambda: "2026-11-29T12:00:00")
+    stale = LevelLibraryDB(path)
+    first.get("file:legacy")["song"] = "New title"
+    first.save()
+    stale.get("file:legacy")["song"] = "Stale title"
+    with pytest.raises(ValueError, match="冲突"):
+        stale.save()
+    assert LevelLibraryDB(path).get("file:legacy")["song"] == "New title"
+
+
+def test_schema_migration_conflict_keeps_concurrent_commit_and_does_not_crash(tmp_path, monkeypatch):
+    path = tmp_path / "library.json"
+    path.write_text(json.dumps({"schema_version": LIBRARY_SCHEMA_VERSION - 1,
+                                "entries": {"file:legacy": {"song": "Legacy"}}}), encoding="utf-8")
+    original = LevelLibraryDB._migrate_entries
+
+    def migrate_with_concurrent_edit(self, version):
+        count = original(self, version)
+        self.get("file:legacy")["song"] = "Migrated"
+        current = json.loads(path.read_text(encoding="utf-8"))
+        current["entries"]["file:legacy"]["song"] = "Concurrent title"
+        path.write_text(json.dumps(current), encoding="utf-8")
+        return count
+
+    monkeypatch.setattr(LevelLibraryDB, "_migrate_entries", migrate_with_concurrent_edit)
+    LevelLibraryDB(path)  # A real migration save conflict must not fail startup.
+    assert json.loads(path.read_text(encoding="utf-8"))["entries"]["file:legacy"]["song"] == "Concurrent title"
+
+
 def test_upsert_and_reload(tmp_path):
     library = tmp_path / "library.json"
     chart = tmp_path / "chart.ard"
