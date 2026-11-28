@@ -264,7 +264,10 @@ def test_main_window_shell_and_styleguide(tmp_path, monkeypatch):
     monkeypatch.setenv("ADOFAI_TUF_HOME", str(tmp_path))
     monkeypatch.setenv("ADOFAI_NO_AUTOLOGIN", "1")
     app = QApplication.instance() or QApplication([])
-    window = MainWindow(Settings(tmp_path / "settings.json"))
+    settings = Settings(tmp_path / "settings.json")
+    # 本用例只测外壳和主题；不启动可能跨过窗口清理阶段的联网更新线程。
+    settings.set("auto_check_updates", False)
+    window = MainWindow(settings)
     try:
         assert window.stack.count() == len(NAV_ITEMS) == 7
         assert isinstance(window.stack, AnimatedStack)
