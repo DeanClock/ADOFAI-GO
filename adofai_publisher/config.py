@@ -117,6 +117,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "umm_installer_dir": "",
     "umm_game_dir": "",
     "adofaitools_token": "",
+    "adofaitools_mod_bindings": {},
     "bridge_auto_install": False,
     "game_hotkey_enabled": True,
     "game_hotkey": "Alt+X",

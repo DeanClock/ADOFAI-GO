@@ -7,6 +7,7 @@ from typing import Any
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -23,7 +24,9 @@ from PySide6.QtWidgets import (
 )
 
 from ..config import DEFAULT_SETTINGS, Settings
-from ..adofaitools import RESOURCE_TYPES, load_token
+from ..adofaitools import (
+    RESOURCE_TYPES, installed_match, load_token,
+)
 from ..game_bridge import get_bridge_status
 from ..hotkey import parse_hotkey, qt_key_name
 from ..umm import DEFAULT_UMM_MIRROR, UMM_DOWNLOAD_ERROR_PREFIX, UMM_MIRRORS
@@ -74,7 +77,8 @@ class UmmPage(QWidget):
     updateRequested = Signal(str)
     updateCancelRequested = Signal()
     toolsLoginRequested = Signal()
-    toolsRefreshRequested = Signal(str)
+    toolsRefreshRequested = Signal(object)
+    toolsDetailRequested = Signal(object)
     toolsDownloadRequested = Signal(object)
     actionRequested = Signal(str, dict)
 
@@ -405,6 +409,28 @@ class UmmPage(QWidget):
         self.tools_refresh_button.clicked.connect(self._refresh_tools)
         tools_head.addWidget(self.tools_refresh_button)
         self.tools_card.body.addLayout(tools_head)
+        search_row = QHBoxLayout()
+        self.tools_search_input = QLineEdit()
+        self.tools_search_input.setPlaceholderText("搜索当前类型的在线资源（Enter 搜索）")
+        self.tools_search_input.setClearButtonEnabled(True)
+        self.tools_search_input.returnPressed.connect(self._search_tools)
+        search_row.addWidget(self.tools_search_input, 1)
+        self.tools_search_button = QPushButton("搜索")
+        self.tools_search_button.setObjectName("TaskAction")
+        self.tools_search_button.clicked.connect(self._search_tools)
+        search_row.addWidget(self.tools_search_button)
+        self.tools_card.body.addLayout(search_row)
+        filter_row = QHBoxLayout()
+        self.tools_filter_combo = ChoiceCombo()
+        for label, value in (("全部资源", "all"), ("已关联本地模组", "installed")):
+            self.tools_filter_combo.addItem(label, value)
+        self.tools_filter_combo.currentIndexChanged.connect(self._render_tools_items)
+        filter_row.addWidget(self.tools_filter_combo)
+        self.tools_scope = QLabel("请在详情中自行选择版本和文件；本地关联仅展示版本信息，不判断新旧。")
+        self.tools_scope.setObjectName("Faint")
+        self.tools_scope.setWordWrap(True)
+        filter_row.addWidget(self.tools_scope, 1)
+        self.tools_card.body.addLayout(filter_row)
         self.tools_list = QVBoxLayout()
         self.tools_list.setSpacing(8)
         self.tools_card.body.addLayout(self.tools_list)
@@ -420,7 +446,13 @@ class UmmPage(QWidget):
         tools_outer.addStretch(1)
         self._tools_items: list[dict[str, Any]] = []
         self._tools_page = 0
-        self._tools_total = 0
+        self._tools_total: int | None = None
+        self._tools_keyword = ""
+        self._tools_request_id = 0
+        self._tools_pending: dict[str, Any] | None = None
+        self._tools_installed: list[dict[str, Any]] = []
+        self._tools_download_busy = False
+        self._tools_detail_dialog: QDialog | None = None
         self._refresh_tools_status()
         self._refresh_hotkey_controls()
 
@@ -673,6 +705,9 @@ class UmmPage(QWidget):
         self.tools_status.setText("正在检查登录态…")
         self.toolsLoginRequested.emit()
 
+    def set_tools_login_progress(self, message: str) -> None:
+        self.tools_status.setText(message)
+
     def set_tools_login_done(self) -> None:
         self.tools_login_button.setEnabled(True)
         self._refresh_tools_status()
@@ -684,72 +719,101 @@ class UmmPage(QWidget):
         self._show_message("登录失败", message, "error")
 
     def _on_tools_type_changed(self) -> None:
+        self.tools_search_input.clear()
+        self._tools_keyword = ""
         if load_token(self.settings):
             self._refresh_tools()
 
-    def _refresh_tools(self) -> None:
-        token = load_token(self.settings)
-        if not token:
-            self._show_message(
-                "需要登录",
-                "请先点「登录 ADOFAI Tools」，登录后再刷新列表。",
-                "warn",
-            )
-            return
-        resource_type = self.tools_type_combo.currentData() or "MOD"
-        self.tools_status.setText("正在加载列表…")
-        self._tools_page = 1
-        self.toolsRefreshRequested.emit(f"{resource_type}|1")
+    def _search_tools(self) -> None:
+        self._tools_keyword = self.tools_search_input.text().strip()
+        self._refresh_tools()
 
-    def _load_more_tools(self) -> None:
-        token = load_token(self.settings)
-        if not token:
+    def _scan_tools_installed(self) -> None:
+        from ..adofaitools import installed_mods
+        self._tools_installed = installed_mods(self.settings)
+
+    def _refresh_tools(self, _checked: bool = False) -> None:
+        if not load_token(self.settings):
+            self._show_message("需要登录", "请先点「登录 ADOFAI Tools」，登录后再刷新列表。", "warn")
             return
-        resource_type = self.tools_type_combo.currentData() or "MOD"
-        self._tools_page += 1
+        self._scan_tools_installed()
+        self._tools_page = 0
+        self._tools_total = None
+        self._tools_items = []
+        self._render_tools_items()
+        self._request_tools_page(1)
+
+    def _request_tools_page(self, page: int) -> None:
+        self._tools_request_id += 1
+        request = {"resource_type": self.tools_type_combo.currentData() or "MOD",
+                   "page": page, "keyword": self._tools_keyword,
+                   "request_id": self._tools_request_id}
+        self._tools_pending = request
+        self.tools_status.setText("正在加载列表…")
         self.tools_more_button.setEnabled(False)
         self.tools_more_button.setText("加载中…")
-        self.toolsRefreshRequested.emit(f"{resource_type}|{self._tools_page}")
+        self.toolsRefreshRequested.emit(request)
+
+    def accepts_tools_response(self, request: dict[str, Any]) -> bool:
+        return bool(self._tools_pending and request.get("request_id") == self._tools_pending["request_id"])
+
+    def _load_more_tools(self) -> None:
+        if not load_token(self.settings) or self._tools_pending:
+            return
+        self._request_tools_page(self._tools_page + 1)
 
     def set_tools_items(self, payload: Any) -> None:
-        items: list[dict[str, Any]] = []
-        total = 0
-        page = 1
-        if isinstance(payload, dict):
-            items = [item for item in (payload.get("items") or []) if isinstance(item, dict)]
-            total = int(payload.get("total") or 0)
-            page = int(payload.get("page") or 1)
-        append = page > 1
-        if append:
-            self._tools_items.extend(items)
-        else:
-            self._tools_items = items
-            self._clear_tools_list()
-        self._tools_total = total or len(self._tools_items)
-        self._refresh_tools_status()
-        self.tools_more_button.setEnabled(True)
-        self.tools_more_button.setText("加载更多")
-        if not self._tools_items:
-            self.tools_empty.setText("没有可用的在线资源。")
-            self.tools_empty.show()
-            self.tools_more_button.hide()
+        if not isinstance(payload, dict) or not self.accepts_tools_response(payload):
             return
-        self.tools_empty.hide()
-        for item in items:
-            self.tools_list.addWidget(self._tools_row(item))
-        remaining = self._tools_total - len(self._tools_items)
-        if remaining > 0:
-            self.tools_more_button.setText(f"加载更多（还有 {remaining} 个）")
-            self.tools_more_button.show()
-        else:
-            self.tools_more_button.hide()
-
-    def set_tools_error(self, message: str) -> None:
+        self._tools_pending = None
+        self._tools_page = int(payload.get("page") or 1)
+        items = [i for i in payload.get("items", []) if isinstance(i, dict)]
+        if self._tools_page == 1:
+            self._tools_items = []
+        seen = {(i.get("resource_type"), i.get("slug")) for i in self._tools_items}
+        self._tools_items.extend(i for i in items if (i.get("resource_type"), i.get("slug")) not in seen)
+        total_known = payload.get("total_known", payload.get("total") is not None)
+        # normalize_list's fallback is the page length, not a global total.
+        self._tools_total = int(payload.get("total") or 0) if total_known else None
         self._refresh_tools_status()
         self.tools_more_button.setEnabled(True)
-        self.tools_more_button.setText("加载更多")
-        if self._tools_page > 1:
-            self._tools_page -= 1
+        if self._tools_total is None:
+            self.tools_more_button.setText("加载更多")
+            self.tools_more_button.setVisible(bool(items))
+        else:
+            remaining = self._tools_total - len(self._tools_items)
+            self.tools_more_button.setText(f"加载更多（还有 {remaining} 个）")
+            self.tools_more_button.setVisible(remaining > 0 and bool(items))
+        count = (f"{len(self._tools_items)} 个资源已加载（站点未提供总数）"
+                 if self._tools_total is None
+                 else f"当前已加载 {len(self._tools_items)} / {self._tools_total} 个资源")
+        self.tools_scope.setText(count + "；筛选仅作用于已加载结果。请在详情选择版本与文件。")
+        self._render_tools_items()
+
+    def _installed_tool(self, item: dict[str, Any]) -> dict[str, Any] | None:
+        from ..adofaitools import mod_bindings
+        return installed_match(item, self._tools_installed, mod_bindings(self.settings))
+
+    def _render_tools_items(self, *_args) -> None:
+        self._clear_tools_list()
+        mode = self.tools_filter_combo.currentData() or "all"
+        visible = 0
+        for item in self._tools_items:
+            local = self._installed_tool(item)
+            if mode == "installed" and local is None:
+                continue
+            self.tools_list.addWidget(self._tools_row(item))
+            visible += 1
+        self.tools_empty.setText("没有符合当前搜索 / 筛选的资源。" if self._tools_items else "没有可用的在线资源。")
+        self.tools_empty.setVisible(not visible)
+
+    def set_tools_error(self, message: str, request: dict[str, Any] | None = None) -> None:
+        if request is not None and not self.accepts_tools_response(request):
+            return
+        self._tools_pending = None
+        self._refresh_tools_status()
+        self.tools_more_button.setEnabled(True)
+        self.tools_more_button.setText("加载更多（重试）")
         self.tools_empty.setText("加载失败，请重试。")
         if not self._tools_items:
             self.tools_empty.show()
@@ -772,9 +836,10 @@ class UmmPage(QWidget):
         info_box.setSpacing(2)
         name = QLabel(str(item.get("display_name") or item.get("slug") or ""))
         name.setObjectName("Value")
+        name.setTextFormat(Qt.TextFormat.PlainText)
         summary = str(item.get("summary") or "")
-        meta_parts = [part for part in (str(item.get("version") or ""), summary) if part]
-        meta = QLabel(" · ".join(meta_parts) or "—")
+        meta = QLabel(summary or "—")
+        meta.setTextFormat(Qt.TextFormat.PlainText)
         meta.setObjectName("Muted")
         meta.setWordWrap(True)
         info_box.addWidget(name)
@@ -785,28 +850,91 @@ class UmmPage(QWidget):
             stat = QLabel(f"{downloads} 次下载")
             stat.setObjectName("Faint")
             row.addWidget(stat, 0, Qt.AlignmentFlag.AlignVCenter)
-        button = QPushButton("下载并安装")
-        button.setObjectName("TaskAction")
-        button.clicked.connect(lambda _=False, data=item: self._download_tool(data))
-        row.addWidget(button)
+        local = self._installed_tool(item)
+        if local:
+            local_label = QLabel(f"已关联本地版本：{local.get('version') or '未知'}")
+            local_label.setTextFormat(Qt.TextFormat.PlainText)
+            local_label.setObjectName("Muted")
+            info_box.addWidget(local_label)
+        detail = QPushButton("查看详情并选择版本")
+        detail.setObjectName("TaskAction")
+        detail.setEnabled(not self._tools_download_busy)
+        detail.clicked.connect(lambda _=False, data=item: self._open_tool_detail(data))
+        row.addWidget(detail)
         return frame
 
+    def _open_tool_detail(self, item: dict[str, Any]) -> None:
+        self._tools_detail_request_id = getattr(self, "_tools_detail_request_id", 0) + 1
+        self.toolsDetailRequested.emit({**item, "_detail_request_id": self._tools_detail_request_id})
+
+    def set_tools_detail(self, payload: dict[str, Any]) -> None:
+        from .online_mod_dialog import OnlineModDialog
+        item = payload["item"]
+        if item.get("_detail_request_id") != getattr(self, "_tools_detail_request_id", None):
+            return
+        self._scan_tools_installed()
+        if self._tools_detail_dialog is not None:
+            self._tools_detail_dialog.close()
+            self._tools_detail_dialog.deleteLater()
+        dialog = OnlineModDialog(item, payload["detail"], self._tools_installed, self._installed_tool(item), self)
+        dialog.installRequested.connect(self._download_tool)
+        dialog.bindingRequested.connect(lambda mod_id: self._bind_tool(item, mod_id, dialog))
+        self._tools_detail_dialog = dialog
+        dialog.show()
+
+    def _bind_tool(self, item: dict[str, Any], mod_id: str, dialog: Any) -> None:
+        from ..adofaitools import bind_installed_mod
+        bind_installed_mod(self.settings, item, mod_id)
+        dialog.local = self._installed_tool(item)
+        dialog._fill_files()
+        self._render_tools_items()
+
+    def set_tools_detail_error(self, message: str, item: dict[str, Any]) -> None:
+        if item.get("_detail_request_id") == getattr(self, "_tools_detail_request_id", None):
+            self._refresh_tools_status()
+            self._show_message("详情加载失败", message, "error")
+
     def _download_tool(self, item: dict[str, Any]) -> None:
+        if self._tools_download_busy or self._action_busy:
+            self._show_message("请稍候", "另一项安装 / 替换尚未完成。", "warn")
+            return
         if not str(item.get("slug") or ""):
             self._show_message("无法下载", "该资源缺少标识，无法解析下载地址。", "warn")
             return
-        if QMessageBox.question(
-            self,
-            "下载并安装",
-            f"将下载「{item.get('display_name') or item.get('slug')}」并解压到游戏 Mods 目录。\n\n"
-            "第三方资源，安装风险由使用者自行承担。继续吗？",
-        ) != QMessageBox.StandardButton.Yes:
+        if ("selected_version_id" not in item or not item.get("version")
+                or not item.get("download_url")):
+            self._open_tool_detail(item)
             return
+        self._scan_tools_installed()
+        local = self._installed_tool(item)
+        data = dict(item)
+        target = (f"将下载「{item.get('display_name') or item.get('slug')}」的所选版本 {item['version']}，"
+                  f"文件：{item.get('file_name') or '未命名文件'}，并解压到游戏 Mods 目录。")
+        if local:
+            data.update(replace_mod_id=local["id"], expected_installed_version=str(local.get("version") or ""))
+            target += (f"\n将手动替换本地 {local['id']}：{local.get('version') or '未知'} → {item['version']}。\n"
+                       "不判断版本新旧，请自行核对兼容性。替换前会保留完整备份"
+                       "（位于应用数据目录 backups/adofaitools）。"
+                       "运行文件按所选包替换，不沿用旧库；仅自动保留所选包未覆盖的常见配置"
+                       "（JSON/XML/CFG/INI/YAML/TOML，不含运行清单）。其他数据需从备份手动恢复。"
+                       "请先关闭游戏；建议自行另存备份。")
+        if QMessageBox.question(self, "手动替换所选版本" if local else "下载并安装所选版本",
+                               target + "\n\n第三方资源，安装风险由使用者自行承担。继续吗？",
+                               QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                               QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        self._tools_download_busy = True
+        self.set_action_busy(True, "正在下载 / 安装在线模组…")
+        self._render_tools_items()
         self.tools_status.setText(f"正在下载 {item.get('display_name') or item.get('slug')}…")
-        self.toolsDownloadRequested.emit(item)
+        self.toolsDownloadRequested.emit(data)
 
     def set_tools_download_done(self, message: str) -> None:
+        self._tools_download_busy = False
+        self.set_action_busy(False)
         self._refresh_tools_status()
+        self._scan_tools_installed()
+        self._render_tools_items()
         self.refresh()
         self._show_message("安装完成", message, "ok")
 
@@ -814,7 +942,10 @@ class UmmPage(QWidget):
         self.tools_status.setText(message)
 
     def set_tools_download_failed(self, message: str) -> None:
+        self._tools_download_busy = False
+        self.set_action_busy(False)
         self._refresh_tools_status()
+        self._render_tools_items()
         self._show_message("下载失败", message, "error")
 
     def _do_install_umm(self) -> None:

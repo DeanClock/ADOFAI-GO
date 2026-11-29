@@ -123,6 +123,7 @@ from ..workers import (
     AdofaiToolsLoginWorker,
     AdofaiToolsDownloadWorker,
     AdofaiToolsListWorker,
+    AdofaiToolsDetailWorker,
     UmmActionWorker,
     UmmUpdateWorker,
     UpdateCheckWorker,
@@ -543,6 +544,7 @@ class MainWindow(QMainWindow):
         self.umm.actionRequested.connect(self._start_umm_action)
         self.umm.toolsLoginRequested.connect(self._login_adofaitools)
         self.umm.toolsRefreshRequested.connect(self._load_adofaitools_mods)
+        self.umm.toolsDetailRequested.connect(self._load_adofaitools_detail)
         self.umm.toolsDownloadRequested.connect(self._download_adofaitools_mod)
         self.umm.hotkeyChanged.connect(self._reload_hotkey)
         self.umm.hotkeyRecordingChanged.connect(self._hotkey.set_paused)
@@ -3620,6 +3622,9 @@ class MainWindow(QMainWindow):
             return
         worker = AdofaiToolsLoginWorker(self.settings)
         self._tools_login_worker = worker
+        worker.log.connect(
+            lambda message: _post_to_ui_thread(self, self.umm.set_tools_login_progress, message)
+        )
         worker.finished.connect(
             lambda _token: _post_to_ui_thread(self, self.umm.set_tools_login_done)
         )
@@ -3634,29 +3639,37 @@ class MainWindow(QMainWindow):
     def _on_tools_login_finished(self) -> None:
         self._tools_login_worker = None
 
-    def _load_adofaitools_mods(self, request: str) -> None:
+    def _load_adofaitools_mods(self, request: dict[str, Any]) -> None:
+        request = dict(request)
         token = load_token(self.settings)
         if not token:
-            self.umm.set_tools_error("请先登录 ADOFAI Tools")
+            self.umm.set_tools_error("请先登录 ADOFAI Tools", request)
             return
-        resource_type, _, page_text = str(request or "").partition("|")
-        try:
-            page = max(1, int(page_text or "1"))
-        except ValueError:
-            page = 1
-        worker = AdofaiToolsListWorker(token, resource_type or "MOD", page)
+        worker = AdofaiToolsListWorker(token, request["resource_type"], request["page"],
+                                      keyword=request["keyword"], request_id=request["request_id"])
         self._start_worker(
-            worker,
-            on_finished=self.umm.set_tools_items,
-            on_failed=self._on_adofaitools_list_failed,
+            worker, on_finished=self.umm.set_tools_items,
+            on_failed=lambda message: self._on_adofaitools_list_failed(message, request),
         )
 
-    def _on_adofaitools_list_failed(self, message: str) -> None:
+    def _on_adofaitools_list_failed(self, message: str, request: dict[str, Any]) -> None:
+        if not self.umm.accepts_tools_response(request):
+            return
         if "登录已失效" in str(message):
             clear_token()
             self.settings.set("adofaitools_token", "")
             self.settings.save()
-        self.umm.set_tools_error(message)
+        self.umm.set_tools_error(message, request)
+
+    def _load_adofaitools_detail(self, item: dict[str, Any]) -> None:
+        item = dict(item)
+        token = load_token(self.settings)
+        if not token:
+            self.umm.set_tools_detail_error("请先登录 ADOFAI Tools", item)
+            return
+        worker = AdofaiToolsDetailWorker(token, item)
+        self._start_worker(worker, on_finished=self.umm.set_tools_detail,
+                           on_failed=lambda message: self.umm.set_tools_detail_error(message, item))
 
     def _download_adofaitools_mod(self, item: Any) -> None:
         token = load_token(self.settings)
@@ -3664,10 +3677,9 @@ class MainWindow(QMainWindow):
             self.umm.set_tools_download_failed("请先登录 ADOFAI Tools")
             return
         worker = AdofaiToolsDownloadWorker(token, dict(item), self.settings)
-        worker.progress.connect(self.umm.set_tools_download_progress)
-        worker.finished.connect(self.umm.set_tools_download_done)
-        worker.failed.connect(self.umm.set_tools_download_failed)
-        self._start_worker(worker)
+        worker.progress.connect(lambda message: _post_to_ui_thread(self, self.umm.set_tools_download_progress, message))
+        self._start_worker(worker, on_finished=self.umm.set_tools_download_done,
+                           on_failed=self.umm.set_tools_download_failed)
 
     def _apply_theme(self) -> None:
         theme = self.settings.get("theme") or "dark"

@@ -3,7 +3,9 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import re
 import time
+from urllib.parse import quote, urlsplit
 from pathlib import Path
 from typing import Any
 
@@ -81,6 +83,56 @@ def token_expired(token: str, *, leeway: int = 60) -> bool:
     return float(exp) <= time.time() + leeway
 
 
+def verify_token(token: str) -> bool:
+    """Verify a candidate against the authenticated identity endpoint, not a public list.
+
+    The site's client uses responseReturn='body': /users/me returns the user
+    object directly. Also accept an explicit code=0/data envelope. Never include
+    response bodies, identity details or transport exceptions in logs:
+    they may contain credentials. Redirects must not carry our bearer elsewhere.
+    """
+    if not token or token_expired(token):
+        return False
+    import requests
+
+    response = None
+    try:
+        response = requests.get(
+            ADOFAI_TOOLS_BASE + "/api/users/me",
+            headers=_headers(token),
+            timeout=10.0,
+            allow_redirects=False,
+        )
+        if response.status_code != 200:
+            return False
+        payload = response.json()
+        if not isinstance(payload, dict):
+            return False
+        if "code" in payload:
+            if type(payload["code"]) is not int or payload["code"] != 0:
+                return False
+            identity = payload.get("data")
+        else:
+            identity = payload
+        if not isinstance(identity, dict):
+            return False
+        user_id = identity.get("id")
+        username = identity.get("username")
+        return (
+            type(user_id) in (str, int) and bool(str(user_id).strip())
+            and isinstance(username, str) and bool(username.strip())
+            and not token_expired(token)
+        )
+    except Exception:
+        return False
+    finally:
+        if response is not None:
+            try:
+                response.close()
+            except Exception:
+                pass
+
+
 def save_token(token: str) -> None:
     path = token_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -140,6 +192,8 @@ def list_mods(
     params: dict[str, Any] = {"page": page, "pageSize": page_size}
     if keyword:
         params["keyword"] = keyword
+        # Current website frontend uses `search`; keep the older keyword alias.
+        params["search"] = keyword
     if resource_type:
         params["resourceType"] = resource_type
     payload = _get("/api/mods", token, params)
@@ -152,9 +206,14 @@ def normalize_list(payload: Any) -> dict[str, Any]:
         data = payload.get("data", payload)
     items: list[dict[str, Any]] = []
     total = 0
+    total_known = False
     if isinstance(data, dict):
         raw_items = data.get("items") or data.get("list") or data.get("records") or []
-        total = int(data.get("total") or data.get("count") or 0)
+        total_value = data.get("total")
+        if total_value is None:
+            total_value = data.get("count")
+        total_known = total_value is not None
+        total = int(total_value or 0)
         if isinstance(raw_items, list):
             items = [normalize_mod(item) for item in raw_items if isinstance(item, dict)]
         elif isinstance(data.get("data"), list):
@@ -162,71 +221,191 @@ def normalize_list(payload: Any) -> dict[str, Any]:
     elif isinstance(data, list):
         items = [normalize_mod(item) for item in data if isinstance(item, dict)]
         total = len(items)
-    return {"items": items, "total": total or len(items)}
+    return {"items": items, "total": total if total_known else len(items),
+            "total_known": total_known}
 
 
 def normalize_mod(raw: dict[str, Any]) -> dict[str, Any]:
-    versions = raw.get("versions") or []
-    latest = raw.get("latestVersion")
-    latest_version = ""
-    download_url = ""
-    file_name = ""
-    version_id = ""
-    if isinstance(latest, dict):
-        latest_version = str(latest.get("versionId") or latest.get("version") or "")
-        version_id = str(latest.get("versionId") or "")
-        version_pk = str(latest.get("id") or "")
-        chosen = next(
-            (
-                item
-                for item in versions
-                if isinstance(item, dict)
-                and (str(item.get("id") or "") == version_pk
-                     or str(item.get("versionId") or "") == version_id)
-            ),
-            None,
-        )
-        if chosen is not None:
-            download_url, file_name = _pick_file(chosen)
-    if not download_url and isinstance(versions, list):
-        for item in versions:
-            if not isinstance(item, dict):
-                continue
-            download_url, file_name = _pick_file(item)
-            if download_url:
-                latest_version = latest_version or str(item.get("versionId") or "")
-                break
+    # Site latest pointers are not a recommendation. Downloads require an
+    # explicit version and file selection in the detail dialog.
     return {
         "id": str(raw.get("id") or ""),
         "slug": str(raw.get("slug") or ""),
         "display_name": str(raw.get("displayName") or raw.get("name") or ""),
         "summary": str(raw.get("summary") or ""),
         "resource_type": str(raw.get("resourceType") or "MOD"),
-        "version": latest_version,
+        "version": "",
         "downloads": int(raw.get("downloadCount") or raw.get("downloads") or 0),
         "updated_at": str(raw.get("updatedAt") or raw.get("publishedAt") or ""),
         "icon_url": str(raw.get("iconUrl") or ""),
-        "download_url": download_url,
-        "file_name": file_name,
+        "download_url": "",
+        "file_name": "",
         "raw": raw,
     }
 
 
-def _pick_file(version: dict[str, Any]) -> tuple[str, str]:
-    files = version.get("files") or []
-    for item in files:
-        if not isinstance(item, dict):
+def version_items(detail: dict[str, Any]) -> list[dict[str, Any]]:
+    """Use the site's author-defined versionType verbatim, never infer channels."""
+    versions = detail.get("versions") or []
+    if not isinstance(versions, list):
+        return []
+    return [{"id": str(v.get("id") or ""), "version": str(v.get("versionId") or ""),
+             "version_type": str(v.get("versionType") or ""),
+             "published_at": str(v.get("publishedAt") or v.get("createdAt") or ""),
+             "changelog": str(v.get("changelog") or ""),
+             "files": [f for f in (v.get("files") or []) if isinstance(f, dict)]}
+            for v in versions if isinstance(v, dict)]
+
+
+def resource_page_url(resource_type: str, slug: str) -> str:
+    return ADOFAI_TOOLS_BASE + "/#" + resource_path(resource_type, slug).removeprefix("/api")
+
+
+def resource_path(resource_type: str, slug: str) -> str:
+    if (resource_type not in RESOURCE_TYPES or not slug.strip()
+            or slug in {".", ".."} or any(c in slug for c in "/\\:%")
+            or any(ord(c) < 32 for c in slug)):
+        raise AdofaiToolsError("资源类型或标识无效")
+    return f"/api/mods/{resource_type}/{quote(slug, safe='')}"
+
+
+def same_package_version(manifest: str, selected: str) -> bool:
+    """Validate selected package identity only; never order or recommend versions."""
+    left, right = manifest.strip(), selected.strip()
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    def numbers(value: str):
+        if not re.fullmatch(r"[vV]?\d+(?:\.\d+)*", value):
+            return None
+        parts = [int(x) for x in value.lstrip("vV").split(".")]
+        while len(parts) > 1 and parts[-1] == 0:
+            parts.pop()
+        return tuple(parts)
+    a, b = numbers(left), numbers(right)
+    return a is not None and b is not None and a == b
+
+
+def installed_match(item: dict[str, Any], mods: list[dict[str, Any]], bindings: dict) -> dict[str, Any] | None:
+    """Match only saved install provenance or exact UMM ID, never fuzzy names."""
+    if item.get("resource_type", "MOD") != "MOD":
+        return None
+    slug = str(item.get("slug") or "")
+    mod_id = bindings.get(f"MOD/{slug}") or slug
+    matches = [m for m in mods if m.get("installed") and m.get("id") == mod_id]
+    return matches[0] if len(matches) == 1 else None
+
+
+def installed_mods(settings: Settings) -> list[dict[str, Any]]:
+    """Read the actual installed manifest, never the installer's cached version."""
+    from .umm import list_mods as local_mods
+    result = []
+    for item in local_mods(settings):
+        if not item.get("installed"):
             continue
-        if str(item.get("status") or "") not in {"", "READY"}:
+        try:
+            info = json.loads((Path(item["source"]) / "Info.json").read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
             continue
-        url = str(item.get("downloadUrl") or item.get("sourceUrl") or item.get("url") or "")
-        if url:
-            return url, str(item.get("name") or "")
-    return "", ""
+        if isinstance(info, dict) and info.get("Id"):
+            result.append({**item, "id": str(info["Id"]), "version": str(info.get("Version") or "")})
+    return result
+
+
+def mod_bindings(settings: Settings) -> dict[str, str]:
+    bindings = settings.get("adofaitools_mod_bindings") or {}
+    game = str(Path(str(settings.get("umm_game_dir") or "")).resolve()).casefold()
+    scoped = bindings.get(game, {}) if isinstance(bindings, dict) else {}
+    return dict(scoped) if isinstance(scoped, dict) else {}
+
+
+def bind_installed_mod(settings: Settings, item: dict[str, Any], mod_id: str) -> None:
+    bindings = dict(settings.get("adofaitools_mod_bindings") or {})
+    game = str(Path(str(settings.get("umm_game_dir") or "")).resolve()).casefold()
+    scoped = mod_bindings(settings)
+    key = f"{item.get('resource_type', 'MOD')}/{item.get('slug', '')}"
+    if mod_id:
+        scoped[key] = mod_id
+    else:
+        scoped.pop(key, None)
+    bindings[game] = scoped
+    settings.set("adofaitools_mod_bindings", bindings)
+    settings.save()
+
+
+def replace_installed_mod(settings: Settings, mod_id: str, archive: Path,
+                         expected_version: str, target_version: str) -> dict[str, Any]:
+    """Stage a fresh package, preserve unmatched configs, retain a complete backup.
+
+    Package ownership of arbitrary old files is unknown. Only common config-file
+    formats are carried forward; all other old data stays in the full backup
+    outside Mods, never mixed into the new runtime. UMM enable state is untouched.
+    """
+    import shutil
+    import stat
+    import tempfile
+    from .umm import (_commit_staged_directory, _extract_zip_safe, _mods_dir,
+                      _read_info_json, _safe_mod_dir, resolve_mod_dir)
+    root = _mods_dir(settings)
+    _safe_mod_dir(root, mod_id)
+    target = resolve_mod_dir(settings, mod_id)
+    if target is None or not target.resolve().is_relative_to(root.resolve()):
+        raise AdofaiToolsError("找不到安全的已安装模组目录，请重新检查本地状态")
+    current = _read_info_json(target)
+    if str(current.get("Id") or "") != mod_id or str(current.get("Version") or "") != expected_version:
+        raise AdofaiToolsError("本地模组已变化，请重新确认后再替换")
+    # Refuse reparse points rather than follow user-data links during staging.
+    for path in [target, *target.rglob("*")]:
+        attrs = getattr(path.lstat(), "st_file_attributes", 0)
+        if path.is_symlink() or attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 1024):
+            raise AdofaiToolsError("模组目录含链接，无法安全替换；请手动处理")
+    staged = Path(tempfile.mkdtemp(prefix=".online-mod-", dir=root))
+    extracted = staged / "package"
+    merged = staged / "merged"
+    try:
+        _extract_zip_safe(archive, extracted)
+        info = _read_info_json(extracted)
+        if str(info.get("Id") or "") != mod_id or not info.get("Version"):
+            raise AdofaiToolsError("所选包的 UMM Id 不一致或缺少版本，已保留原模组")
+        if not same_package_version(str(info["Version"]), target_version):
+            raise AdofaiToolsError("所选包内版本与已确认的目标版本不一致或无法核对，已保留原模组")
+        for path in extracted.rglob("*"):
+            old = target / path.relative_to(extracted)
+            if old.exists() and old.is_dir() != path.is_dir():
+                raise AdofaiToolsError("所选包与本地文件 / 目录结构冲突，未替换原模组；请手动处理")
+        shutil.copytree(extracted, merged)
+        config_suffixes = {".json", ".xml", ".cfg", ".ini", ".yaml", ".yml", ".toml"}
+        runtime_manifests = {"info.json", "manifest.json", "package.json", "package-lock.json"}
+        for path in target.rglob("*"):
+            if (not path.is_file() or path.suffix.lower() not in config_suffixes
+                    or path.name.lower() in runtime_manifests
+                    or path.name.lower().endswith((".deps.json", ".runtimeconfig.json"))):
+                continue
+            dest = merged / path.relative_to(target)
+            if not dest.exists():
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, dest)
+        backup_root = base_dir() / "backups" / "adofaitools"
+        if backup_root.resolve().is_relative_to(root.resolve()):
+            raise AdofaiToolsError("完整备份目录不能位于 Mods 内，未执行替换")
+        backup_root.mkdir(parents=True, exist_ok=True)
+        backup = Path(tempfile.mkdtemp(prefix="mod-", dir=backup_root))
+        try:
+            shutil.copytree(target, backup, dirs_exist_ok=True)
+        except Exception:
+            shutil.rmtree(backup, ignore_errors=True)
+            raise
+        # The full backup remains available even if commit/rollback encounters I/O errors.
+        _commit_staged_directory(merged, target)
+        return {"id": mod_id, "version": str(info["Version"]), "source": str(target),
+                "backup": str(backup)}
+    finally:
+        shutil.rmtree(staged, ignore_errors=True)
 
 
 def mod_detail(token: str, resource_type: str, slug: str) -> dict[str, Any]:
-    payload = _get(f"/api/mods/{resource_type}/{slug}", token)
+    payload = _get(resource_path(resource_type, slug), token)
     data = payload.get("data", payload) if isinstance(payload, dict) else payload
     return data if isinstance(data, dict) else {}
 
@@ -243,13 +422,21 @@ def download_mod_file(
 ) -> Path:
     import requests
 
+    resource_path(resource_type, slug)
+    name = file_name or f"{slug}.zip"
+    if (name in {".", ".."} or any(c in name for c in "/\\:")
+            or any(ord(c) < 32 for c in name)):
+        raise AdofaiToolsError("站点返回了不安全的文件名")
     dest_dir.mkdir(parents=True, exist_ok=True)
     url = download_url or ""
     if url.startswith("/"):
         url = ADOFAI_TOOLS_BASE + url
     if not url:
         raise AdofaiToolsError("该资源没有可下载的文件")
-    target = dest_dir / (file_name or f"{slug}.zip")
+    parsed = urlsplit(url)
+    if parsed.scheme not in {"https", "http"} or not parsed.hostname or parsed.username or parsed.password:
+        raise AdofaiToolsError("下载地址无效")
+    target = dest_dir / name
     if not target.name.lower().endswith((".zip", ".adozip", ".dll")):
         target = dest_dir / f"{slug}.zip"
     received, total = _download_with_resume(url, token, target, progress=progress)
@@ -279,7 +466,8 @@ def _download_with_resume(
     attempts = 0
     while attempts < max_attempts:
         attempts += 1
-        headers = _headers(token)
+        headers = _headers(token if urlsplit(url).netloc == urlsplit(ADOFAI_TOOLS_BASE).netloc
+                           and urlsplit(url).scheme == "https" else "")
         headers["Accept-Encoding"] = "identity"
         if received:
             headers["Range"] = f"bytes={received}-"

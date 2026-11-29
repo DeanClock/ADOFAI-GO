@@ -174,6 +174,8 @@ def _launch_kwargs(profile: str, channel: str, headless: bool, no_viewport: bool
     kwargs: dict[str, Any] = {
         "user_data_dir": profile,
         "headless": headless,
+        # Playwright 默认关闭 Chromium 沙箱；所有渠道及兼容重试都必须显式启用。
+        "chromium_sandbox": True,
         "args": list(HEADLESS_ARGS if headless else VISIBLE_ARGS),
     }
     if headless or not no_viewport:

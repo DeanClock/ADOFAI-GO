@@ -89,6 +89,40 @@ def _record(calls, name, marker=None):
     return handler
 
 
+def test_tools_login_progress_is_visible_on_ui_thread(tmp_path, monkeypatch):
+    class FakeToolsLoginWorker(QObject):
+        log = Signal(str)
+        finished = Signal(str)
+        failed = Signal(str)
+
+        def __init__(self, _settings):
+            super().__init__()
+
+        def run(self):
+            self.log.emit("候选登录态未通过验证；浏览器保持打开，请继续登录，系统会自动重试。")
+            self.failed.emit("登录已取消")
+
+    monkeypatch.setattr(main_window_module, "AdofaiToolsLoginWorker", FakeToolsLoginWorker)
+    app = QApplication.instance() or QApplication([])
+    window, _task = _make_window(app, tmp_path, monkeypatch)
+    calls = []
+    marker = _Marker()
+    spy = QSignalSpy(marker.hit)
+    monkeypatch.setattr(window.umm, "set_tools_login_progress", _record(calls, "progress"), raising=False)
+    monkeypatch.setattr(window.umm, "set_tools_login_failed", _record(calls, "failed"))
+    monkeypatch.setattr(window, "_on_tools_login_finished", _record(calls, "thread_finished", marker))
+    window._login_adofaitools()
+    thread = next(thread for thread, worker in window._jobs.items()
+                  if isinstance(worker, FakeToolsLoginWorker))
+    _wait_for_thread(thread)
+    assert _marker_count(spy) >= 1
+    assert [name for name, _, _ in calls] == ["progress", "failed", "thread_finished"]
+    assert all(on_ui for _, _, on_ui in calls)
+    assert "未通过验证" in calls[0][1][0]
+    window.close()
+    app.processEvents()
+
+
 def test_download_worker_signals_are_handled_on_ui_thread(tmp_path, monkeypatch):
     monkeypatch.setattr(main_window_module, "ChartDownloadWorker", _FakeDownloadWorker)
     app = QApplication.instance() or QApplication([])

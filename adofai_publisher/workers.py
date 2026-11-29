@@ -8,6 +8,7 @@ import time
 import traceback
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from PySide6.QtCore import QObject, Signal
 
@@ -35,9 +36,12 @@ from .browser import (
 )
 from .ard_parser import parse_ard
 from .adofaitools import (
+    ADOFAI_TOOLS_BASE,
     ADOFAI_TOOLS_LOGIN_URL,
     ADOFAI_TOOLS_MODS_URL,
     save_token,
+    token_expired,
+    verify_token,
 )
 from .config import Settings
 from .game_bridge import (
@@ -496,28 +500,42 @@ class AdofaiToolsLoginWorker(QObject):
                 context = launch_context(pw, self.settings, headless=False)
                 page = context.pages[0] if context.pages else context.new_page()
 
+                origin = urlsplit(ADOFAI_TOOLS_BASE)
+
+                def is_site_api(url: str, prefix: str = "/api/") -> bool:
+                    try:
+                        parsed = urlsplit(url)
+                        return (parsed.scheme == origin.scheme and parsed.netloc == origin.netloc
+                                and parsed.path.startswith(prefix))
+                    except ValueError:
+                        return False
+
+                def offer_token(token: str) -> None:
+                    # Observing a bearer (or a login response) is only a candidate.
+                    # In particular, stale browser storage must not end manual login.
+                    if token and not token_expired(token):
+                        self._token = token
+
                 def on_request(request: Any) -> None:
-                    if "/api/" not in request.url:
+                    if not is_site_api(request.url):
                         return
-                    auth = ""
                     try:
                         auth = request.headers.get("authorization") or ""
                     except Exception:
                         return
                     if auth.lower().startswith("bearer "):
-                        self._token = auth[7:].strip()
+                        offer_token(auth[7:].strip())
 
                 def on_response(response: Any) -> None:
-                    url = getattr(response, "url", "")
-                    if "/api/auth/" not in url:
+                    if not is_site_api(getattr(response, "url", ""), "/api/auth/"):
+                        return
+                    if not 200 <= response.status < 300:
                         return
                     try:
                         payload = response.json()
                     except Exception:
                         return
-                    token = _extract_access_token(payload)
-                    if token:
-                        self._token = token
+                    offer_token(_extract_access_token(payload))
 
                 context.on("request", on_request)
                 context.on("response", on_response)
@@ -525,23 +543,45 @@ class AdofaiToolsLoginWorker(QObject):
                 page.on("response", on_response)
                 self.log.emit("正在打开 ADOFAI Tools 检查登录态…")
                 page.goto(ADOFAI_TOOLS_MODS_URL, wait_until="domcontentloaded", timeout=60000)
-                self.log.emit("已登录会直接完成；未登录请在窗口里登录，最多等待 10 分钟。")
-                deadline = time.time() + 600
+                self.log.emit("登录态验证通过后才会完成；请在窗口里登录，最多等待 10 分钟。")
+                deadline = time.monotonic() + 600
                 nudged = 0.0
-                while time.time() < deadline:
+                last_candidate = ""
+                next_verification = 0.0
+                last_wait_notice = 0.0
+                while time.monotonic() < deadline:
                     if self._cancel.is_set():
                         self.failed.emit("登录已取消")
                         return
                     if is_context_closed(context):
                         self.failed.emit("登录窗口已关闭，已取消登录")
                         return
-                    if self._token:
-                        save_token(self._token)
-                        self.settings.set("adofaitools_token", self._token)
-                        self.settings.save()
-                        self.log.emit("已获取 ADOFAI Tools 登录态")
-                        self.finished.emit(self._token)
-                        return
+                    candidate = self._token
+                    if candidate and not token_expired(candidate) and (
+                        candidate != last_candidate or time.monotonic() >= next_verification
+                    ):
+                        last_candidate = candidate
+                        try:
+                            verified = verify_token(candidate)
+                        except Exception:
+                            # Even unexpected verifier errors must not leak headers or
+                            # close a window in which the user is still signing in.
+                            verified = False
+                        next_verification = time.monotonic() + 10
+                        if verified and not token_expired(candidate):
+                            if self._cancel.is_set():
+                                self.failed.emit("登录已取消")
+                                return
+                            if is_context_closed(context):
+                                self.failed.emit("登录窗口已关闭，已取消登录")
+                                return
+                            save_token(candidate)
+                            self.settings.set("adofaitools_token", candidate)
+                            self.settings.save()
+                            self.log.emit("ADOFAI Tools 登录态已验证")
+                            self.finished.emit(candidate)
+                            return
+                        self.log.emit("候选登录态未通过验证；浏览器保持打开，请继续登录，系统会自动重试。")
                     # 同步 Playwright 只有在其 API 调用期间才会派发事件，
                     # 因此用 wait_for_timeout 推进事件循环，而不是阻塞等待。
                     try:
@@ -549,8 +589,9 @@ class AdofaiToolsLoginWorker(QObject):
                     except Exception:
                         self.failed.emit("登录窗口已关闭，已取消登录")
                         return
-                    if time.time() - nudged > 6:
-                        nudged = time.time()
+                    now = time.monotonic()
+                    if now - nudged > 6:
+                        nudged = now
                         try:
                             page.evaluate(
                                 "() => fetch('/api/mods?page=1&pageSize=1', "
@@ -559,10 +600,15 @@ class AdofaiToolsLoginWorker(QObject):
                             )
                         except Exception:
                             pass
+                    if now - last_wait_notice > 8:
+                        last_wait_notice = now
+                        self.log.emit("仍在等待 ADOFAI Tools 登录验证；请在独立浏览器窗口完成登录。")
                 self.failed.emit("等待登录超时，请重试")
-        except Exception as exc:
-            self.failed.emit(str(exc))
+        except Exception:
+            # Playwright/transport errors can include complete request headers.
+            self.failed.emit("ADOFAI Tools 登录未完成，请检查浏览器或网络后重试")
         finally:
+            self._token = ""
             if context is not None:
                 try:
                     context.close()
@@ -574,19 +620,49 @@ class AdofaiToolsListWorker(QObject):
     finished = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, token: str, resource_type: str = "MOD", page: int = 1) -> None:
+    def __init__(self, token: str, resource_type: str = "MOD", page: int = 1,
+                 *, keyword: str = "", request_id: int = 0) -> None:
         super().__init__()
         self.token = token
         self.resource_type = resource_type
         self.page = page
+        self.keyword = keyword
+        self.request_id = request_id
 
     def run(self) -> None:
         try:
             from .adofaitools import list_mods
 
-            payload = list_mods(self.token, resource_type=self.resource_type, page=self.page)
-            payload["page"] = self.page
+            payload = list_mods(self.token, resource_type=self.resource_type,
+                                page=self.page, keyword=self.keyword)
+            payload.update(page=self.page, keyword=self.keyword,
+                           resource_type=self.resource_type, request_id=self.request_id)
             self.finished.emit(payload)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class AdofaiToolsDetailWorker(QObject):
+    finished = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, token: str, item: dict[str, Any]) -> None:
+        super().__init__()
+        self.token = token
+        self.item = dict(item)
+
+    def run(self) -> None:
+        try:
+            from .adofaitools import mod_detail
+            detail = mod_detail(self.token, str(self.item.get("resource_type") or "MOD"),
+                                str(self.item.get("slug") or ""))
+            if not detail:
+                raise ValueError("站点未返回资源详情")
+            if detail.get("slug") and detail["slug"] != self.item.get("slug"):
+                raise ValueError("详情标识与请求不一致")
+            if detail.get("resourceType") and detail["resourceType"] != self.item.get("resource_type", "MOD"):
+                raise ValueError("详情资源类型与请求不一致")
+            self.finished.emit({"item": self.item, "detail": detail})
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -598,13 +674,19 @@ class AdofaiToolsDownloadWorker(QObject):
 
     def __init__(self, token: str, item: dict[str, Any], settings: Settings) -> None:
         super().__init__()
+        from copy import deepcopy
+
         self.token = token
-        self.item = item
+        self.item = dict(item)
         self.settings = settings
+        # UI settings remain editable while a network download is in flight.
+        self.install_settings = deepcopy(settings)
 
     def run(self) -> None:
         try:
-            from .adofaitools import download_mod_file, mod_detail, normalize_mod
+            import tempfile
+            from .adofaitools import (bind_installed_mod, download_mod_file,
+                                     resource_path, replace_installed_mod)
             from .config import base_dir
             from .umm import install_mod_archive
 
@@ -613,37 +695,43 @@ class AdofaiToolsDownloadWorker(QObject):
             download_url = str(self.item.get("download_url") or "")
             file_name = str(self.item.get("file_name") or "")
             version = str(self.item.get("version") or "")
-            if not download_url:
-                detail = mod_detail(self.token, resource_type, slug)
-                resolved = normalize_mod(detail)
-                download_url = str(resolved.get("download_url") or "")
-                file_name = file_name or str(resolved.get("file_name") or "")
-                version = version or str(resolved.get("version") or "")
-            mod_id = slug or str(self.item.get("display_name") or "adofai_mod")
+            resource_path(resource_type, slug)
+            from .umm import _game_dir
+            game = _game_dir(self.install_settings)
+            if game is None or not game.is_dir():
+                raise ValueError("游戏目录不存在，请重新选择后再安装")
+            self.install_settings.set("umm_game_dir", str(game))
+            if "selected_version_id" not in self.item or not version or not download_url:
+                raise ValueError("请先在详情中明确选择版本和文件（文件须可下载）")
+            mod_id = str(self.item.get("replace_mod_id") or slug)
             cache = base_dir() / "cache" / "adofaitools"
-            archive = download_mod_file(
-                self.token,
-                resource_type,
-                slug,
-                download_url,
-                cache,
-                file_name=file_name,
-                progress=self._progress,
-            )
-            result = install_mod_archive(
-                self.settings,
-                mod_id,
-                archive,
-                display_name=str(self.item.get("display_name") or ""),
-                version=version,
-            )
-            try:
-                archive.unlink(missing_ok=True)
-            except OSError:
-                pass
-            self.finished.emit(
-                f"{result.get('display_name') or mod_id} 已安装到 Mods\\{mod_id}"
-            )
+            cache.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix="mod-", dir=cache) as directory:
+                archive = download_mod_file(
+                    self.token, resource_type, slug, download_url, Path(directory),
+                    file_name=file_name, progress=self._progress,
+                )
+                if not game.is_dir():
+                    raise ValueError("下载期间游戏目录已移除，未执行安装")
+                if self.item.get("replace_mod_id"):
+                    result = replace_installed_mod(
+                        self.install_settings, mod_id, archive,
+                        str(self.item.get("expected_installed_version") or ""), version,
+                    )
+                else:
+                    result = install_mod_archive(
+                        self.install_settings, mod_id, archive,
+                        display_name=str(self.item.get("display_name") or ""), version=version,
+                    )
+            if resource_type == "MOD" and _game_dir(self.settings) == game:
+                try:
+                    bind_installed_mod(self.settings, self.item, str(result.get("id") or mod_id))
+                except OSError:
+                    self.progress.emit("安装已完成，但关联未能保存；可在详情中重新关联")
+            message = f"{result.get('display_name') or mod_id} 已安装到 {result.get('source') or mod_id}"
+            if result.get("backup"):
+                message += f"\n\n替换前的完整备份：{result['backup']}\n未被新包覆盖的常见配置已保留；其他旧数据可从备份手动恢复。"
+            self.finished.emit(message)
         except Exception as exc:
             self.failed.emit(str(exc))
 

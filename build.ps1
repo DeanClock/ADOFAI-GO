@@ -32,7 +32,7 @@ Write-Host "Installing dependencies..."
 Invoke-Native $python -m pip install -r requirements-dev.txt
 
 Write-Host "Running tests..."
-Invoke-Native $python -m pytest -q
+Invoke-Native $python -m pytest tests -q
 
 $pythonDir = Split-Path $python -Parent
 $safePath = @(
