@@ -12,6 +12,9 @@ from pathlib import Path
 from typing import Any, Mapping
 from xml.sax.saxutils import escape
 
+from defusedxml import ElementTree as SafeET
+from defusedxml.common import DefusedXmlException
+
 from .child_process import spawn_detached
 from .config import Settings, base_dir
 
@@ -72,6 +75,15 @@ UMM_PARAMS_MODS = "ModParams"
 UMM_PARAMS_MOD = "Mod"
 UMM_PARAMS_ID_ATTR = "Id"
 UMM_PARAMS_ENABLED_ATTR = "Enabled"
+
+# UMM XML is local game data, but installer files can originate from downloads or
+# user-provided archives.  DefusedXML blocks DTD/entity expansion and external
+# references; these bounds keep malformed files from consuming unbounded memory
+# or producing an excessively large element tree before business logic sees it.
+_UMM_XML_MAX_BYTES = 4 * 1024 * 1024
+_UMM_XML_MAX_NODES = 100_000
+_UMM_XML_MAX_DEPTH = 256
+
 # fork（Thunderstore UMM_ADOFAI / 0.32.4）布局：运行库带 Ionic.Zip 与 Newtonsoft.Json。
 UMM_MANAGER_LIBRARIES = (
     "dnlib.dll",
@@ -957,6 +969,64 @@ def _manager_config_path(managed: Path) -> Path:
     return managed / UMM_MANAGER_DIR_NAME / "Config.xml"
 
 
+def _read_umm_xml(path: Path, *, encoding: str, errors: str) -> str:
+    """Read a bounded UMM XML file while preserving legacy decoding behavior."""
+    with path.open("rb") as stream:
+        raw = stream.read(_UMM_XML_MAX_BYTES + 1)
+    if len(raw) > _UMM_XML_MAX_BYTES:
+        raise ET.ParseError(
+            f"XML 文件超过 {_UMM_XML_MAX_BYTES // (1024 * 1024)} MiB 大小限制"
+        )
+    return raw.decode(encoding, errors)
+
+
+class _UmmXmlTreeBuilder(ET.TreeBuilder):
+    """Stop XML tree construction before exceeding its element/depth budget."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._nodes = 0
+        self._depth = 0
+
+    def start(self, tag: str, attrs: dict[str, str]) -> ET.Element:
+        self._nodes += 1
+        self._depth += 1
+        if self._nodes > _UMM_XML_MAX_NODES:
+            raise ET.ParseError(f"XML 元素数量超过 {_UMM_XML_MAX_NODES} 个限制")
+        if self._depth > _UMM_XML_MAX_DEPTH:
+            raise ET.ParseError(f"XML 嵌套深度超过 {_UMM_XML_MAX_DEPTH} 层限制")
+        return super().start(tag, attrs)
+
+    def end(self, tag: str) -> ET.Element:
+        node = super().end(tag)
+        self._depth -= 1
+        return node
+
+
+def _parse_umm_xml(text: str | bytes) -> ET.Element:
+    """Reject DTDs/entities and enforce byte/node/depth budgets while parsing.
+
+    Policy violations use the existing ``ET.ParseError`` error paths.  No XML
+    identifiers or external resource URLs are copied into the policy error.
+    """
+    size = len(text) if isinstance(text, bytes) else len(text.encode("utf-8"))
+    if size > _UMM_XML_MAX_BYTES:
+        raise ET.ParseError(
+            f"XML 内容超过 {_UMM_XML_MAX_BYTES // (1024 * 1024)} MiB 大小限制"
+        )
+    parser = SafeET.DefusedXMLParser(
+        target=_UmmXmlTreeBuilder(),
+        forbid_dtd=True,
+        forbid_entities=True,
+        forbid_external=True,
+    )
+    try:
+        parser.feed(text)
+        return parser.close()
+    except DefusedXmlException as exc:
+        raise ET.ParseError("不安全的 XML 内容：禁止 DTD、实体及外部引用") from exc
+
+
 def _umm_params_path(managed: Path) -> Path:
     """UMM 参数文件位置：与 UnityModManager.dll 同在 Managed\\UnityModManager。"""
     return managed / UMM_MANAGER_DIR_NAME / UMM_PARAMS_FILENAME
@@ -1002,7 +1072,9 @@ def _read_umm_mod_states(managed: Path | None) -> dict[str, bool]:
     if not path.is_file():
         return {}
     try:
-        root = ET.fromstring(path.read_text(encoding="utf-8-sig", errors="replace"))
+        root = _parse_umm_xml(
+            _read_umm_xml(path, encoding="utf-8-sig", errors="replace")
+        )
     except (OSError, ET.ParseError) as exc:
         logger.warning("读取 UMM 参数文件失败，模组状态按默认启用处理：%s（%s）", path, exc)
         return {}
@@ -1062,11 +1134,10 @@ def _write_umm_mod_enabled(managed: Path, mod_id: str, enabled: bool) -> None:
     path = _umm_params_path(managed)
     if path.is_file():
         try:
-            text = path.read_text(encoding="utf-8-sig", errors="replace")
+            text = _read_umm_xml(path, encoding="utf-8-sig", errors="replace")
+            root = _parse_umm_xml(text)
         except OSError as exc:
             raise UmmError(f"读取 {path} 失败：{exc}") from exc
-        try:
-            root = ET.fromstring(text)
         except ET.ParseError as exc:
             raise UmmError(
                 f"UMM 参数文件无法解析，已停止写入以免覆盖：{path}\n"
@@ -1094,7 +1165,9 @@ def _remove_umm_mod_entry(managed: Path | None, mod_id: str) -> None:
     if not path.is_file():
         return
     try:
-        root = ET.fromstring(path.read_text(encoding="utf-8-sig", errors="replace"))
+        root = _parse_umm_xml(
+            _read_umm_xml(path, encoding="utf-8-sig", errors="replace")
+        )
     except (OSError, ET.ParseError) as exc:
         logger.warning("无法清理 UMM 参数文件里的模组条目：%s（%s）", path, exc)
         return
@@ -1148,8 +1221,8 @@ def _entry_assembly_candidates(managed: Path) -> list[Path]:
     if config.is_file():
         try:
             # 官方安装器写出的 XML 可能带 BOM，用 utf-8-sig 兼容两种写法。
-            root = ET.fromstring(
-                config.read_text(encoding="utf-8-sig", errors="replace")
+            root = _parse_umm_xml(
+                _read_umm_xml(config, encoding="utf-8-sig", errors="replace")
             )
         except (OSError, ET.ParseError) as exc:
             logger.warning("读取 UMM 运行时配置失败，入口程序集回退默认：%s（%s）", config, exc)
@@ -1475,8 +1548,8 @@ def _installer_config_style(source: Path) -> str | None:
     )
     if direct is not None:
         try:
-            root = ET.fromstring(
-                direct.read_text(encoding="utf-8", errors="replace")
+            root = _parse_umm_xml(
+                _read_umm_xml(direct, encoding="utf-8", errors="replace")
             )
         except (OSError, ET.ParseError):
             root = None
@@ -1490,8 +1563,8 @@ def _installer_config_style(source: Path) -> str | None:
     )
     if catalog is not None:
         try:
-            root = ET.fromstring(
-                catalog.read_text(encoding="utf-8", errors="replace")
+            root = _parse_umm_xml(
+                _read_umm_xml(catalog, encoding="utf-8", errors="replace")
             )
         except (OSError, ET.ParseError):
             root = None
@@ -1574,12 +1647,12 @@ def _installer_runtime_config(
     )
     if direct is not None:
         try:
-            text = direct.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+            text = _read_umm_xml(direct, encoding="utf-8", errors="replace")
+        except (OSError, ET.ParseError):
             text = ""
         if text:
             try:
-                root = ET.fromstring(text)
+                root = _parse_umm_xml(text)
             except ET.ParseError:
                 root = None
             if root is not None and _is_adofai_config(root.get("Name", "")):
@@ -1599,7 +1672,9 @@ def _installer_runtime_config(
     if catalog is None:
         return None
     try:
-        root = ET.fromstring(catalog.read_text(encoding="utf-8", errors="replace"))
+        root = _parse_umm_xml(
+            _read_umm_xml(catalog, encoding="utf-8", errors="replace")
+        )
     except (OSError, ET.ParseError):
         return None
     for info in root.iter("GameInfo"):
@@ -1762,12 +1837,12 @@ def _ensure_runtime_config(path: Path, source: Path, mods_directory: Path) -> No
         )
     if path.is_file():
         try:
-            existing = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+            existing = _read_umm_xml(path, encoding="utf-8", errors="replace")
+        except (OSError, ET.ParseError):
             existing = ""
         if _is_adofai_config(existing):
             try:
-                root = ET.fromstring(existing)
+                root = _parse_umm_xml(existing)
             except ET.ParseError:
                 root = None
             if root is not None:

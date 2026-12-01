@@ -100,10 +100,15 @@ def parse_checksum(text: str) -> str | None:
     return match.group(1).lower() if match else None
 
 
-def sha256_file(path: str | Path) -> str:
+def sha256_file(path: str | Path, *, cancel_event: threading.Event | None = None) -> str:
     digest = hashlib.sha256()
     with Path(path).open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise SelfUpdateCancelled("已取消更新包校验")
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
             digest.update(chunk)
     return digest.hexdigest()
 
@@ -293,6 +298,9 @@ def download_release_update(
     """
     folder = Path(dest_dir) if dest_dir is not None else download_dir()
     folder.mkdir(parents=True, exist_ok=True)
+    if dest_dir is None:
+        # Release 常复用同一个文件名；新下载失败不能覆盖/删除保留包。
+        folder = Path(tempfile.mkdtemp(prefix="package-", dir=folder))
     dest = folder / safe_download_name(exe_asset)
     if on_stage is not None:
         on_stage("download")

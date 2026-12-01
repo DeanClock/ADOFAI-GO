@@ -931,7 +931,7 @@ def test_main_window_update_download_flow_and_pending_state(tmp_path, monkeypatc
 
     assert window._pending_update == payload
     assert "已下载并通过 SHA256 校验" in window.settings_page.update_status.text()
-    assert "退出应用后自动替换" in window.settings_page.update_status.text()
+    assert "关闭窗口时可选择安装或保留" in window.settings_page.update_status.text()
     assert window.toast.text().startswith("更新包已下载并通过 SHA256 校验")
     window.close()
     app.processEvents()
@@ -1050,7 +1050,10 @@ def test_main_window_close_launches_pending_update_helper(tmp_path, monkeypatch)
     new_file.write_bytes(b"new build")
     target = tmp_path / "target.exe"
     target.write_bytes(b"old build")
-    window._pending_update = {"path": str(new_file), "sha256": "b" * 64}
+    import hashlib
+    digest = hashlib.sha256(new_file.read_bytes()).hexdigest()
+    window._pending_update = {"path": str(new_file), "sha256": digest}
+    monkeypatch.setattr(window, "_confirm_pending_update_close", lambda: "install")
     launched: list[tuple] = []
     monkeypatch.setattr(
         "adofai_publisher.ui.main_window.install_target", lambda: target
@@ -1062,7 +1065,7 @@ def test_main_window_close_launches_pending_update_helper(tmp_path, monkeypatch)
 
     window.close()
 
-    assert launched == [((target, new_file, "b" * 64), {})]
+    assert launched == [((target, new_file, digest), {})]
     app.processEvents()
 
 
@@ -5365,6 +5368,12 @@ def test_chart_library_filter_row_fits_minimum_window(tmp_path, monkeypatch):
     """
     monkeypatch.setenv("ADOFAI_TUF_HOME", str(tmp_path))
     app = QApplication.instance() or QApplication([])
+    # 明确测试 1080×720 布局，不让 offscreen 默认 800px 屏幕触发窗口回收。
+    from adofai_publisher.ui.window_placement import Rect
+
+    monkeypatch.setattr(
+        MainWindow, "_screen_rects", lambda self: ([Rect(0, 0, 1920, 1080)], 0)
+    )
     window = MainWindow(Settings(tmp_path / "settings.json"))
     # 打开谱面库页不联网：只关心筛选行布局。
     monkeypatch.setattr(window, "_ensure_online_browse", lambda: None)

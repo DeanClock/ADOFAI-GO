@@ -250,7 +250,7 @@ class PointerCursorFilter(QObject):
 
 def _check_asset_path(color: str) -> str:
     """为指定颜色准备一张勾选纹理，返回 QSS 可用的路径。"""
-    digest = hashlib.sha1(color.encode("utf-8")).hexdigest()[:10]
+    digest = hashlib.sha256(color.encode("utf-8")).hexdigest()[:10]
     cache_root = QStandardPaths.writableLocation(
         QStandardPaths.StandardLocation.CacheLocation
     )

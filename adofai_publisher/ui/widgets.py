@@ -771,7 +771,7 @@ class CoverPicker(QFrame):
         except OSError:
             return ""
         stem = Path(source).stem[:60] or "cover"
-        digest = hashlib.sha1(source.encode("utf-8")).hexdigest()[:8]
+        digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:8]
         path = target_dir / f"{stem}-4x3-{digest}.png"
         if not self._sync_image.save(str(path), "PNG"):
             return ""

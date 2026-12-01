@@ -338,7 +338,7 @@ def test_settings_update_download_finished_states(tmp_path):
     assert page.update_install_button.text() == "已下载"
     assert page.update_check_button.isEnabled()
     assert "SHA256" in page.update_status.text()
-    assert "退出应用后自动替换" in page.update_status.text()
+    assert "关闭窗口时可选择安装或保留" in page.update_status.text()
 
     page.show_update_result(_update_result())
     page.set_update_download_finished({"checksum_verified": False})

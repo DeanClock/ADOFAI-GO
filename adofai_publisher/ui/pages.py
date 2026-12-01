@@ -1755,7 +1755,28 @@ class HistoryPage(QWidget):
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
-        self.table.horizontalHeader().setStretchLastSection(True)
+        # All columns stay interactive. Do not combine last-section stretching
+        # with content resizing: the next drag would reapply stretch and make
+        # the review column jump. Set sensible widths once, not on each render.
+        header = self.table.horizontalHeader()
+        header.setStretchLastSection(False)
+        header.setMinimumSectionSize(56)
+        header.setMaximumSectionSize(480)
+        metrics = self.table.fontMetrics()
+        widths = (
+            metrics.horizontalAdvance("2026-11-30 11:16") + 24,
+            260,
+            64,
+            88,
+            metrics.horizontalAdvance("BV1xx411c7mD") + 24,
+            56,
+            metrics.horizontalAdvance("已上 B 站") + 24,
+            metrics.horizontalAdvance("未通过") + 24,
+        )
+        for column, width in enumerate(widths):
+            header.resizeSection(column, width)
+        header.setToolTip("拖动列边界调整宽度（56–480）；放不下时可使用底部横向滚动条")
+        self.table.setHorizontalScrollMode(QTableWidget.ScrollMode.ScrollPerPixel)
         self.table.setToolTip("右键：载入到工作台、复制 BV 号、打开 B 站视频或删除记录")
         self.table.doubleClicked.connect(lambda _: self._load_selected())
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -1838,6 +1859,7 @@ class HistoryPage(QWidget):
             ]
             for column, text in enumerate(values):
                 item = QTableWidgetItem(text)
+                item.setToolTip(text)
                 if column == 0:
                     item.setData(Qt.ItemDataRole.UserRole, record.get("id"))
                 self.table.setItem(row, column, item)
@@ -1852,7 +1874,6 @@ class HistoryPage(QWidget):
                     Qt.ItemDataRole.UserRole,
                     normalize_review_status(record.get("review_status")),
                 )
-        self.table.resizeColumnsToContents()
         self._apply_cell_colors()
 
     @staticmethod
@@ -2544,7 +2565,7 @@ class SettingsPage(QWidget):
 
         self.update_card = Card(
             "软件更新",
-            "检查 GitHub Release；可下载并校验更新包，退出应用后自动替换程序。"
+            "检查 GitHub Release；可下载并校验更新包，关闭时由你选择安装或保留。"
             "登录状态与设置保存在程序文件外，更新不会影响它们。",
         )
         version_row = QHBoxLayout()
@@ -3072,7 +3093,7 @@ class SettingsPage(QWidget):
         else:
             message = "更新包已下载（发布未提供 SHA256 校验文件，已跳过校验）"
         if auto_install:
-            message += "，退出应用后自动替换"
+            message += "，关闭窗口时可选择安装或保留"
         else:
             message += "；当前是源码运行，不会自动替换"
         self.set_update_status(

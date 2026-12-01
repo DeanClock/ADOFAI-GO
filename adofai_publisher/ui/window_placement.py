@@ -188,6 +188,71 @@ def _fit_inside(
     return Rect(x, y, width, height)
 
 
+def screen_for_rect(rect: Rect, screens: Sequence[Rect]) -> Rect:
+    """优先选择重叠最多的屏幕，其次最近的屏幕（Qt 逻辑坐标可有间隙）。"""
+    def key(screen: Rect) -> tuple[int, int]:
+        dx = max(screen.x - rect.right, rect.x - screen.right, 0)
+        dy = max(screen.y - rect.bottom, rect.y - screen.bottom, 0)
+        return (rect.intersection_area(screen), -(dx * dx + dy * dy))
+
+    return max(screens, key=key)
+
+
+def _covered_by_screens(rect: Rect, screens: Sequence[Rect]) -> bool:
+    """Exact union coverage, without counting overlaps twice or filling gaps.
+
+    Each vertical slice between screen edges must be covered top to bottom.
+    A virtual-desktop bounding box alone would incorrectly include empty space
+    between disconnected screens and the missing corners of offset layouts.
+    """
+    edges = sorted({rect.x, rect.right, *(
+        x for screen in screens for x in (screen.x, screen.right)
+        if rect.x < x < rect.right
+    )})
+    for left, right in zip(edges, edges[1:]):
+        intervals = sorted(
+            (screen.y, screen.bottom) for screen in screens
+            if screen.x <= left and screen.right >= right
+        )
+        covered_to = rect.y
+        for top, bottom in intervals:
+            if top > covered_to:
+                break
+            covered_to = max(covered_to, bottom)
+        if covered_to < rect.bottom:
+            return False
+    return True
+
+
+def recover_window_rect(
+    current: Rect,
+    screens: Iterable[Rect],
+    *,
+    min_size: Sequence[int] = MIN_WINDOW_SIZE,
+    invisible_border: int = 0,
+) -> Placement:
+    """运行期回收丢失标题/超大窗口，保留可用区域并集覆盖的跨屏窗口。"""
+    available = [screen for screen in screens if not screen.is_empty]
+    if not available:
+        return Placement(current, _relaxed_minimum(current, min_size))
+    target = screen_for_rect(current, available)
+    border = max(0, int(invisible_border))
+    # Windows 贴靠时有一小圈不可见的 resize 边框可以合法落在工作区外。
+    caption = Rect(current.x, current.y + border, current.width,
+                   max(1, current.height - border))
+    oversized = (current.width > target.width + 2 * border
+                 or current.height > target.height + 2 * border)
+    visible_frame = Rect(current.x + border, current.y + border,
+                         max(1, current.width - 2 * border),
+                         max(1, current.height - 2 * border))
+    if oversized and _covered_by_screens(visible_frame, available):
+        oversized = False
+    rect = current
+    if oversized or not title_bar_visible(caption, available):
+        rect = _fit_inside(current, target, min_size)
+    return Placement(rect, _relaxed_minimum(target, min_size))
+
+
 def resolve_window_rect(
     saved: Rect | None,
     screens: Iterable[Rect],

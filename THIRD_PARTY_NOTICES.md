@@ -3,7 +3,7 @@
 ADOFAI GO 本体采用 **MIT** 许可证，全文见 [LICENSE](LICENSE)。
 本项目依赖并分发下列第三方组件；它们在 `licenses/` 目录下的许可证全文随源码与发行包一同提供。
 
-组件版本为 v0.17.25（2026-11-28）实测锁定，与 [requirements.txt](requirements.txt)、[requirements-dev.txt](requirements-dev.txt) 一致。
+v0.17.28 沿用 v0.17.25（2026-11-28）实测锁定的组件版本，与 [requirements.txt](requirements.txt)、[requirements-dev.txt](requirements-dev.txt) 一致。
 
 ## 运行时组件（随 exe 分发）
 
@@ -20,6 +20,7 @@ ADOFAI GO 本体采用 **MIT** 许可证，全文见 [LICENSE](LICENSE)。
 | [packaging](https://pypi.org/project/packaging/) | 26.3 | Apache-2.0 OR BSD-2-Clause | 版本与元数据解析 |
 | Microsoft Visual C++ 运行库（MSVCP140 / VCRUNTIME140） | 随 Python 3.11 分发 | Microsoft 可再发行组件许可 | C 运行时 |
 | [requests](https://pypi.org/project/requests/) | 2.34.2 | Apache-2.0 | HTTP 请求 |
+| [defusedxml](https://pypi.org/project/defusedxml/) | 0.7.1 | PSF-2.0 | 安全解析本地及下载的 UMM XML |
 | [urllib3](https://pypi.org/project/urllib3/) | 2.8.0 | MIT | requests 的传输层 |
 | [certifi](https://pypi.org/project/certifi/) | 2026.10.23 | MPL-2.0 | CA 根证书包 |
 | [charset-normalizer](https://pypi.org/project/charset-normalizer/) | 3.5.2 | MIT | 响应编码识别 |
@@ -60,6 +61,7 @@ PyInstaller 的 GPL 只作用于其引导器（bootloader），其许可证附�
 | [pytest-timeout-LICENSE.txt](licenses/pytest-timeout-LICENSE.txt) | MIT | pytest-timeout（仅开发） |
 | [MPL-2.0.txt](licenses/MPL-2.0.txt) | Mozilla Public License 2.0 | certifi |
 | [PSF-2.0.txt](licenses/PSF-2.0.txt) | Python Software Foundation License 2.0 | Python 3.11、typing_extensions |
+| [defusedxml-LICENSE.txt](licenses/defusedxml-LICENSE.txt) | PSF-2.0 | defusedxml |
 | [urllib3-LICENSE.txt](licenses/urllib3-LICENSE.txt) | MIT | urllib3 |
 | [charset-normalizer-LICENSE.txt](licenses/charset-normalizer-LICENSE.txt) | MIT | charset-normalizer |
 | [idna-LICENSE.txt](licenses/idna-LICENSE.txt) | BSD-3-Clause | idna |

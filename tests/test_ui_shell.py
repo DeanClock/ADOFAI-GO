@@ -369,6 +369,11 @@ def test_workspace_step_two_fits_minimum_window(tmp_path, monkeypatch):
     monkeypatch.setenv("ADOFAI_TUF_HOME", str(tmp_path))
     monkeypatch.setenv("ADOFAI_NO_AUTOLOGIN", "1")
     app = QApplication.instance() or QApplication([])
+    from adofai_publisher.ui.window_placement import Rect
+
+    monkeypatch.setattr(
+        MainWindow, "_screen_rects", lambda self: ([Rect(0, 0, 1920, 1080)], 0)
+    )
     window = MainWindow(Settings(tmp_path / "settings.json"))
     try:
         window.resize(1080, 720)  # 与 MainWindow.setMinimumSize 一致

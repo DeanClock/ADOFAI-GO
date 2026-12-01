@@ -8,7 +8,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt, QThread, QTimer, QUrl
+from PySide6.QtCore import QEvent, Qt, QThread, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QGuiApplication, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QMainWindow,
     QMessageBox,
+    QProgressDialog,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -128,6 +129,7 @@ from ..workers import (
     UmmUpdateWorker,
     UpdateCheckWorker,
     UpdateDownloadWorker,
+    UpdateVerifyWorker,
 )
 from .batch_bind import BatchBindDialog
 from .chart_library import (
@@ -156,13 +158,12 @@ from .umm_page import UmmPage
 from .widgets import Toast, chip
 from .window_placement import (
     DEFAULT_WINDOW_SIZE,
-    MIN_VISIBLE_TITLE,
     MIN_WINDOW_SIZE,
     Placement,
     Rect,
     rect_from_value,
+    recover_window_rect,
     resolve_window_rect,
-    title_bar_visible,
 )
 
 NAV_ITEMS = [
@@ -217,6 +218,10 @@ class MainWindow(QMainWindow):
         # 关闭流程中为 True：worker.cancel() 触发的 cancelled/failed 回调
         # 不能覆盖 closeEvent 刚给未完成任务设好的「等待中」。
         self._closing = False
+        self._close_decision_active = False
+        self._deferred_download_outcomes: dict[str, tuple[str, str]] = {}
+        self._download_dispatch_deferred = False
+        self._deferred_update_outcome: tuple[str, str] | None = None
         self._current_history_id = ""
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
@@ -234,11 +239,16 @@ class MainWindow(QMainWindow):
         self._umm_action_worker: UmmActionWorker | None = None
         self._umm_action = ""
         self._update_check_worker: UpdateCheckWorker | None = None
+        self._startup_update_deferred = False
+        self._update_verify_worker: UpdateVerifyWorker | None = None
+        self._update_verify_dialog: QProgressDialog | None = None
         self._update_download_worker: UpdateDownloadWorker | None = None
         # 最近一次检查结果（下载安装包时要用其中的 assets）。
         self._update_result: dict[str, Any] = {}
         # 已下载并校验、等待退出后替换的更新包。
         self._pending_update: dict[str, Any] | None = None
+        self._rejected_update: dict[str, Any] | None = None
+        self._install_update_on_close = False
         self._tools_login_worker: AdofaiToolsLoginWorker | None = None
         self._obs = ObsClient(self)
         self._obs_launch_timer = QTimer(self)
@@ -258,6 +268,11 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("ADOFAI GO")
         self.setWindowIcon(QIcon(str(icon_path())))
         self._window_state_applied = False
+        self._visibility_timer = QTimer(self)
+        self._visibility_timer.setSingleShot(True)
+        self._visibility_timer.setInterval(100)
+        self._visibility_timer.timeout.connect(self._enforce_window_visible)
+        self._placement_screens: list[Any] = []
         self._restore_maximized = bool(self.settings.get("window_maximized"))
         self._restore_window_geometry()
         self._build_ui()
@@ -274,6 +289,7 @@ class MainWindow(QMainWindow):
         self._load_initial_draft()
         self._refresh_history()
         self._refresh_library()
+        self._restore_pending_update()
         shutil.rmtree(preview_dir(), ignore_errors=True)
         if os.environ.get("ADOFAI_NO_AUTOLOGIN") != "1":
             QTimer.singleShot(400, self._check_login)
@@ -348,35 +364,67 @@ class MainWindow(QMainWindow):
         if self._window_state_applied:
             return
         self._window_state_applied = True
+        handle = self.windowHandle()
+        if handle is not None:
+            handle.screenChanged.connect(self._schedule_window_visibility_check)
+        app = QGuiApplication.instance()
+        if app is not None:
+            app.screenAdded.connect(self._watch_window_screens)
+            app.screenRemoved.connect(self._watch_window_screens)
+        self._watch_window_screens()
         if self._restore_maximized:
             self.showMaximized()
         # 窗口管理器可能在 show 时改写位置，下一轮事件循环按真实边框再校准一次。
         QTimer.singleShot(0, self, self._enforce_window_visible)
 
+    def _watch_window_screens(self, *_args: Any) -> None:
+        screens = QGuiApplication.screens()
+        # 不保留已拔出显示器的失效 Qt 包装对象。
+        self._placement_screens = [s for s in self._placement_screens if s in screens]
+        for screen in screens:
+            if screen in self._placement_screens:
+                continue
+            self._placement_screens.append(screen)
+            screen.availableGeometryChanged.connect(self._schedule_window_visibility_check)
+            screen.geometryChanged.connect(self._schedule_window_visibility_check)
+            screen.logicalDotsPerInchChanged.connect(self._schedule_window_visibility_check)
+        self._schedule_window_visibility_check()
+
+    def _schedule_window_visibility_check(self, *_args: Any) -> None:
+        if getattr(self, "_window_state_applied", False) and not self._closing:
+            self._visibility_timer.start()
+
     def _enforce_window_visible(self) -> None:
-        if self.isMaximized() or self.isMinimized() or self.isFullScreen():
+        if self._closing or self.isMaximized() or self.isMinimized() or self.isFullScreen():
+            return
+        # 拖动尚未松手时不和窗口管理器抢位置。
+        if QApplication.mouseButtons() != Qt.MouseButton.NoButton:
+            self._schedule_window_visibility_check()
             return
         frame = self.frameGeometry()
         current = Rect(frame.x(), frame.y(), frame.width(), frame.height())
-        screens = self._screen_rects()
-        # 启动时位置已经算好；这里只兜底「标题栏跑到屏幕外」这一种情况，
-        # 不因为窗口比屏幕大就替用户改尺寸或搬位置。
-        if title_bar_visible(current, screens[0], MIN_VISIBLE_TITLE):
-            return
-        placement = self._resolve_placement(current, screens)
+        extra_width = max(0, current.width - self.width())
+        extra_height = max(0, current.height - self.height())
+        # Qt 的 frame/client/availableGeometry 均使用逻辑像素，不再乘 DPI。
+        border = 0
+        if sys.platform == "win32" and QGuiApplication.platformName() == "windows":
+            border = max(0, self.geometry().x() - frame.x())
+        placement = recover_window_rect(
+            current, self._screen_rects()[0],
+            min_size=(MIN_WINDOW_SIZE[0] + extra_width, MIN_WINDOW_SIZE[1] + extra_height),
+            invisible_border=border,
+        )
+        minimum = (max(1, placement.minimum_size[0] - extra_width),
+                   max(1, placement.minimum_size[1] - extra_height))
+        if (self.minimumWidth(), self.minimumHeight()) != minimum:
+            self.setMinimumSize(*minimum)
         target = placement.rect
-        if target.as_list() == current.as_list():
-            return
-        self.setMinimumSize(*placement.minimum_size)
-        # move() 移动的是窗口边框；尺寸用差值调客户区，保证和边框保持一致。
-        if (target.x, target.y) != (current.x, current.y):
-            self.move(target.x, target.y)
-        extra_width = current.width - self.width()
-        extra_height = current.height - self.height()
         width = max(1, target.width - extra_width)
         height = max(1, target.height - extra_height)
         if (width, height) != (self.width(), self.height()):
             self.resize(width, height)
+        if (target.x, target.y) != (current.x, current.y):
+            self.move(target.x, target.y)
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -953,6 +1001,9 @@ class MainWindow(QMainWindow):
         return dest, template, organize, extract
 
     def _pump_download_queue(self) -> None:
+        if self._closing or self._close_decision_active:
+            self._download_dispatch_deferred = True
+            return
         while True:
             task = self._download_queue.take_next()
             if task is None:
@@ -1054,6 +1105,9 @@ class MainWindow(QMainWindow):
             self._pump_download_queue()
 
     def _on_download_task_failed(self, task_id: str, message: str) -> None:
+        if self._close_decision_active:
+            self._deferred_download_outcomes[task_id] = ("failed", message)
+            return
         if getattr(self, "_closing", False):
             # 线程被强制 quit 可能报错；失败不能盖掉 closeEvent 设好的 pending。
             return
@@ -1065,6 +1119,9 @@ class MainWindow(QMainWindow):
         self._pump_download_queue()
 
     def _on_download_task_cancelled(self, task_id: str, message: str) -> None:
+        if self._close_decision_active:
+            self._deferred_download_outcomes[task_id] = ("cancelled", message)
+            return
         if getattr(self, "_closing", False):
             # 这是 closeEvent 主动 worker.cancel() 的回声，不是用户取消：
             # 状态由 closeEvent 的 interrupted→pending 逻辑决定。
@@ -3403,8 +3460,20 @@ class MainWindow(QMainWindow):
             return
         self._check_update(repo, silent=True)
 
+    def _resume_deferred_update_check(self) -> None:
+        if self._startup_update_deferred and not self._closing and not self._close_decision_active:
+            self._startup_update_deferred = False
+            self._startup_update_timer.start()
+
     def _check_update(self, repo: str, *, silent: bool = False) -> None:
         if self._update_check_worker is not None:
+            return
+        self._clear_missing_pending_update()
+        if self._update_verify_worker is not None:
+            if silent:
+                self._startup_update_deferred = True
+            return
+        if self._close_decision_active or self._closing:
             return
         if self._update_download_worker is not None:
             # 下载安装包期间不并发检查，避免刷新界面把进度区冲掉。
@@ -3512,8 +3581,9 @@ class MainWindow(QMainWindow):
         if self._update_download_worker is not None:
             self.toast.show_message("更新包正在下载中，请稍候", "warn")
             return
-        # 用户在下载新包，之前的待替换状态作废；失败就重新下载。
-        self._pending_update = None
+        self._clear_missing_pending_update()
+        if self._update_verify_worker is not None or self._close_decision_active or self._closing:
+            return
         self._startup_update_timer.stop()
         result = self._update_result or {}
         assets = result.get("assets")
@@ -3527,17 +3597,29 @@ class MainWindow(QMainWindow):
                 6000,
             )
             return
+        if self._pending_update:
+            answer = QMessageBox.question(
+                self, "替换保留的更新包",
+                "已有保留的更新包。是否放弃其待安装记录，下载本次检查到的版本？\n"
+                "原文件不会被删除；选择「否」继续保留原更新。",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            self._discard_pending_update()
         checksum_asset = find_checksum_asset(assets, exe_asset)
         worker = UpdateDownloadWorker(exe_asset, checksum_asset)
+        self._rejected_update = None
         self._update_download_worker = worker
         worker.progress.connect(
             lambda received, total: _post_to_ui_thread(
-                self, self.settings_page.set_update_download_progress, received, total
+                self, self._on_update_download_progress, received, total
             )
         )
         worker.stage.connect(
             lambda stage: _post_to_ui_thread(
-                self, self.settings_page.set_update_download_stage, stage
+                self, self._on_update_download_stage, stage
             )
         )
         self.settings_page.set_update_download_started()
@@ -3557,10 +3639,13 @@ class MainWindow(QMainWindow):
         worker.cancel()
 
     def _on_update_download_finished(self, result: dict[str, Any]) -> None:
-        if getattr(self, "_closing", False):
-            return
         payload = dict(result or {})
+        if not payload or payload == self._pending_update or payload == self._rejected_update:
+            return
+        # 成功结果不能因关闭/取消与信号投递交错而被丢掉。
         self._pending_update = payload
+        self._rejected_update = None
+        self._persist_pending_update()
         auto_install = install_target() is not None
         self.settings_page.set_update_download_finished(
             payload, auto_install=auto_install
@@ -3571,51 +3656,187 @@ class MainWindow(QMainWindow):
             else "（发布未提供 SHA256 校验文件）"
         )
         if auto_install:
-            message = f"更新包已下载{verified}，退出应用后自动替换"
+            message = f"更新包已下载{verified}，关闭窗口时可选择安装或保留，不会直接替换"
         else:
             message = (
                 f"更新包已下载{verified}；当前是源码运行，不会自动替换"
-                "（打包版会在退出后自动替换）"
+                "（更新包会保留，关闭窗口不会直接安装）"
             )
         level = "ok" if payload.get("checksum_verified") and auto_install else "warn"
         self.toast.show_message(message, level, 7000)
 
+    def _on_update_download_progress(self, received: int, total: int) -> None:
+        if not self._closing and not self._pending_update and not self._rejected_update:
+            self.settings_page.set_update_download_progress(received, total)
+
+    def _on_update_download_stage(self, stage: str) -> None:
+        if not self._closing and not self._pending_update and not self._rejected_update:
+            self.settings_page.set_update_download_stage(stage)
+
     def _on_update_download_failed(self, message: str) -> None:
-        if getattr(self, "_closing", False):
+        if self._close_decision_active:
+            self._deferred_update_outcome = ("failed", message)
+            return
+        if self._closing or self._pending_update:
             return
         self.settings_page.set_update_download_error(message)
         self.toast.show_message(f"更新下载失败：{message}", "error", 7000)
 
     def _on_update_download_cancelled(self, _message: str) -> None:
-        if getattr(self, "_closing", False):
+        if self._close_decision_active:
+            self._deferred_update_outcome = ("cancelled", _message)
+            return
+        if self._closing or self._pending_update:
             return
         self.settings_page.set_update_download_cancelled()
         self.toast.show_message("已取消下载更新", "info")
 
+    def _collect_completed_update(self) -> None:
+        worker = self._update_download_worker
+        result = getattr(worker, "result", None)
+        if result:
+            self._on_update_download_finished(result)
+
     def _on_update_download_worker_finished(self) -> None:
+        self._collect_completed_update()
         self._update_download_worker = None
 
-    def _launch_pending_update_install(self) -> None:
-        """退出流程最后一步：把替换交给独立 helper，失败只记日志。"""
-        pending = self._pending_update
-        if not pending:
-            return
+    def _persist_pending_update(self) -> bool:
         target = install_target()
-        if target is None:
-            logging.getLogger("adofai").info(
-                "更新包已下载，但当前不是打包版且未指定安装目标，跳过自动替换"
-            )
+        self.settings.set("pending_update", {
+            "payload": self._pending_update,
+            "target": str(target) if target else "",
+        })
+        try:
+            self.settings.save()
+        except OSError:
+            logging.getLogger("adofai").exception("无法保存待安装更新")
+            return False
+        return True
+
+    def _discard_pending_update(self) -> None:
+        self._rejected_update = self._pending_update
+        self._pending_update = None
+        self.settings.set("pending_update", {})
+        try:
+            self.settings.save()
+        except OSError:
+            logging.getLogger("adofai").exception("无法清理待安装更新记录")
+
+    def _clear_missing_pending_update(self) -> None:
+        if self._pending_update and not Path(str(self._pending_update.get("path") or "")).is_file():
+            self._discard_pending_update()
+            self.settings_page.set_update_download_error("保留的更新包已丢失，请重新下载")
+
+    def _restore_pending_update(self) -> None:
+        saved = self.settings.get("pending_update")
+        if not isinstance(saved, dict) or not saved:
             return
+        payload = saved.get("payload")
+        target = install_target()
+        if not isinstance(payload, dict) or saved.get("target") != (str(target) if target else ""):
+            return
+        if not Path(str(payload.get("path") or "")).is_file():
+            self._discard_pending_update()
+            return
+        # 构造窗口只启动后台工作，绝不在 GUI 线程读完整个包。
+        self._verify_update_package(payload, restoring=True)
+
+    def _verify_update_package(self, payload: dict[str, Any], *, restoring: bool = False) -> bool:
+        if self._update_verify_worker is not None:
+            return False
+        worker = UpdateVerifyWorker(payload)
+        self._update_verify_worker = worker
+        dialog = QProgressDialog("正在重新校验保留更新包的 SHA256…", "取消校验", 0, 0, self)
+        dialog.setWindowTitle("校验更新包")
+        dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        dialog.setMinimumDuration(0)
+        dialog.setAutoClose(False)
+        dialog.setAutoReset(False)
+        self._update_verify_dialog = dialog
+        self.settings_page.set_update_status("正在后台校验保留的更新包，可取消…", None)
+        stopped = []
+        # cancel() 只设置 Event；不能排进正在 run() 中的 worker 事件循环。
+        dialog.canceled.connect(lambda: worker.cancel())
+
+        def finished() -> None:
+            stopped.append(True)
+            self._update_verify_worker = None
+            self._update_verify_dialog = None
+            if worker.outcome == "finished":
+                if restoring:
+                    self._on_update_download_finished(payload)
+                dialog.accept()
+            elif worker.outcome == "failed":
+                self._rejected_update = payload
+                self._discard_pending_update()
+                self._rejected_update = payload
+                self.settings_page.set_update_download_error(worker.message)
+                dialog.reject()
+            else:
+                # 取消校验不是丢弃缓存。安装校验取消后保留原包；启动
+                # 校验取消后保留记录供下次启动，但不宣称已校验。
+                if restoring:
+                    self._pending_update = dict(payload)
+                if not self._closing:
+                    self.settings_page.set_update_status("已取消校验，更新包未安装；可重新检查更新", "warn")
+                dialog.reject()
+            dialog.deleteLater()
+            self._resume_deferred_update_check()
+
+        self._start_worker(worker, on_thread_finished=finished)
+        if restoring:
+            dialog.show()
+            return False
+        # 嵌套循环仅用于显示可取消进度；整包读取在 worker 线程。
+        dialog.exec()
+        if not stopped:
+            worker.cancel()
+            return False
+        return worker.outcome == "finished"
+
+    def _confirm_pending_update_close(self) -> str:
+        path = str((self._pending_update or {}).get("path") or "")
+        if install_target() is None:
+            answer = QMessageBox.question(
+                self, "更新包已就绪",
+                f"当前是源码运行，不会自动替换。更新包保留在：\n{path}\n\n"
+                "选择「是」仅退出并保留更新包；「取消」返回应用。",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            return "keep" if answer == QMessageBox.StandardButton.Yes else "cancel"
+        answer = QMessageBox.question(
+            self, "更新包已就绪",
+            f"更新包已下载，尚未安装：\n{path}\n\n"
+            "选择「是」安装并退出；「否」仅退出并保留更新包；「取消」返回应用。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        return {QMessageBox.StandardButton.Yes: "install", QMessageBox.StandardButton.No: "keep"}.get(answer, "cancel")
+
+    def _launch_pending_update_install(self) -> bool:
+        """仅在用户明确选择安装后交接；失败时窗口必须保留。"""
+        pending = self._pending_update
+        target = install_target()
+        if not pending or target is None:
+            return False
         new_file = Path(str(pending.get("path") or ""))
         sha256 = str(pending.get("sha256") or "")
+        if not self._verify_update_package(pending):
+            return False
+        if self._pending_update != pending or any(t.isRunning() for t in self._jobs):
+            return False
         try:
             script = launch_install_helper(target, new_file, sha256)
-        except Exception:
+        except Exception as exc:
             logging.getLogger("adofai").exception("无法启动更新替换脚本")
-            return
+            QMessageBox.warning(self, "未能安装更新", f"安装交接失败，应用未退出，更新包仍保留。\n{exc}")
+            return False
         logging.getLogger("adofai").info(
             "退出后更新替换脚本已启动：%s（目标：%s）", script, target
         )
+        return True
 
     def _login_adofaitools(self) -> None:
         if self._tools_login_worker is not None:
@@ -3885,16 +4106,137 @@ class MainWindow(QMainWindow):
         else:
             self.toast.show_message(result.message, "warn", 5000)
 
+    def moveEvent(self, event) -> None:  # type: ignore[override]
+        super().moveEvent(event)
+        self._schedule_window_visibility_check()
+
+    def changeEvent(self, event) -> None:  # type: ignore[override]
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange:
+            self._schedule_window_visibility_check()
+
     def resizeEvent(self, event) -> None:  # type: ignore[override]
         super().resizeEvent(event)
+        self._schedule_window_visibility_check()
         if hasattr(self, "toast") and self.toast.isVisible():
             self.toast.hide()
         if hasattr(self, "status_line"):
             self.status_line.position_panel()
 
+    def _resume_after_declined_close(self) -> None:
+        outcomes, self._deferred_download_outcomes = self._deferred_download_outcomes, {}
+        for task_id, (kind, message) in outcomes.items():
+            task = self._download_queue.get(task_id)
+            if task is None or task.status not in ACTIVE_STATUSES:
+                continue
+            if kind == "failed":
+                self._download_queue.mark_failed(task_id, message)
+            else:
+                self._download_queue.mark_cancelled(task_id, message)
+        self._sync_download_ui()
+        self._save_download_queue()
+        update_outcome, self._deferred_update_outcome = self._deferred_update_outcome, None
+        if update_outcome and not self._pending_update:
+            kind, message = update_outcome
+            if kind == "failed":
+                self._on_update_download_failed(message)
+            else:
+                self._on_update_download_cancelled(message)
+        self._resume_deferred_update_check()
+        # 仅恢复本轮被暂停的派发，不启动重启后等待用户点继续的任务。
+        if outcomes or self._download_dispatch_deferred:
+            self._download_dispatch_deferred = False
+            QTimer.singleShot(0, self, self._pump_download_queue)
+
+    def _prepare_close(self) -> bool:
+        self._install_update_on_close = False
+        self._collect_completed_update()
+        self._prune_jobs()
+        running = [thread for thread in self._jobs if thread.isRunning()]
+        # 线程停止不等于 UI 已收到终态；保留 worker 的整个交接窗口。
+        update_in_flight = self._update_download_worker is not None and not self._pending_update
+        if running or self._busy or update_in_flight:
+            answer = QMessageBox.question(
+                self, "任务进行中",
+                "仍有任务在执行或收尾。退出将取消未完成任务，不会直接安装更新。确定退出吗？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return False
+            # 模态询问期间可能已经完成；取消不能抹掉成功结果。
+            # 此时只抑制任务取消回声，不停止主题/热键/OBS；拒绝关闭会复位。
+            self._closing = True
+            # 模态询问运行了嵌套事件循环，必须重新取实际线程集合。
+            running = [thread for thread in self._jobs if thread.isRunning()]
+            worker = self._update_download_worker
+            if worker is not None:
+                worker.cancel()
+            for thread in running:
+                active_worker = self._jobs.get(thread)
+                if active_worker is not None and active_worker is not worker and hasattr(active_worker, "cancel"):
+                    active_worker.cancel()
+                thread.quit()
+            for thread in running:
+                thread.wait(6000)
+            self._collect_completed_update()
+            if any(thread.isRunning() for thread in running):
+                QMessageBox.warning(self, "任务仍在收尾", "尚有后台任务未安全停止，应用暂不退出，请稍后重试。")
+                return False
+            # 没有线程但 UI 终态仍未交付，也不能凭空假定更新已取消。
+            if update_in_flight and not running and self._update_download_worker is not None and not self._pending_update:
+                self.toast.show_message("更新任务正在收尾，请稍后再关闭", "warn")
+                return False
+            self._prune_jobs()
+        if self._pending_update:
+            choice = self._confirm_pending_update_close()
+            if choice == "cancel":
+                return False
+            if choice == "install":
+                self._install_update_on_close = True
+                return True
+            if not self._persist_pending_update():
+                QMessageBox.warning(self, "未能保留更新", "无法保存待安装更新，应用未退出，请检查数据目录权限后重试。")
+                return False
+        return True
+
     def closeEvent(self, event) -> None:  # type: ignore[override]
-        # 从这里开始，worker.cancel() 派生的 cancelled/failed 回调都视为关闭噪声，
-        # 不再改任务状态；任务是完成还是回到等待中由本方法决定。
+        if self._close_decision_active:
+            event.ignore()
+            return
+        interrupted = [
+            task.task_id
+            for task in self._download_queue.active_tasks()
+            if task.status != STATUS_CANCELLING
+        ]
+        self._close_decision_active = True
+        may_close = False
+        try:
+            if self._prepare_close():
+                # 先完成可能失败的保存，再交接 helper，避免保存失败后仍暗中安装。
+                try:
+                    self._sync_workspace()
+                    if self.settings.get("restore_last_draft"):
+                        self._persist_draft()
+                    self._save_window_state()
+                except OSError as exc:
+                    QMessageBox.warning(self, "暂未退出", f"保存设置失败，应用未退出，也未启动更新安装。\n{exc}")
+                else:
+                    # 后续模态框也可能运行回调；最终接受关闭前再看实际线程。
+                    if any(thread.isRunning() for thread in self._jobs):
+                        QMessageBox.warning(self, "任务仍在收尾", "后台任务尚未停止，应用暂不退出，请稍后重试。")
+                    else:
+                        may_close = (not self._install_update_on_close
+                                     or self._launch_pending_update_install())
+        finally:
+            self._close_decision_active = False
+            if not may_close:
+                self._closing = False
+                self._resume_after_declined_close()
+        if not may_close:
+            event.ignore()
+            return
+        # 所有可取消的询问完成后才停止服务，取消退出不会断开主题/热键/OBS。
         self._closing = True
         try:
             theme_bus().changed.disconnect(self._on_theme_changed)
@@ -3903,32 +4245,10 @@ class MainWindow(QMainWindow):
         self._hotkey.stop()
         self._obs_launch_timer.stop()
         self._obs.close()
-        self._prune_jobs()
-        running = [thread for thread in self._jobs if thread.isRunning()]
-        interrupted = [
-            task.task_id
-            for task in self._download_queue.active_tasks()
-            if task.status != STATUS_CANCELLING
-        ]
-        if running or self._busy:
-            answer = QMessageBox.question(
-                self,
-                "任务进行中",
-                "仍有任务在执行，关闭可能导致失败。确定退出吗？",
-            )
-            if answer != QMessageBox.StandardButton.Yes:
-                # 用户决定不退出：恢复正常回调处理。
-                self._closing = False
-                event.ignore()
-                return
-            for thread in running:
-                worker = self._jobs.get(thread)
-                if worker is not None and hasattr(worker, "cancel"):
-                    worker.cancel()
-            for thread in running:
-                thread.quit()
-                thread.wait(6000)
-            self._jobs.clear()
+        # 用户在关闭前已要求取消的任务不能被序列化成 active 后重置为 pending。
+        for task in self._download_queue.active_tasks():
+            if task.task_id not in interrupted and task.status == STATUS_CANCELLING:
+                self._download_queue.mark_cancelled(task.task_id, "下载已取消")
         # 退出时被中断的任务回到等待中：重开工具后由用户点「继续下载」再开始。
         for task_id in interrupted:
             task = self._download_queue.get(task_id)
@@ -3938,11 +4258,5 @@ class MainWindow(QMainWindow):
         if save_timer is not None:
             save_timer.stop()
         self._save_download_queue()
-        self._sync_workspace()
-        if self.settings.get("restore_last_draft"):
-            self._persist_draft()
         self._startup_update_timer.stop()
-        self._save_window_state()
-        # 只有确认要退出（上面的询问没有取消）才启动替换 helper。
-        self._launch_pending_update_install()
         super().closeEvent(event)

@@ -128,6 +128,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "obs_exe_path": "",
     "update_repo": "DeanClock/ADOFAI-GO",
     "auto_check_updates": True,
+    # 仅保留已完成的更新包元数据；退出不等于同意安装。
+    "pending_update": {},
     "publish_mode": "dual",
     # 主窗口位置：[x, y, width, height]，启动时校验后再恢复；空表示还没保存过。
     "window_rect": [],

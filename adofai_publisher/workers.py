@@ -163,6 +163,9 @@ class UpdateDownloadWorker(QObject):
         self.checksum_asset = dict(checksum_asset) if checksum_asset else None
         self.dest_dir = dest_dir
         self._cancel_event = cancel_event or threading.Event()
+        # 先发布普通 Python 结果，再发跨线程信号。关闭交接不依赖 UI
+        # 是否已经消费 finished，也不依赖 QThread 此刻是否仍在运行。
+        self.result: dict[str, Any] | None = None
 
     def cancel(self) -> None:
         self._cancel_event.set()
@@ -177,6 +180,7 @@ class UpdateDownloadWorker(QObject):
                 cancel_event=self._cancel_event,
                 on_stage=self.stage.emit,
             )
+            self.result = dict(result)
             self.finished.emit(result)
         except SelfUpdateCancelled as exc:
             self.cancelled.emit(str(exc) or "下载已取消")
@@ -187,6 +191,41 @@ class UpdateDownloadWorker(QObject):
 
     def _progress(self, received: int, total: int) -> None:
         self.progress.emit(int(received), int(total))
+
+
+class UpdateVerifyWorker(QObject):
+    """后台复核保留包；取消不删除缓存，也不触发安装。"""
+    finished = Signal(dict)
+    failed = Signal(str)
+    cancelled = Signal(str)
+
+    def __init__(self, payload: dict[str, Any]) -> None:
+        super().__init__()
+        self.payload = dict(payload)
+        self._cancel_event = threading.Event()
+        self.outcome = ""
+        self.message = ""
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        from .self_update import sha256_file
+        try:
+            expected = str(self.payload.get("sha256") or "")
+            actual = sha256_file(str(self.payload.get("path") or ""), cancel_event=self._cancel_event)
+            if self._cancel_event.is_set():
+                raise SelfUpdateCancelled("已取消更新包校验")
+            if not expected or actual != expected:
+                raise SelfUpdateError("更新包已变动或损坏，请重新下载")
+            self.outcome = "finished"
+            self.finished.emit(self.payload)
+        except SelfUpdateCancelled as exc:
+            self.outcome, self.message = "cancelled", str(exc)
+            self.cancelled.emit(self.message)
+        except Exception as exc:
+            self.outcome, self.message = "failed", str(exc)
+            self.failed.emit(self.message)
 
 
 class LevelLookupWorker(QObject):

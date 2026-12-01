@@ -18,6 +18,7 @@ from adofai_publisher.ui.window_placement import (
     MIN_WINDOW_SIZE,
     Rect,
     rect_from_value,
+    recover_window_rect,
     resolve_window_rect,
     title_bar_visible,
 )
@@ -154,6 +155,59 @@ def test_saved_rect_accepts_list_and_dict():
     assert rect_from_value(
         {"x": 10, "y": 20, "width": 1280, "height": 860}
     ) == Rect(10, 20, 1280, 860)
+
+
+def test_runtime_preserves_visible_window_spanning_adjacent_screens():
+    screens = [Rect(0, 0, 1920, 1080), Rect(1920, 0, 1920, 1080)]
+    current = Rect(800, 100, 2200, 800)
+    assert title_bar_visible(current, screens)
+    assert recover_window_rect(current, screens).rect == current
+
+
+@pytest.mark.parametrize("screens,current", [
+    ([Rect(0, -1080, 1920, 1080), BOTTOM_SCREEN], Rect(100, -800, 1200, 1600)),
+    ([Rect(-1920, 0, 1920, 1080), BOTTOM_SCREEN], Rect(-800, 100, 2200, 800)),
+    ([BOTTOM_SCREEN, BOTTOM_SCREEN], Rect(100, 100, 1200, 800)),
+    ([Rect(0, 0, 2000, 1200), Rect(1000, 0, 2000, 1200)], Rect(800, 100, 2200, 800)),
+])
+def test_runtime_preserves_spans_in_negative_vertical_and_overlapping_layouts(screens, current):
+    assert recover_window_rect(current, screens).rect == current
+
+
+def test_runtime_preserves_native_snap_invisible_border():
+    screen = Rect(0, 0, 1225, 690)
+    snapped = Rect(100, -4, 1108, 698)
+    assert recover_window_rect(snapped, [screen], invisible_border=4).rect == snapped
+
+
+def test_runtime_keeps_normal_partial_offscreen_position():
+    current = Rect(1000, 200, 1100, 750)
+    assert recover_window_rect(current, [BOTTOM_SCREEN]).rect == current
+
+
+def test_runtime_lost_title_on_negative_secondary_recovers_there():
+    secondary = Rect(-1600, -900, 1280, 800)
+    result = recover_window_rect(Rect(-1500, -1080, 1150, 700), [BOTTOM_SCREEN, secondary])
+    assert secondary.contains(result.rect)
+    assert result.rect.x == -1500
+
+
+@pytest.mark.parametrize("screens,current", [
+    ([Rect(0, 0, 1225, 690)], Rect(0, -100, 1225, 900)),
+    ([BOTTOM_SCREEN, Rect(2500, 0, 1920, 1080)], Rect(800, 100, 2200, 800)),
+    ([BOTTOM_SCREEN, Rect(1920, 500, 1920, 1080)], Rect(800, 100, 2200, 800)),
+    ([Rect(0, 0, 2000, 1200), Rect(1000, 1200, 2000, 1200)], Rect(800, 100, 2200, 1500)),
+    ([Rect(0, 0, 1920, 1080), Rect(1920, 500, 1920, 1080)], Rect(800, 100, 2200, 800)),
+])
+def test_runtime_oversize_or_gaps_do_not_count_as_usable_desktop(screens, current):
+    result = recover_window_rect(current, screens)
+    assert result.rect != current
+    assert any(screen.contains(result.rect) for screen in screens)
+
+
+def test_runtime_empty_screen_list_is_safe():
+    current = Rect(100, -100, 1000, 600)
+    assert recover_window_rect(current, []).rect == current
 
 
 def test_window_state_round_trips_through_settings(tmp_path):
