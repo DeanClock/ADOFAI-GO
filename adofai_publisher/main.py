@@ -11,21 +11,47 @@ from pathlib import Path
 from .config import Settings, log_dir
 
 _LOGGING_READY = False
+# Retain OS handles through Qt/window teardown. The OS closes them at process exit.
+_GUI_GUARD = None
 
 
 def main() -> int:
-    _setup_logging()
+    global _GUI_GUARD
     if "--selftest" in sys.argv:
+        _setup_logging()
         return _run_selftest()
     try:
-        return _run_app()
+        from .single_instance import SingleInstanceGuard
+        from .update_handoff import defer_launch_during_update
+
+        if defer_launch_during_update():
+            return 0
+        guard = SingleInstanceGuard()
+        if not guard.acquire():
+            return 0
+        # The first check may have preceded the old GUI's installer handoff.
+        # Recheck after exclusion, before retaining the guard or creating GUI,
+        # settings and logging side effects. Never strand this acquired handle
+        # if the installer probe fails.
+        try:
+            deferred = defer_launch_during_update()
+        except Exception:
+            guard.close()
+            raise
+        if deferred:
+            guard.close()
+            return 0
+        _GUI_GUARD = guard
+        _setup_logging()
+        return _run_app(guard)
     except Exception:
+        _setup_logging()
         logging.getLogger(__name__).exception("启动失败")
         _report_startup_failure()
         return 1
 
 
-def _run_app() -> int:
+def _run_app(guard) -> int:
     from PySide6.QtGui import QFont, QFontDatabase, QIcon
     from PySide6.QtWidgets import QApplication
 
@@ -54,7 +80,74 @@ def _run_app() -> int:
     window.show()
     window.open_page(_page_argument(), _tab_argument())
     window.start_hotkey_listener()
+
+    guard.set_activation_callback(lambda: _activate_existing_window(app, window))
+    from PySide6.QtCore import QTimer
+    QTimer.singleShot(0, lambda: _show_install_result(window))
     return app.exec()
+
+
+def _show_install_result(window) -> None:
+    from PySide6.QtWidgets import QMessageBox
+    from .update_handoff import acknowledge_install_result, read_install_result
+
+    result = read_install_result()
+    if not result or result.get("acknowledged"):
+        return
+    state = result.get("state")
+    if state == "complete":
+        message = "更新安装成功。"
+        show = QMessageBox.information
+    else:
+        show = QMessageBox.warning
+        if state == "restart-failed":
+            message = "更新已安装并通过校验，但自动重新打开失败。请手动打开程序。"
+        elif state == "handoff-failed":
+            message = "更新安装交接失败，未授权退出或安装。可查看日志后重试。"
+        elif state == "failed":
+            message = "更新安装失败。"
+            rollback = result.get("rollback")
+            if rollback == "complete":
+                message += "原程序已恢复并通过哈希复核。"
+            elif rollback == "failed":
+                message += "回滚失败，未确认恢复原程序。请保留 .old、更新包（若存在）和日志；不要运行状态不确定的目标程序。"
+            else:
+                message += "请查看安装日志确认失败阶段和目标文件状态。"
+        else:
+            message = "上次更新结果未确认，可能仍在交接或交接已中断。请查看安装日志，不要将此状态视为安装完成。"
+    if result.get("package_retained") is True:
+        message += "\n更新包已保留。"
+    elif result.get("package_retained") is False:
+        message += "\n更新包未保留。"
+    # Treat file contents as diagnostics, never as executable paths/actions.
+    message += "\n\n" + str(result.get("message") or "安装助手未写入完成结果")[:2000]
+    message += "\n\n安装日志：" + str(result.get("log") or "未生成")[:1000]
+    show(window, "更新安装结果", message)
+    try:
+        acknowledge_install_result(str(result.get("transaction") or ""))
+    except OSError:
+        logging.getLogger(__name__).warning("无法保存更新结果确认", exc_info=True)
+
+
+def _activate_existing_window(app, window) -> None:
+    # ``_closing`` may be set during a reversible task-cancellation prompt;
+    # ``_close_decision_active`` distinguishes that from accepted teardown.
+    if window._closing and not window._close_decision_active:
+        return
+    from PySide6.QtCore import Qt
+    from .hotkey import bring_window_to_front
+
+    if window.isMinimized():
+        window.setWindowState(window.windowState() & ~Qt.WindowState.WindowMinimized)
+    window.show()
+    target = app.activeModalWidget() or window
+    if not target.isVisible():
+        target.show()
+    target.raise_()
+    target.activateWindow()
+    # Windows may deny foreground activation; the existing helper then flashes
+    # the taskbar. Exclusion never depends on whether focus can be obtained.
+    bring_window_to_front(int(target.winId()))
 
 
 def _report_startup_failure() -> None:

@@ -1055,17 +1055,32 @@ def test_main_window_close_launches_pending_update_helper(tmp_path, monkeypatch)
     window._pending_update = {"path": str(new_file), "sha256": digest}
     monkeypatch.setattr(window, "_confirm_pending_update_close", lambda: "install")
     launched: list[tuple] = []
+    callback_results: list[bool | None] = []
+
+    def fake_helper(*args, **kwargs):
+        launched.append((args, kwargs))
+        callback = args[3] if len(args) == 4 else None
+        # Run while the handoff dialog is alive, never after close() returns.
+        callback_results.append(callback() if callable(callback) else None)
+        return tmp_path / "install-update.ps1"
+
     monkeypatch.setattr(
         "adofai_publisher.ui.main_window.install_target", lambda: target
     )
     monkeypatch.setattr(
         "adofai_publisher.ui.main_window.launch_install_helper",
-        lambda *args, **kwargs: launched.append((args, kwargs)),
+        fake_helper,
     )
 
     window.close()
 
-    assert launched == [((target, new_file, digest), {})]
+    assert len(launched) == 1
+    args, kwargs = launched[0]
+    assert len(args) == 4
+    assert args[:3] == (target, new_file, digest)
+    assert callable(args[3])
+    assert kwargs == {}
+    assert callback_results == [True]
     app.processEvents()
 
 

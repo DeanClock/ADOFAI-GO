@@ -567,7 +567,9 @@ def bring_window_to_front(hwnd: int) -> bool:
             and user32.AttachThreadInput(current_thread, foreground_thread, True)
         )
         try:
-            user32.ShowWindow(handle, 9)
+            # Preserve a maximized window; SW_RESTORE would normalize it even
+            # when foreground activation is denied by Windows.
+            user32.ShowWindow(handle, 9 if user32.IsIconic(handle) else 5)
             user32.BringWindowToTop(handle)
             user32.SetForegroundWindow(handle)
         finally:

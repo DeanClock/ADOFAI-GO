@@ -379,7 +379,9 @@ INSTALL_SCRIPT = r"""param(
     [Parameter(Mandatory=$true)][string]$NewPath,
     [string]$ExpectedSha256 = "",
     [Parameter(Mandatory=$true)][string]$LogPath,
-    [int]$WaitSeconds = 600
+    [ValidateRange(1, 3600)][int]$WaitSeconds = 600,
+    [ValidateRange(0, 300)][int]$UnlockSeconds = 60,
+    [string]$HandoffPath = ""
 )
 $ErrorActionPreference = 'Stop'
 
@@ -423,64 +425,362 @@ function Get-Sha256Hex([string]$path) {
     return ([System.BitConverter]::ToString($bytes)).Replace("-", "").ToLowerInvariant()
 }
 
-Write-UpdateLog "helper started; waiting for pid $ParentPid to exit"
-$deadline = (Get-Date).AddSeconds($WaitSeconds)
-$exited = $false
-while ((Get-Date) -lt $deadline) {
-    $process = Get-Process -Id $ParentPid -ErrorAction SilentlyContinue
-    if ($null -eq $process) { $exited = $true; break }
-    Start-Sleep -Milliseconds 500
-}
-if (-not $exited) {
-    Write-UpdateLog "parent process still running after $WaitSeconds seconds; abort"
-    exit 2
-}
+$clock = [System.Diagnostics.Stopwatch]::StartNew()
+$handoff = $null
+$gate = $null
+$reopen = $null
+$gateOwned = $false
+# Becomes true only for the helper that actually owns the install gate; a
+# losing duplicate helper must never publish over the owner's result.
+$canPublish = $false
+$parent = $null
+$bootloader = $null
+$phase = 'helper-entered'
+$rollback = 'not-needed'
+# Monotonic in-process watermark: canonical + fallback files can change while
+# Get-KnownRevision scans, so a revision this helper already persisted must
+# never be forgotten (e.g. complete fallback promoted/deleted mid-scan).
+$script:resultRevision = 0
 
-# onefile 的引导进程可能比窗口进程晚退出一小会儿，等文件解锁再替换。
-$unlockDeadline = (Get-Date).AddSeconds(60)
+function Write-Phase([string]$phase) {
+    $script:phase = $phase
+    Write-UpdateLog ("phase={0} elapsed_ms={1} helper_pid={2}" -f $phase, $clock.ElapsedMilliseconds, $PID)
+}
+function Open-VerifiedProcess($identity) {
+    $process = $null
+    try {
+        try { $process = [Diagnostics.Process]::GetProcessById([int]$identity.pid) }
+        catch [ArgumentException] { return $null }
+        $null = $process.Handle
+        $created = $process.StartTime.ToUniversalTime().ToFileTimeUtc().ToString()
+        $image = $process.MainModule.FileName
+        if ($created -ne $identity.created -or -not [String]::Equals(
+            [IO.Path]::GetFullPath($image), [IO.Path]::GetFullPath($identity.image),
+            [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'process identity mismatch; no files replaced'
+        }
+        Write-UpdateLog ("verified-process pid={0} created={1} image={2}" -f $identity.pid, $created, $image)
+        return $process
+    } catch {
+        if ($null -ne $process) { $process.Dispose() }
+        throw
+    }
+}
+function Close-Coordination {
+    if ($gateOwned) { $gate.ReleaseMutex(); $script:gateOwned = $false }
+    # Keep the event alive until AFTER release. A launch signals then rechecks
+    # the gate; either it proceeds itself or this helper observes its request.
+    $requested = $null -ne $reopen -and $reopen.WaitOne(0)
+    if ($null -ne $gate) { $gate.Dispose() }
+    if ($null -ne $reopen) { $reopen.Dispose() }
+    if ($null -ne $parent) { $parent.Dispose() }
+    if ($null -ne $bootloader) { $bootloader.Dispose() }
+    return $requested
+}
+function Read-SharedText([string]$path) {
+    # A fallback read happens when another writer holds the result lock, so it
+    # must not deny that writer's atomic replace. FILE_SHARE_DELETE is required
+    # for MoveFileEx/ReplaceFile to succeed while this handle is open.
+    $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+    $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+    try {
+        $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::UTF8, $true)
+        try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+    } finally { $stream.Dispose() }
+}
+function Get-KnownRevision([string]$State = '') {
+    # Revisions must account for fallbacks that have not been promoted yet;
+    # otherwise two successive fallback writes both get the same number and a
+    # newer restart-failed can be ignored as equal to a promoted complete.
+    # The in-process watermark also survives a promotion that deletes a
+    # fallback between the canonical read and the directory scan below.
+    $max = [int]$script:resultRevision
+    try {
+        if ([IO.File]::Exists($handoff.result)) {
+            $current = Read-SharedText $handoff.result | ConvertFrom-Json
+            if ($current.transaction -eq $handoff.transaction) {
+                $max = [Math]::Max($max, [int]$current.revision)
+            }
+        }
+    } catch { }
+    # Test-only deterministic seam for the promotion-window race: pause after
+    # the canonical read, before the fallback scan. Unset in production.
+    if ($State -eq 'restart-failed' -and $env:ADOFAI_UPDATE_REVISION_HOOK) {
+        $hookDir = $env:ADOFAI_UPDATE_REVISION_HOOK
+        [IO.File]::WriteAllText((Join-Path $hookDir 'entered'), [string]$PID)
+        $hookDeadline = [DateTime]::UtcNow.AddSeconds(15)
+        while (-not [IO.File]::Exists((Join-Path $hookDir 'release'))) {
+            if ([DateTime]::UtcNow -ge $hookDeadline) { break }
+            Start-Sleep -Milliseconds 20
+        }
+    }
+    try {
+        $dir = [IO.Path]::GetDirectoryName($handoff.result)
+        $leaf = [IO.Path]::GetFileName($handoff.result)
+        foreach ($path in [IO.Directory]::GetFiles($dir, "$leaf.helper-*.json")) {
+            try {
+                $record = Read-SharedText $path | ConvertFrom-Json
+                if ($record.transaction -eq $handoff.transaction -and [int]$record.revision -gt $max) {
+                    $max = [int]$record.revision
+                }
+            } catch { }
+        }
+    } catch { }
+    return $max
+}
+function Write-FallbackResult([string]$state, [string]$message) {
+    # The shared result lock was unavailable. Keep a transaction-scoped
+    # terminal record that readers only adopt while the pointer still names
+    # this transaction, so a stale or aborted helper can never change the
+    # displayed outcome through this path.
+    if ($null -eq $handoff) { return $false }
+    if (-not $canPublish) { return $false }
+    if ($state -notin @('complete', 'failed', 'restart-failed')) { return $false }
+    if ($handoff.abort -and [IO.File]::Exists($handoff.abort)) { return $false }
+    $pointerPath = Join-Path ([IO.Path]::GetDirectoryName($handoff.result)) 'update-install-current.json'
+    # A fresh immutable path per write: a reader that already selected an older
+    # record can never delete a newer write that landed at the same path.
+    $fallbackPath = "$($handoff.result).helper-$PID-$([Guid]::NewGuid().ToString('N')).json"
+    try {
+        if (-not [IO.File]::Exists($pointerPath)) { return $false }
+        $pointer = Read-SharedText $pointerPath | ConvertFrom-Json
+        if ($pointer.transaction -ne $handoff.transaction) { return $false }
+        $existingRevision = Get-KnownRevision $state
+        $record = @{ transaction=$handoff.transaction; state=$state; message=$message; log=$LogPath; acknowledged=$false;
+            phase=$phase; elapsed_ms=$clock.ElapsedMilliseconds; helper_pid=$PID; rollback=$rollback;
+            target=$TargetPath; package=$NewPath; package_retained=[IO.File]::Exists($NewPath);
+            revision=($existingRevision + 1) }
+        $temp = "$fallbackPath.tmp"
+        [IO.File]::WriteAllText($temp, ($record | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
+        # Best-effort re-check; readers repeat the authoritative validation
+        # under the lock, so a race here cannot misattribute a result.
+        if ($handoff.abort -and [IO.File]::Exists($handoff.abort)) { [IO.File]::Delete($temp); return $false }
+        $pointer = Read-SharedText $pointerPath | ConvertFrom-Json
+        if ($pointer.transaction -ne $handoff.transaction) { [IO.File]::Delete($temp); return $false }
+        Move-Item -LiteralPath $temp -Destination $fallbackPath -Force
+        $script:resultRevision = [Math]::Max([int]$script:resultRevision, [int]$record.revision)
+        Write-UpdateLog ('result lock unavailable; terminal result kept as fallback: ' + $state)
+        return $true
+    } catch {
+        Write-UpdateLog ('fallback result publication failed: ' + $_.Exception.Message)
+        return $false
+    }
+}
+function Write-Result([string]$state, [string]$message) {
+    if ($null -eq $handoff) { return $true }
+    # Only the helper that took the install gate may publish. A second helper
+    # failing that gate must not overwrite the owning helper's later result.
+    if (-not $canPublish) { return $false }
+    # Serialize ownership check and result publication with GUI failure/new
+    # transaction publication and startup acknowledgement. Abort alone is not
+    # a CAS: it may be created after a check but before the replace.
+    $lockPath = $handoff.result + '.lock'
+    $lock = $null
+    $lockDeadline = [DateTime]::UtcNow.AddSeconds(5)
+    try {
+        while ($null -eq $lock) {
+            try {
+                $lock = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate,
+                    [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+            } catch {
+                if ([DateTime]::UtcNow -ge $lockDeadline) {
+                    Write-UpdateLog 'result lock unavailable; writing durable fallback'
+                    $null = Write-FallbackResult $state $message
+                    return $false
+                }
+                Start-Sleep -Milliseconds 20
+            }
+        }
+        if ($handoff.abort -and [IO.File]::Exists($handoff.abort)) { return $false }
+        $pointerPath = Join-Path ([IO.Path]::GetDirectoryName($handoff.result)) 'update-install-current.json'
+        if (-not [IO.File]::Exists($pointerPath)) { return $false }
+        $pointer = [IO.File]::ReadAllText($pointerPath) | ConvertFrom-Json
+        if ($pointer.transaction -ne $handoff.transaction) { return $false }
+        $existingRevision = Get-KnownRevision $state
+        $record = @{ transaction=$handoff.transaction; state=$state; message=$message; log=$LogPath; acknowledged=$false;
+            phase=$phase; elapsed_ms=$clock.ElapsedMilliseconds; helper_pid=$PID; rollback=$rollback;
+            target=$TargetPath; package=$NewPath; package_retained=[IO.File]::Exists($NewPath);
+            revision=($existingRevision + 1) }
+        $temp = "$($handoff.result).$PID.tmp"
+        [IO.File]::WriteAllText($temp, ($record | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
+        if ($handoff.abort -and [IO.File]::Exists($handoff.abort)) { [IO.File]::Delete($temp); return $false }
+        $pointer = [IO.File]::ReadAllText($pointerPath) | ConvertFrom-Json
+        if ($pointer.transaction -ne $handoff.transaction) { [IO.File]::Delete($temp); return $false }
+        # Test-only deterministic seam: pause here (inside the lock, after all
+        # ownership checks) so an automated race test can prove a concurrent
+        # failure/retry cannot interleave before this move. Unset in production.
+        if ($env:ADOFAI_UPDATE_RESULT_HOOK) {
+            $hookDir = $env:ADOFAI_UPDATE_RESULT_HOOK
+            [IO.File]::WriteAllText((Join-Path $hookDir 'entered'), [string]$PID)
+            $hookDeadline = [DateTime]::UtcNow.AddSeconds(15)
+            while (-not [IO.File]::Exists((Join-Path $hookDir 'release'))) {
+                if ([DateTime]::UtcNow -ge $hookDeadline) { break }
+                Start-Sleep -Milliseconds 20
+            }
+        }
+        Move-Item -LiteralPath $temp -Destination $handoff.result -Force
+        $script:resultRevision = [Math]::Max([int]$script:resultRevision, [int]$record.revision)
+        try {
+            $dir = [IO.Path]::GetDirectoryName($handoff.result)
+            $leaf = [IO.Path]::GetFileName($handoff.result)
+            $prefix = "$leaf.helper-$PID-"
+            foreach ($path in [IO.Directory]::GetFiles($dir, "$leaf.helper-*.json")) {
+                if ([IO.Path]::GetFileName($path).StartsWith($prefix, [StringComparison]::Ordinal)) {
+                    try { [IO.File]::Delete($path) } catch { }
+                }
+            }
+        } catch { Write-UpdateLog 'could not remove own fallback results' }
+        return $true
+    } catch {
+        Write-UpdateLog ('result publication failed: ' + $_.Exception.Message)
+        $null = Write-FallbackResult $state $message
+        return $false
+    } finally {
+        if ($null -ne $lock) { $lock.Dispose() }
+    }
+}
+function Stop-Install([int]$code, [string]$message) {
+    Write-UpdateLog $message
+    if ($null -ne $handoff) {
+        try { $null = Write-Result 'failed' $message } catch { Write-UpdateLog 'could not persist installation result' }
+    }
+    $null = Close-Coordination
+    exit $code
+}
+Write-Phase 'helper-entered'
+# Retain verified process HANDLES before acknowledging readiness; never wait
+# on reusable PIDs. Source-only legacy tests without a handoff retain a handle.
+try {
+    if ($HandoffPath -ne '') {
+        $handoff = [IO.File]::ReadAllText($HandoffPath) | ConvertFrom-Json
+        if ($handoff.abort -and [IO.File]::Exists($handoff.abort)) { Stop-Install 6 'handoff aborted before helper startup' }
+        if ([int]$handoff.parent.pid -ne $ParentPid) { throw 'parent PID does not match handoff' }
+        $parent = Open-VerifiedProcess $handoff.parent
+        if ($null -ne $handoff.bootloader) {
+            $bootloader = Open-VerifiedProcess $handoff.bootloader
+        }
+        $gate = [Threading.Mutex]::OpenExisting($handoff.gate)
+        try { $gateOwned = $gate.WaitOne(0) } catch [Threading.AbandonedMutexException] { $gateOwned = $true }
+        if (-not $gateOwned) { Stop-Install 5 'another installation is already in progress; abort' }
+        $canPublish = $true
+        $reopen = [Threading.EventWaitHandle]::OpenExisting($handoff.reopen)
+        if ($null -eq $parent) { Stop-Install 6 'parent exited before handoff acknowledgement; abort' }
+        $null = Write-Result 'waiting-for-exit' '安装助手已接管，等待应用退出'
+        $notice = @{ transaction=$handoff.transaction; pid=$PID } | ConvertTo-Json -Compress
+        [IO.File]::WriteAllText($handoff.ready, $notice, [Text.UTF8Encoding]::new($false))
+        Write-Phase 'ready'
+        $commitDeadline = [DateTime]::UtcNow.AddSeconds(20)
+        while (-not [IO.File]::Exists($handoff.commit)) {
+            if (($handoff.abort -and [IO.File]::Exists($handoff.abort)) -or
+                [DateTime]::UtcNow -ge $commitDeadline -or $parent.HasExited) {
+                Stop-Install 6 'handoff was not committed; no files replaced'
+            }
+            Start-Sleep -Milliseconds 25
+        }
+        if ([IO.File]::ReadAllText($handoff.commit) -ne $handoff.transaction) {
+            Stop-Install 6 'invalid handoff commit; abort'
+        }
+        Write-Phase 'commit-received'
+    } else {
+        try {
+            $parent = [Diagnostics.Process]::GetProcessById($ParentPid)
+            $null = $parent.Handle
+        } catch [ArgumentException] { $parent = $null }
+    }
+    $exitClock = [Diagnostics.Stopwatch]::StartNew()
+    if ($null -ne $parent -and -not $parent.WaitForExit($WaitSeconds * 1000)) {
+        Stop-Install 2 "parent process still running after $WaitSeconds seconds; abort"
+    }
+    Write-Phase 'parent-exited'
+    if ($null -ne $bootloader) {
+        $remaining = [Math]::Max(0, $WaitSeconds * 1000 - $exitClock.ElapsedMilliseconds)
+        if (-not $bootloader.WaitForExit([int]$remaining)) {
+            Stop-Install 2 'verified onefile bootloader still running; no files replaced'
+        }
+        Write-Phase 'bootloader-exited'
+    }
+} catch { Stop-Install 6 ("handoff failed: " + $_.Exception.Message) }
+
+# File locking has an independent bounded wait. Do not infer the lock owner.
+Write-Phase 'waiting-for-target-unlock'
+$unlockDeadline = (Get-Date).AddSeconds($UnlockSeconds)
 while ((Test-FileLocked $TargetPath) -and ((Get-Date) -lt $unlockDeadline)) {
     Start-Sleep -Milliseconds 500
 }
 if (Test-FileLocked $TargetPath) {
-    Write-UpdateLog "target executable is still locked; abort"
-    exit 3
+    Stop-Install 3 'target executable is still locked (another old instance, pre-entry bootloader or external file user); close it and retry; no replacement performed'
 }
+Write-Phase 'target-unlocked'
 if (-not (Test-Path -LiteralPath $NewPath)) {
-    Write-UpdateLog "downloaded update file is missing; abort"
-    exit 4
+    Stop-Install 4 'downloaded update file is missing; abort'
 }
 
 $backupPath = "$TargetPath.old"
+$stagePath = Join-Path ([IO.Path]::GetDirectoryName($TargetPath)) ('.adofai-update-' + [Guid]::NewGuid().ToString('N') + '.tmp')
 $hadBackup = $false
+$replaced = $false
 try {
     if (Test-Path -LiteralPath $TargetPath) {
         Copy-Item -LiteralPath $TargetPath -Destination $backupPath -Force
+        $backupSha256 = Get-Sha256Hex $backupPath
         $hadBackup = $true
         Write-UpdateLog "backup written: $backupPath"
+        Write-Phase 'backup-created'
     }
-    Copy-Item -LiteralPath $NewPath -Destination $TargetPath -Force
-    if ($ExpectedSha256 -ne "") {
+    Copy-Item -LiteralPath $NewPath -Destination $stagePath
+    if ($ExpectedSha256 -ne '' -and (Get-Sha256Hex $stagePath) -ne $ExpectedSha256.ToLowerInvariant()) {
+        throw 'sha256 mismatch in staged package'
+    }
+    Write-Phase 'staged-hash-verified'
+    # Never overwrite a running image in-place after a racy unlock probe. A
+    # same-directory atomic replace either installs the whole file or fails.
+    if ($hadBackup) { [IO.File]::Replace($stagePath, $TargetPath, [NullString]::Value) }
+    else { [IO.File]::Move($stagePath, $TargetPath) }
+    $replaced = $true
+    Write-Phase 'target-replaced'
+    if ($ExpectedSha256 -ne '') {
         $actual = Get-Sha256Hex $TargetPath
-        if ($actual -ne $ExpectedSha256.ToLowerInvariant()) {
-            throw "sha256 mismatch after copy"
-        }
+        if ($actual -ne $ExpectedSha256.ToLowerInvariant()) { throw 'sha256 mismatch after copy' }
     }
-    Remove-Item -LiteralPath $NewPath -Force -ErrorAction SilentlyContinue
-    Write-UpdateLog "update installed successfully"
-    exit 0
+    Write-Phase 'installed-hash-verified'
+    try { Remove-Item -LiteralPath $NewPath -Force -ErrorAction Stop } catch { Write-UpdateLog 'installed; could not remove downloaded package' }
 } catch {
-    Write-UpdateLog ("install failed: " + $_.Exception.GetType().FullName + ": " + $_.Exception.Message)
-    Write-UpdateLog ("at: " + $_.ScriptStackTrace)
-    if ($hadBackup) {
+    $failure = "install failed: " + $_.Exception.GetType().FullName + ': ' + $_.Exception.Message
+    Write-UpdateLog $failure
+    if ($hadBackup -and $replaced) {
         try {
-            Copy-Item -LiteralPath $backupPath -Destination $TargetPath -Force
-            Write-UpdateLog "rollback completed"
+            Copy-Item -LiteralPath $backupPath -Destination $stagePath -Force
+            [IO.File]::Replace($stagePath, $TargetPath, [NullString]::Value)
+            if ((Get-Sha256Hex $TargetPath) -ne $backupSha256) { throw 'restored file hash mismatch' }
+            $rollback = 'complete'
+            $failure += '; rollback completed; original file restored'
+            Write-UpdateLog 'rollback completed'
+            Write-Phase 'rollback-completed'
         } catch {
-            Write-UpdateLog ("rollback failed: " + $_.Exception.Message)
+            $rollback = 'failed'
+            $failure += '; rollback failed: ' + $_.Exception.Message
+            Write-Phase 'rollback-failed'
         }
     }
-    exit 1
+    Stop-Install 1 $failure
+} finally {
+    if ([IO.File]::Exists($stagePath)) {
+        try { [IO.File]::Delete($stagePath) } catch { Write-UpdateLog 'could not remove owned staging file' }
+    }
 }
+Write-UpdateLog 'update installed successfully'
+Write-Phase 'complete'
+try { $null = Write-Result 'complete' '更新安装成功，可重新打开程序' } catch { Write-UpdateLog 'could not persist successful result' }
+$shouldReopen = Close-Coordination
+if ($shouldReopen -and $handoff.restart -ne '') {
+    try { Start-Process -FilePath $handoff.restart; Write-Phase 'restart-requested' }
+    catch {
+        Write-Phase 'restart-failed'
+        Write-UpdateLog ('restart failed: ' + $_.Exception.Message)
+        try { $null = Write-Result 'restart-failed' ('更新已安装，但重新打开失败，请手动打开程序：' + $_.Exception.Message) } catch { }
+    }
+}
+exit 0
 """
 
 
@@ -503,7 +803,10 @@ def launch_install_helper(
     *,
     parent_pid: int | None = None,
     wait_seconds: int = HELPER_WAIT_SECONDS,
+    unlock_seconds: int = 60,
     log_path: str | Path | None = None,
+    handoff: dict[str, Any] | None = None,
+    process_out: list | None = None,
 ) -> Path:
     """启动独立 PowerShell helper，等当前进程退出后替换 exe。
 
@@ -517,7 +820,8 @@ def launch_install_helper(
         raise SelfUpdateError("更新包不存在，无法启动替换")
     folder = download_dir()
     folder.mkdir(parents=True, exist_ok=True)
-    stamp = time.strftime("%Y%m%d-%H%M%S")
+    import uuid
+    stamp = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:12]
     script = folder / f"install-update-{stamp}.ps1"
     script.write_text(build_install_script(), encoding="utf-8-sig", newline="\r\n")
     log = Path(log_path) if log_path is not None else folder / f"install-update-{stamp}.log"
@@ -541,21 +845,48 @@ def launch_install_helper(
         str(log),
         "-WaitSeconds",
         str(int(wait_seconds)),
+        "-UnlockSeconds",
+        str(int(unlock_seconds)),
     ]
+    if handoff:
+        request = script.with_suffix(".json")
+        import json
+        request.write_text(json.dumps(handoff), encoding="utf-8-sig")
+        args.extend(["-HandoffPath", str(request)])
+    logging.getLogger(__name__).info("update phase=script-written script=%s parent_pid=%s", script, parent_pid or os.getpid())
     creationflags = 0
     if os.name == "nt":
         # CREATE_NO_WINDOW：不弹窗。不要加 DETACHED_PROCESS——PowerShell 5.1
         # 在完全没有控制台时会直接退出（返回 0 但脚本不执行），helper 就失效了。
         # 子进程本身不随父进程退出，窗口关闭后仍会继续等待并替换。
         creationflags = 0x08000000
-    subprocess.Popen(
-        args,
-        close_fds=True,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        creationflags=creationflags,
+    from .child_process import clean_child_env, clean_dll_search_path
+    env = clean_child_env()
+    # The independent helper/restart must not inherit onefile's process level
+    # or unpack-directory identity. Its DLL search path is cleaned as for OBS.
+    for key in list(env):
+        if key.startswith("_PYI_"):
+            env.pop(key)
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    with clean_dll_search_path():
+        logging.getLogger(__name__).info("update phase=popen-start script=%s", script)
+        popen_started = time.monotonic()
+        process = subprocess.Popen(
+            args,
+            close_fds=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creationflags,
+            env=env,
+        )
+        popen_elapsed_ms = (time.monotonic() - popen_started) * 1000
+    logging.getLogger(__name__).info(
+        "update phase=popen-returned script=%s popen_elapsed_ms=%.1f",
+        script, popen_elapsed_ms,
     )
+    if process_out is not None:
+        process_out.append(process)
     return script
 
 

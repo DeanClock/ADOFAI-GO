@@ -111,6 +111,100 @@ python run.py --page styleguide    # 隐藏样张页，集中展示全部控件�
 `--page workspace --tab N` 可直达工作台指定步骤，`--tab` 也接受「文案」等步骤名。
 界面上的正常步骤门禁不受影响。
 
+### Windows 单实例
+
+同一 Windows 用户、同一登录会话只允许一个 GUI 实例，源码入口和不同路径的程序副本
+使用同一个限制。再次启动会立即退出，并通知已运行窗口恢复显示；Windows 若不允许
+切换前台，则通过任务栏闪烁提示。已有模态对话框优先显示，不另外创建窗口或启动任务。
+`--page` / `--tab` 用于首次启动；重复启动不改变已有窗口的页面。`--selftest` 不受 GUI
+单实例限制。非 Windows 源码运行保留原行为，不提供这一限制。
+
+限制由系统内核对象维护，不依赖 PID 或磁盘锁文件；取消关闭仍保持占用，实际进程退出
+（包括崩溃）后自动释放。单实例指 GUI，不是进程数量：PyInstaller onefile 引导进程和
+后台子进程仍可正常存在。
+
+单实例只防止多个 GUI 同时运行，**不保证退出后立即重开时更新一定成功**：onefile
+引导进程和新启动的引导进程都可能继续占用 exe，应用代码运行前无法阻止这种占用。
+安装 helper 先以有界握手确认自身已启动、持有安装互斥量并保留父进程身份句柄；应用仅在收到
+该确认后才允许退出。helper 校验父进程及可识别的 onefile 引导进程身份/退出状态，再等待目标文件
+解锁，执行备份、原子替换与 SHA256 校验；失败时记录阶段、结果和回滚状态，保留更新包并尽力恢复
+原文件。安装期间请等待安装完成再重开程序。onefile 在 Python 入口前的解包/进程占用仍无法被应用
+代码拦截；其启动时长或文件锁来源不能仅凭日志文件时间推断，需结合 helper 的阶段耗时诊断。
+
+### 更新交接诊断与离线验收
+
+- 关闭窗口选择安装后先重新校验更新包，再显示「准备安装更新」。helper 启动/就绪握手最多
+  15 秒，期间可取消；取消、助手提前退出或超时都不接受关闭、不提交安装，保留更新包。
+- 应用日志先记录 `install-validation-start` / `install-validation-finished` 的整包校验耗时，
+  再区分 `handoff-created`、`script-written`、`popen-start`、`popen-returned`
+  （含 `popen_elapsed_ms`）、`helper-spawned` 与 `handoff-committed`。helper 日志的
+  `helper-entered` / `ready` / `commit-received` / `parent-exited` / `bootloader-exited`
+  / `waiting-for-target-unlock` / `target-replaced` / `complete` 各含自身的累计毫秒耗时。
+  校验阶段与启动阶段分别记录；日志文件名中的时间不是 Popen 延迟证据。
+- helper 在父进程/已验证引导进程退出后最多再等 60 秒解锁。不会按名称/PID 杀进程，
+  也不会因超时跳过文件锁或 SHA256。结果写入数据目录 `update-install-result.json`，
+  下次打开显示失败原因/日志；`rollback` 明确区分不需要、完成和失败。
+- 结果发布以 `update-install-current.json` 的事务指针为准：GUI 在启动 helper 前先取得所有权，
+  结果写入、启动确认与旧 helper 发布都持有同一把跨进程文件锁（`update-install-result.json.lock`），
+  并核对指针后才原子替换。只有持有安装门、且事务仍为当前所有者的 helper 才能发布。
+  每条结果带事务内递增的 `revision`；发版/重启结果更新时 revision 增加，启动确认只接受
+  读取时快照的 revision 与 state，因此旧弹窗关闭不会误确认更新后的同事务结果。
+- GUI 取消/交接失败时先以事务独占路径写入 abort 标记，并在数据目录写
+  `update-install-abort.json`；这一步不依赖结果锁，锁被暂停的 helper 或慢 I/O 占住时也不会丢失。
+  随后才在锁可用时写入权威 `handoff-failed` 结果；若锁超时，下次读取会从 abort 记录对账并
+  提升为可见结果，而不是停在 `waiting-for-exit`。迟到的旧 helper 看到 abort 后不得发布或安装。
+- helper 的终态（`complete` / `failed` / `restart-failed`）若在 5 秒内拿不到结果锁，会写
+  `update-install-result.json.helper-<pid>-<nonce>.json` 回退记录（每次写独立路径，旧记录不会被
+  覆盖）。revision 取 canonical、该事务所有回退记录以及 helper 进程内单调水位的最大值 +1；
+  水位在每次成功写 canonical/回退后更新，因此即使 reader 在 helper 读取 canonical 与扫描回退
+  之间完成提升并删除了旧回退，版本也不会回退。连续回退（如 `complete` 后 `restart-failed`）
+  不会同号。读取时只在指针仍指向该事务时采纳更高 revision，并且只删除
+  「自己读到且内容仍匹配」的回退文件；promotion 期间写入的更新回退会保留到下一次读取再提升。
+  新事务接管时会清理旧事务的 abort/回退记录。非终态结果不使用回退，避免把中间状态当成终态。
+- 若更新期间再次启动，Python 入口会请求完成后重新打开并及时退出，不新建 GUI；源码模式
+  不自动执行假目标。打包版入口前的 onefile 占用仍需在获准出包后实机验收，离线测试不替代它。
+
+只验收临时假目标（不是可运行 exe），先在当前源码目录生成新的独立演示目录：
+
+```powershell
+$demo = Join-Path $env:TEMP ("adofai-update-accept-" + [guid]::NewGuid().ToString("N"))
+```
+
+```powershell
+python tools/update_demo.py --out "$demo"
+```
+
+```powershell
+$env:ADOFAI_TUF_HOME = Join-Path $demo "profile"
+```
+
+```powershell
+$env:ADOFAI_NO_AUTOLOGIN = "1"
+```
+
+```powershell
+$env:ADOFAI_UPDATE_RELEASE_FILE = Join-Path $demo "release.json"
+```
+
+```powershell
+$env:ADOFAI_UPDATE_INSTALL_TARGET = Join-Path $demo "target.exe"
+```
+
+```powershell
+python run.py --page settings
+```
+
+在「设置 → 软件更新」点击「检查更新 → 下载并安装更新」。下载完成后关闭主窗口：
+「取消」应返回应用，「否」应退出但保留包；重新打开后选择「是」应先校验，再等待助手
+确认接管，之后才退出。安装后检查假目标：
+
+```powershell
+python tools/update_demo.py --out "$demo" --check
+```
+
+应显示「替换成功」，并保留 `target.exe.old`。再次运行源码入口应显示本次安装结果。
+验收结束后关闭这个终端，避免将测试环境变量带入正常启动。不要将测试目标设为真实程序。
+
 ---
 
 ## 测试

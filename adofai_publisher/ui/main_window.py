@@ -5,6 +5,7 @@ import os
 import shutil
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -85,11 +86,12 @@ from ..obs_ws import ObsClient
 from ..resources import icon_path
 from ..sav import check_strict
 from ..self_update import (
+    SelfUpdateCancelled,
     find_checksum_asset,
     install_target,
-    launch_install_helper,
     pick_exe_asset,
 )
+from ..update_handoff import prepare_install_helper as launch_install_helper
 from ..submission_status import is_tuf_submitted, next_status_after_bvid
 from ..tuf_submitter import (
     DEFAULT_ADOFIA_VERSION,
@@ -3823,18 +3825,42 @@ class MainWindow(QMainWindow):
             return False
         new_file = Path(str(pending.get("path") or ""))
         sha256 = str(pending.get("sha256") or "")
-        if not self._verify_update_package(pending):
+        verification_started = time.monotonic()
+        logging.getLogger("adofai").info("update phase=install-validation-start")
+        verified = self._verify_update_package(pending)
+        logging.getLogger("adofai").info(
+            "update phase=install-validation-finished accepted=%s elapsed_ms=%.1f",
+            verified, (time.monotonic() - verification_started) * 1000,
+        )
+        if not verified:
             return False
         if self._pending_update != pending or any(t.isRunning() for t in self._jobs):
             return False
+        dialog = QProgressDialog("正在等待安装助手确认接管，确认后才会退出……", "取消", 0, 0, self)
+        dialog.setWindowTitle("准备安装更新")
+        dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        dialog.setMinimumDuration(0)
+        dialog.show()
+
+        def keep_waiting() -> bool:
+            QApplication.processEvents()
+            return (not dialog.wasCanceled() and self._pending_update == pending
+                    and not any(t.isRunning() for t in self._jobs))
+
         try:
-            script = launch_install_helper(target, new_file, sha256)
+            script = launch_install_helper(target, new_file, sha256, keep_waiting)
         except Exception as exc:
+            if isinstance(exc, SelfUpdateCancelled):
+                self.settings_page.set_update_status("已取消安装交接，应用未退出，更新包仍保留", "warn")
+                return False
             logging.getLogger("adofai").exception("无法启动更新替换脚本")
             QMessageBox.warning(self, "未能安装更新", f"安装交接失败，应用未退出，更新包仍保留。\n{exc}")
             return False
+        finally:
+            dialog.close()
+            dialog.deleteLater()
         logging.getLogger("adofai").info(
-            "退出后更新替换脚本已启动：%s（目标：%s）", script, target
+            "update phase=gui-exit-authorized script=%s target=%s", script, target
         )
         return True
 
