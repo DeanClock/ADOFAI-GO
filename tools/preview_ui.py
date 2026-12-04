@@ -1,0 +1,153 @@
+"""用新的临时资料打开完整源码界面；禁用联网、登录、上传、游戏和 OBS 操作。"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--page", default="home")
+    parser.add_argument("--tab", default="")
+    parser.add_argument("--stage", default="")
+    parser.add_argument("--theme", choices=("dark", "light"), default="dark")
+    parser.add_argument("--text-scale", type=int, choices=(100, 125, 150, 200), default=100)
+    parser.add_argument("--size", default="1280x860")
+    parser.add_argument("--capture-dir", type=Path, help="离屏采集页面截图后退出")
+    args = parser.parse_args()
+    profile = Path(tempfile.mkdtemp(prefix="adofai-ui-preview-"))
+    os.environ["ADOFAI_TUF_HOME"] = str(profile)
+    os.environ["ADOFAI_NO_AUTOLOGIN"] = "1"
+    os.environ["ADOFAI_REDUCE_MOTION"] = "1"
+    os.environ["ADOFAI_THUMBNAILS"] = "0"
+    if args.capture_dir:
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    else:
+        os.environ.pop("QT_QPA_PLATFORM", None)
+
+    from PySide6.QtCore import QTimer
+    from PySide6.QtGui import QDesktopServices
+    from PySide6.QtWidgets import QApplication
+    from adofai_publisher.config import Settings
+    from adofai_publisher.main import _load_fonts
+    from adofai_publisher.models import Draft, LevelInfo
+    from adofai_publisher.ui.interactions import install_interactions
+    from adofai_publisher.ui.main_window import MainWindow
+    from adofai_publisher.ui.theme import apply_appearance
+    from adofai_publisher import umm as umm_module, game_bridge
+    from adofai_publisher.ui import umm_page
+
+    # 仅作用于本预览进程；不改变系统网络设置和日用启动行为。
+    QDesktopServices.openUrl = staticmethod(lambda *_: False)
+    umm_module.default_game_dir = lambda: None
+    umm_page.default_game_dir = lambda: None
+    game_bridge.is_game_running = lambda *args, **kwargs: False
+    # 目录选择与自动探测也走页面本身，不能只拦截 worker。
+    umm_page.UmmPage._auto_detect_dir = lambda self: None
+    umm_page.UmmPage._browse_dir = lambda self: None
+
+    class PreviewWindow(MainWindow):
+        def _preview_notice(self, *args, **kwargs):
+            self.status_line.show_message("离线源码预览：登录、联网、投稿、游戏与 OBS 操作已禁用。")
+
+        _launch_game = _preview_notice
+        _obs_launch = _preview_notice
+        _obs_test_connection = _preview_notice
+        _obs_start_recording = _preview_notice
+        _obs_stop_recording = _preview_notice
+        _open_folder = _preview_notice
+        _start_upload = _preview_notice
+        _start_tuf = _preview_notice
+        _check_login = _preview_notice
+        _login = _preview_notice
+        _check_sav = _preview_notice
+        _open_chart_in_game = _preview_notice
+
+        def _ensure_bridge_ready_for_open(self, *args, **kwargs):
+            self._preview_notice()
+            return False
+
+        def _ensure_online_browse(self):
+            pass
+
+        def _start_worker(self, worker, on_finished=None, on_failed=None,
+                          on_cancelled=None, on_thread_finished=None):
+            self._preview_notice()
+            if on_failed:
+                QTimer.singleShot(0, lambda: on_failed("离线预览不会执行此操作。"))
+            if on_thread_finished:
+                QTimer.singleShot(0, on_thread_finished)
+            worker.deleteLater()
+            return None
+
+        def _enforce_window_visible(self):
+            if not args.capture_dir:
+                super()._enforce_window_visible()
+
+    app = QApplication(sys.argv[:1])
+    app.setStyle("Fusion")
+    _load_fonts()
+    settings = Settings(profile / "settings.json")
+    (profile / "synthetic-game").mkdir()
+    settings.update({"theme": args.theme, "text_scale": args.text_scale,
+                     "auto_check_updates": False, "restore_last_draft": False,
+                     "game_hotkey_enabled": False, "reduce_motion": True,
+                     "umm_game_dir": str(profile / "synthetic-game")})
+    apply_appearance(settings, app)
+    install_interactions(app)
+    window = PreviewWindow(settings)
+    window.umm.dir_input.setReadOnly(True)
+    window.umm.installer_dir_input.setReadOnly(True)
+    window.setWindowTitle("ADOFAI GO · 隔离源码验收")
+    level = LevelInfo(tuf_id=900001, song="示例谱面 · Warm Orbit", artist="示例曲师",
+                      charter="示例谱师", difficulty="P10", bpm=180, duration_ms=120000)
+    draft = Draft(video_path=str(profile / "示例视频.mp4"), level=level,
+                  title="【冰与火之舞】示例谱面 P10 通关", description="仅用于界面检查的合成文案。")
+    window.workspace.load_draft(draft)
+    window.draft = draft
+    for index, status in enumerate(("draft", "bili_only", "failed")):
+        window.db.add({"song": f"示例投稿 {index + 1} · Warm Orbit",
+                       "title": "仅用于界面检查的合成记录", "status": status,
+                       "difficulty": "P10", "accuracy": "99.50%",
+                       "last_error": "示例失败原因：离线验收未执行上传。" if status == "failed" else ""})
+    window._refresh_history()
+    for index in range(8):
+        item = LevelInfo(tuf_id=900001 + index, song=f"示例谱面 {index + 1} · Warm Orbit",
+                         artist="示例曲师", charter="示例谱师", difficulty="P10", bpm=180)
+        window.library_db.upsert(item, profile / f"synthetic-level-{index}.adofai")
+    window._refresh_library()
+    window.setMinimumSize(960, 640)
+    width, height = map(int, args.size.lower().split("x", 1))
+    window.resize(width, height)
+    window.show()
+    window.open_page(args.page, args.tab, stage=args.stage)
+    window.status_line.show_message("隔离源码验收 · 合成资料 · 联网与投稿已禁用")
+    print(f"临时验收目录：{profile}", flush=True)
+    if args.capture_dir:
+        args.capture_dir.mkdir(parents=True, exist_ok=True)
+        for page, tab, stage in (("home", "", ""), ("workspace", "", "video"),
+                                 ("workspace", "", "performance"), ("workspace", "", "publish"),
+                                 ("preview", "", ""), ("history", "", ""),
+                                 ("library", "local", ""), ("umm", "", ""),
+                                 ("settings", "appearance", ""), ("styleguide", "", "")):
+            window.open_page(page, tab, stage=stage)
+            for _ in range(5):
+                app.processEvents()
+            name = "-".join(filter(None, (page, tab, stage)))
+            output = args.capture_dir / f"{name}.png"
+            if not window.grab().save(str(output)):
+                raise OSError(f"无法保存截图：{output}")
+        window.deleteLater()
+        app.processEvents()
+        return 0
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

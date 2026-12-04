@@ -19,11 +19,14 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QProgressDialog,
     QPushButton,
+    QToolButton,
     QVBoxLayout,
     QWidget,
+    QWidgetAction,
 )
 
 from .. import __version__
@@ -155,7 +158,8 @@ from .pages import (
     WorkspacePage,
 )
 from .shell import AnimatedStack, SideBar, StatusLine
-from .theme import apply_theme, theme_bus
+from .theme import active_theme, apply_appearance, text_scale, theme_bus
+from .appearance import BackgroundWidget
 from .umm_page import UmmPage
 from .widgets import Toast, chip
 from .window_placement import (
@@ -170,7 +174,7 @@ from .window_placement import (
 
 NAV_ITEMS = [
     ("home", "⌂", "首页", "工具箱首页", "总览、待投稿与常用工具。"),
-    ("workspace", "◈", "工作台", "投稿工作台", "发布方式 → 选片 → 谱面 → 文案，一条龙。"),
+    ("workspace", "◈", "工作台", "投稿工作台", "视频与封面 → 谱面与成绩 → 文案预览与发布。"),
     ("preview", "✦", "文案预览", "文案预览", "B 站与 TUF 的最终字段，一眼核对。"),
     ("history", "☰", "历史", "投稿历史", "随时载入旧记录，复用文案与判定。"),
     ("library", "▤", "谱面库", "在线 TUF / 本地谱面", "浏览、筛选、下载与管理 TUF 谱面。"),
@@ -429,7 +433,9 @@ class MainWindow(QMainWindow):
             self.move(target.x, target.y)
 
     def _build_ui(self) -> None:
-        root = QWidget()
+        self._appearance_preview: dict[str, Any] | None = None
+        root = BackgroundWidget()
+        self.background = root
         root.setObjectName("AppRoot")
         self.setCentralWidget(root)
         root_layout = QHBoxLayout(root)
@@ -465,8 +471,9 @@ class MainWindow(QMainWindow):
         title_box.setSpacing(2)
         self.page_title = QLabel("投稿工作台")
         self.page_title.setObjectName("PageTitle")
-        self.page_subtitle = QLabel("发布方式 → 选片 → 谱面 → 文案，一条龙。")
+        self.page_subtitle = QLabel("视频与封面 → 谱面与成绩 → 文案预览与发布。")
         self.page_subtitle.setObjectName("PageSubtitle")
+        self.page_subtitle.setWordWrap(True)
         title_box.addWidget(self.page_title)
         title_box.addWidget(self.page_subtitle)
         top_layout.addLayout(title_box, 1)
@@ -475,12 +482,35 @@ class MainWindow(QMainWindow):
         for login_chip in (self.bili_chip, self.tuf_chip):
             login_chip.setToolTip("点击前往设置登录")
             login_chip.clicked.connect(self._open_login_settings)
-        top_layout.addWidget(self.bili_chip)
-        top_layout.addWidget(self.tuf_chip)
+        accounts = QWidget()
+        account_layout = QHBoxLayout(accounts)
+        account_layout.setContentsMargins(0, 0, 0, 0)
+        account_layout.setSpacing(6)
+        account_layout.addWidget(self.bili_chip)
+        account_layout.addWidget(self.tuf_chip)
         self.check_button = QPushButton("检查登录")
         self.check_button.setObjectName("GhostButton")
         self.check_button.clicked.connect(self._on_check_button)
-        top_layout.addWidget(self.check_button)
+        account_menu = QMenu(self)
+        self._account_status_action = account_menu.addAction("")
+        self._account_status_action.setEnabled(False)
+        account_menu.aboutToShow.connect(
+            lambda: self._account_status_action.setText(
+                f"{self.bili_chip.text()} · {self.tuf_chip.text()}"
+            )
+        )
+        check_action = QWidgetAction(account_menu)
+        check_action.setDefaultWidget(self.check_button)
+        account_menu.addAction(check_action)
+        account_menu.addAction("账号与浏览器设置", self._open_login_settings)
+        self.account_menu_button = QToolButton()
+        self.account_menu_button.setText("账号")
+        self.account_menu_button.setAccessibleName("账号操作")
+        self.account_menu_button.setToolTip("检查登录、账号与浏览器设置")
+        self.account_menu_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.account_menu_button.setMenu(account_menu)
+        account_layout.addWidget(self.account_menu_button)
+        top_layout.addWidget(accounts)
         main_layout.addWidget(top_bar)
         # 谱面库页把页眉收紧（只影响这一页），其它页面保持原样。
         self._top_bar = top_bar
@@ -490,6 +520,8 @@ class MainWindow(QMainWindow):
 
         self.stack = AnimatedStack()
         self.home = HomePage()
+        self.home.resumeDraftRequested.connect(lambda: self._navigate("workspace"))
+        self.home.newDraftRequested.connect(self._new_draft)
         self.workspace = WorkspacePage(self.settings)
         self.publish_panel = self.workspace.publish_panel
         self.preview = PreviewPage(self.settings)
@@ -498,6 +530,8 @@ class MainWindow(QMainWindow):
         self.library = ChartLibraryPage()
         self.umm = UmmPage(self.settings)
         self.settings_page = SettingsPage(self.settings)
+        self.settings_page.appearancePreviewRequested.connect(self._preview_appearance)
+        self.settings_page.appearancePreviewCancelled.connect(self._cancel_appearance_preview)
         self.pages = {
             "home": self.home,
             "workspace": self.workspace,
@@ -598,7 +632,7 @@ class MainWindow(QMainWindow):
         self.umm.toolsDownloadRequested.connect(self._download_adofaitools_mod)
         self.umm.hotkeyChanged.connect(self._reload_hotkey)
         self.umm.hotkeyRecordingChanged.connect(self._hotkey.set_paused)
-        self.settings_page.saved.connect(self._save_settings)
+        self.settings_page.persist_settings_callback = self._save_settings
         self.settings_page.loginRequested.connect(self._login)
         self.settings_page.clearLoginRequested.connect(self._clear_login_data)
         self.settings_page.diagnosticsRequested.connect(self._copy_diagnostics)
@@ -661,7 +695,7 @@ class MainWindow(QMainWindow):
         if self.draft.video_path or self.draft.level or self.draft.title:
             self.toast.show_message("已恢复上次未完成的投稿草稿", "ok")
 
-    def open_page(self, key: str, tab: str = "") -> None:
+    def open_page(self, key: str, tab: str = "", *, stage: str = "") -> None:
         if key == "styleguide":
             self._open_styleguide()
             return
@@ -675,10 +709,13 @@ class MainWindow(QMainWindow):
                 self.library.show_tab(tab)
             elif key == "umm" and tab:
                 self.umm.show_tab(1 if tab in {"tools", "adofaitools", "online"} else 0)
-            elif key == "settings" and tab in {"obs", "record", "recording"}:
-                QTimer.singleShot(0, self.settings_page.focus_obs_section)
-            elif key == "workspace" and tab:
-                self.workspace.open_step_argument(tab)
+            elif key == "settings" and tab:
+                self.settings_page.show_tab(tab)
+            elif key == "workspace":
+                if stage:
+                    self.workspace.open_stage(stage)
+                elif tab:
+                    self.workspace.open_step_argument(tab)
             return
         if key:
             available = "、".join([*self.pages, "analyzer"])
@@ -693,12 +730,16 @@ class MainWindow(QMainWindow):
 
     def _open_styleguide(self) -> None:
         """懒创建隐藏样张页；不占 7 个导航页的位置。"""
+        if not self._may_leave_settings("home"):
+            return
+        self._cancel_appearance_preview()
         if self._styleguide_page is None:
             from .styleguide_page import StyleGuidePage
 
             self._styleguide_page = StyleGuidePage()
             self.stack.addWidget(self._styleguide_page)
         self.stack.setCurrentIndex(self.stack.indexOf(self._styleguide_page))
+        self.status_line.set_compact(False)
         self._set_top_bar_compact(False)
         self.page_title.setText("控件样张")
         self.page_subtitle.setText(
@@ -706,12 +747,16 @@ class MainWindow(QMainWindow):
         )
 
     def _navigate(self, key: str, *, reload_settings: bool = True) -> None:
+        already_settings = self.stack.currentWidget() is self.settings_page
         if not self._may_leave_settings(key):
             return
+        if key != "settings":
+            self._cancel_appearance_preview()
         if key != "workspace":
             self._sync_workspace()
         index = list(self.pages).index(key)
         self.stack.setCurrentIndex(index)
+        self.status_line.set_compact(key == "workspace")
         self.sidebar.set_current(key)
         self._set_top_bar_compact(key == "library")
         for nav_key, _icon, _label, title, subtitle in NAV_ITEMS:
@@ -730,7 +775,7 @@ class MainWindow(QMainWindow):
             self._ensure_online_browse()
         elif key == "history":
             self._refresh_history()
-        elif key == "settings" and reload_settings:
+        elif key == "settings" and reload_settings and not already_settings:
             self.settings_page.load()
         elif key == "umm":
             self.umm.refresh()
@@ -759,8 +804,10 @@ class MainWindow(QMainWindow):
             return True
         choice = self._ask_save_settings()
         if choice == "save":
-            self.settings_page.save()
-            return True
+            saved = self.settings_page.save() is not False
+            if not saved:
+                self.sidebar.set_current("settings")
+            return saved
         if choice == "discard":
             self.settings_page.discard_changes()
             return True
@@ -799,6 +846,7 @@ class MainWindow(QMainWindow):
 
     def _on_draft_changed(self) -> None:
         self.draft = self.workspace.collect()
+        self.home.set_has_draft(bool(self.draft.video_path or self.draft.level or self.draft.title))
         if self.settings.get("restore_last_draft"):
             self._save_timer.start()
 
@@ -819,7 +867,7 @@ class MainWindow(QMainWindow):
 
     def _edit_draft(self) -> None:
         self._navigate("workspace")
-        self.workspace._show_step(3)
+        self.workspace.open_step_argument("copy")
 
     def _resume_saved_draft(self) -> None:
         draft = load_draft()
@@ -836,7 +884,7 @@ class MainWindow(QMainWindow):
     def _shortcut_publish(self) -> None:
         if (
             self.stack.currentWidget() is self.workspace
-            and self.workspace.current_step == 4
+            and self.workspace.current_step == 2
             and self.draft.bvid
             and self._publish_mode() == "dual"
         ):
@@ -2347,6 +2395,7 @@ class MainWindow(QMainWindow):
     def _refresh_home(self) -> None:
         if not hasattr(self, "home"):
             return
+        self.home.set_has_draft(bool(self.draft.video_path or self.draft.level or self.draft.title))
         entries = [
             entry for entry in self.library_db.all() if isinstance(entry, dict)
         ]
@@ -3119,18 +3168,21 @@ class MainWindow(QMainWindow):
 
         message = str(data.get("message") or "")
         if data.get("auth_error"):
+            self.history.set_error(message or "TUF 未登录，审核状态未更新。请登录后重新同步。")
             self.toast.show_message(
                 message or "TUF 未登录，审核状态未更新", "warn", 7000
             )
             self.status_line.show_message("审核状态未同步：TUF 未登录")
             return
         if data.get("retryable"):
+            self.history.set_error(message or "TUF 服务暂不可用，请稍后重新同步。")
             self.toast.show_message(
                 message or "TUF 服务暂不可用，请稍后重试", "warn", 7000
             )
             self.status_line.show_message("审核状态未同步：服务暂不可用")
             return
         failed = data.get("failed") or []
+        self.history.set_error(f"{len(failed)} 条审核记录读取失败，可重新同步。" if failed else "")
         if applied:
             self.toast.show_message(f"审核状态已同步：更新 {applied} 条", "ok", 5000)
         else:
@@ -3142,6 +3194,7 @@ class MainWindow(QMainWindow):
     def _on_review_failed(self, message: str) -> None:
         self.history.review_sync_button.setEnabled(True)
         first_line = (message or "同步审核状态失败").splitlines()[0][:180]
+        self.history.set_error(f"同步审核状态失败：{first_line}。可重新同步。")
         logging.getLogger("adofai").error("同步审核状态失败：%s", first_line)
         self.toast.show_message(f"同步审核状态失败：{first_line}", "error", 8000)
         self.status_line.show_message("同步审核状态失败")
@@ -3307,15 +3360,23 @@ class MainWindow(QMainWindow):
             )
             self._refresh_history()
 
-    def _save_settings(self, values: dict[str, Any]) -> None:
+    def _save_settings(self, values: dict[str, Any]) -> bool:
+        previous = dict(self.settings._data)
         self.settings.update(values)
-        self.settings.save()
+        try:
+            self.settings.save()
+        except OSError:
+            self.settings._data = previous
+            self.settings_page._appearance_error("无法写入设置文件，请检查目录权限或磁盘空间后重试。")
+            return False
+        self._appearance_preview = None
         self._apply_theme()
         self.workspace.settings = self.settings
         self.preview.settings = self.settings
         self.workspace.refresh_snippets()
         self.workspace.set_publish_mode(self._publish_mode())
         self.toast.show_message("设置已保存", "ok")
+        return True
 
     def _clear_login_data(self) -> None:
         if self._busy:
@@ -3929,20 +3990,37 @@ class MainWindow(QMainWindow):
                            on_failed=self.umm.set_tools_download_failed)
 
     def _apply_theme(self) -> None:
-        theme = self.settings.get("theme") or "dark"
-        apply_theme(theme, QApplication.instance())
-        self._on_theme_changed(theme)
+        apply_appearance(self.settings, QApplication.instance())
+        self._on_theme_changed(active_theme())
+
+    def _preview_appearance(self, values: dict[str, Any]) -> None:
+        self._appearance_preview = dict(values)
+        apply_appearance(values, QApplication.instance())
+        self._on_theme_changed(active_theme())
+
+    def _cancel_appearance_preview(self) -> None:
+        if self._appearance_preview is None:
+            return
+        self._appearance_preview = None
+        self._apply_theme()
 
     def _on_theme_changed(self, theme: str) -> None:
         """主题变化的统一分发点（UI-4 起由 theme_bus 触发）。"""
+        appearance = self._appearance_preview if self._appearance_preview is not None else self.settings
+        if hasattr(self, "background"):
+            self.background.set_appearance(appearance)
+        if hasattr(self, "home"):
+            self.home.set_appearance(appearance)
         if hasattr(self, "sidebar"):
             self.sidebar.refresh_theme()
+        self._adapt_top_bar()
         if hasattr(self, "status_line"):
             self.status_line.refresh_theme()
         if hasattr(self, "toast"):
             self.toast.update()
         if hasattr(self, "workspace"):
             self.workspace.step_bar.set_theme(theme)
+            self.workspace.set_navigation_button_geometry()
         if hasattr(self, "library"):
             self.library.set_theme(theme)
         for page in getattr(self, "pages", {}).values():
@@ -4143,11 +4221,30 @@ class MainWindow(QMainWindow):
 
     def resizeEvent(self, event) -> None:  # type: ignore[override]
         super().resizeEvent(event)
+        if hasattr(self, "sidebar"):
+            self.sidebar.set_compact(self.width() < 1180)
+        self._adapt_top_bar()
         self._schedule_window_visibility_check()
         if hasattr(self, "toast") and self.toast.isVisible():
             self.toast.hide()
         if hasattr(self, "status_line"):
             self.status_line.position_panel()
+
+    def _adapt_top_bar(self) -> None:
+        if not hasattr(self, "page_subtitle"):
+            return
+        compact = self.width() < 1180
+        self.page_subtitle.setVisible(not compact)
+        compact_accounts = compact and text_scale() >= 150
+        self.bili_chip.setVisible(not compact_accounts)
+        self.tuf_chip.setVisible(not compact_accounts)
+        self.account_menu_button.setToolTip(
+            f"{self.bili_chip.text()} · {self.tuf_chip.text()}\n检查登录、账号与浏览器设置"
+        )
+        if hasattr(self, "status_line"):
+            self.status_line.meta_label.setVisible(not compact_accounts)
+            self.status_line.text_label.setMinimumWidth(0)
+            self.status_line.text_label.setWordWrap(compact_accounts)
 
     def _resume_after_declined_close(self) -> None:
         outcomes, self._deferred_download_outcomes = self._deferred_download_outcomes, {}
@@ -4238,7 +4335,7 @@ class MainWindow(QMainWindow):
         self._close_decision_active = True
         may_close = False
         try:
-            if self._prepare_close():
+            if self._may_leave_settings("home") and self._prepare_close():
                 # 先完成可能失败的保存，再交接 helper，避免保存失败后仍暗中安装。
                 try:
                     self._sync_workspace()

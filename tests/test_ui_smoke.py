@@ -102,13 +102,13 @@ def test_settings_page_collect_keys_all_have_defaults(tmp_path):
     app.processEvents()
 
 
-def test_settings_snippet_hint_points_to_workspace_step_four(tmp_path):
+def test_settings_snippet_hint_points_to_workspace_publish_stage(tmp_path):
     app = QApplication.instance() or QApplication([])
     from adofai_publisher.ui.pages import SettingsPage
 
     page = SettingsPage(Settings(tmp_path / "settings.json"))
     texts = [label.text() for label in page.findChildren(QLabel)]
-    assert any("第 4 步 文案" in text for text in texts)
+    assert any("工作台 → 文案与发布" in text for text in texts)
     assert not any("第 3 步 文案" in text for text in texts)
     page.deleteLater()
     app.processEvents()
@@ -165,7 +165,7 @@ def test_settings_focus_login_section_scrolls_and_focuses(tmp_path):
             page.tool_card.size(),
         )
         assert card_rect.intersects(area.viewport().rect())
-        assert area.verticalScrollBar().value() > 0
+        assert page.current_tab == "accounts"
         assert page.login_button.hasFocus()
     finally:
         page.close()
@@ -237,6 +237,7 @@ def test_settings_page_obs_advanced_defaults_and_expands(tmp_path):
     settings = Settings(tmp_path / "settings.json")
     page = SettingsPage(settings)
 
+    page.show_tab("obs")
     assert not page.obs_advanced_panel.isVisibleTo(page)
     assert not page.obs_advanced_button.isChecked()
     assert page.obs_exe_path_input.text() == ""
@@ -544,7 +545,7 @@ def test_workspace_snippet_real_click_inserts_into_desc_at_cursor(tmp_path):
     _close_workspace_page(page, app)
 
 
-def test_workspace_snippet_real_click_without_focus_shows_hint(tmp_path):
+def test_workspace_snippet_real_click_remembers_last_editor(tmp_path):
     app = QApplication.instance() or QApplication([])
     page = _open_workspace_page(app, tmp_path)
     page.title_input.setText("标题原文")
@@ -565,11 +566,11 @@ def test_workspace_snippet_real_click_without_focus_shows_hint(tmp_path):
 
     _click_snippet(page, "完美无瑕")
 
-    assert page.title_input.text() == "标题原文 严判"
+    assert page.title_input.text() == "标题原文 严判 完美无瑕"
     assert page.tags_input.text() == "标签原文"
     assert page.desc_input.toPlainText() == "简介原文"
-    assert page.snippet_hint.text() == "先点一下标题、简介或标签，再点词条"
-    assert not any(button.isChecked() for button in page._snippet_buttons)
+    assert page.snippet_hint.text() == "已插入「完美无瑕」到标题"
+    assert any(button.isChecked() and button.text() == "完美无瑕" for button in page._snippet_buttons)
     _close_workspace_page(page, app)
 
 
@@ -742,12 +743,12 @@ def test_main_window_update_toast_card_opens_settings_update_section(
     assert window.toast.isHidden()
     assert "发现新版本 v0.18.0" in window.settings_page.update_status.text()
     assert not window.settings_page.update_install_button.isHidden()
-    # 「软件更新」卡片已滚进可视区，而不是停在页面顶部。
+    # 已切到「更新与关于」组，软件更新卡片位于可视区。
     card = window.settings_page.update_card
     viewport = area.viewport()
     card_rect = QRect(card.mapTo(viewport, QPoint(0, 0)), card.size())
     assert card_rect.intersects(viewport.rect())
-    assert area.verticalScrollBar().value() > 0
+    assert window.settings_page.current_tab == "about"
     assert opened == []
     window.close()
     app.processEvents()
@@ -812,8 +813,11 @@ def test_main_window_update_toast_click_on_settings_keeps_unsaved_edits(
     card = window.settings_page.update_card
     card_rect = QRect(card.mapTo(area.viewport(), QPoint(0, 0)), card.size())
     assert card_rect.intersects(area.viewport().rect())
-    assert area.verticalScrollBar().value() > 0
+    assert window.settings_page.current_tab == "about"
     assert opened == []
+    # 上方已验证未保存编辑保留；收尾显式放弃，避免打开交互式关闭确认。
+    window.settings_page.discard_changes()
+    assert not window.settings_page.is_dirty()
     window.close()
     app.processEvents()
 
@@ -1098,12 +1102,17 @@ def test_home_page_obs_busy_toggles_button(tmp_path):
     app.processEvents()
 
 
-def test_home_page_guide_is_persistent(tmp_path):
+def test_home_page_guide_is_available_as_disclosure(tmp_path):
     app = QApplication.instance() or QApplication([])
     from adofai_publisher.ui.home_page import HomePage
 
     page = HomePage()
+    assert page.guide_card.isHidden()
+    assert not page.guide_toggle.isHidden()
+    page.guide_toggle.click()
     assert not page.guide_card.isHidden()
+    page.guide_toggle.click()
+    assert page.guide_card.isHidden()
     assert not hasattr(page, "guide_dismiss_button")
     page.close()
     page.deleteLater()
@@ -1241,6 +1250,8 @@ def test_main_window_obs_launch_not_running_schedules_test(
     window._obs_launch_timer.timeout.emit()
     assert tested == [("127.0.0.1", 4455, "secret")]
     assert not window._obs_launch_timer.isActive()
+    # OBS 密码是本用例的临时表单输入，不在窗口关闭时保存。
+    window.settings_page.discard_changes()
     window.close()
     app.processEvents()
 
@@ -1295,6 +1306,8 @@ def test_main_window_obs_launch_missing_selects_and_saves_path(
         lambda path: launched.append(path),
     )
 
+    # 高级面板现在位于 OBS 分组；先进入该组，再验证路径选择后的展开状态。
+    window.settings_page.show_tab("obs")
     window._obs_launch()
 
     assert window.settings.get("obs_exe_path") == str(exe)
@@ -1303,6 +1316,8 @@ def test_main_window_obs_launch_missing_selects_and_saves_path(
         window.settings_page
     )
     assert window._obs_launch_timer.isActive()
+    # 路径已由动作单独保存；重载表单基线后再关闭测试窗口。
+    window.settings_page.discard_changes()
     window.close()
     app.processEvents()
 
@@ -1397,11 +1412,9 @@ def test_main_window_builds(tmp_path, monkeypatch):
     assert window.library.online_list is not None
     assert window.library.local_list is not None
     assert window.workspace.step_bar.steps == [
-        "发布方式",
-        "选片",
-        "谱面 & 数据",
-        "文案",
-        "检查与发布",
+        "视频与封面",
+        "谱面与成绩",
+        "文案与发布",
     ]
     assert window.workspace.mode_dual_button.isChecked()
     assert window.workspace.publish_panel.upload_button.text() == "上传到 B 站"
@@ -2147,34 +2160,26 @@ def test_workspace_restores_saved_publish_mode(tmp_path):
 def test_workspace_step_guard_respects_publish_mode(tmp_path, monkeypatch):
     app = QApplication.instance() or QApplication([])
     page = WorkspacePage(Settings(tmp_path / "settings.json"))
-    messages: list[str] = []
-    monkeypatch.setattr(
-        QMessageBox,
-        "information",
-        lambda *args, **kwargs: messages.append(str(args[2])),
-    )
-
-    page.go_step(3)
-    assert page.current_step == 0
-
     page.go_step(2)
+    assert page.current_step == 0
+    assert "视频" in page.navigation_hint.text()
+
+    video = tmp_path / "synthetic.mp4"
+    video.write_bytes(b"synthetic")
+    page.draft.video_path = str(video)
+    page.go_step(1)
+    page.next_step()
+    assert page.current_step == 1
+    assert "TUF" in page.navigation_hint.text()
+
+    page.mode_bili_button.click()
     page.next_step()
     assert page.current_step == 2
-    assert any("TUF" in message for message in messages)
-
-    page.go_step(0)
-    page.mode_bili_button.click()
-    page.go_step(2)
-    page.next_step()
-    assert page.current_step == 3
+    assert not page.publish_stage.isHidden()
+    page.set_publish_view("edit")
     assert not page.step_four.isHidden()
-    assert not page.copy_preview.isHidden()
-    assert page.step_five.isHidden()
-
-    page.next_step()
-    assert page.current_step == 4
+    page.set_publish_view("preview")
     assert not page.step_five.isHidden()
-    assert page.step_four.isHidden()
     assert not page.publish_panel.upload_button.isHidden()
     assert not page.publish_panel.bv_input.isHidden()
     assert not page.publish_panel.log_view.isHidden()
@@ -2190,9 +2195,9 @@ def test_workspace_open_step_argument_accepts_number_and_alias(tmp_path):
     app.processEvents()
 
     assert page.open_step_argument("4") is True
-    assert page.current_step == 3
+    assert page.current_step == 2
     assert page.step_four.isVisible()
-    assert not page.step_one.isVisible()
+    assert page.step_one.isVisible()
 
     assert page.open_step_argument("1") is True
     assert page.current_step == 0
@@ -2200,12 +2205,12 @@ def test_workspace_open_step_argument_accepts_number_and_alias(tmp_path):
     assert not page.step_four.isVisible()
 
     assert page.open_step_argument("文案") is True
-    assert page.current_step == 3
+    assert page.current_step == 2
     assert page.open_step_argument("copywriting") is True
-    assert page.current_step == 3
+    assert page.current_step == 2
 
     assert page.open_step_argument("abc") is False
-    assert page.current_step == 3
+    assert page.current_step == 2
     assert page.step_four.isVisible()
     page.close()
     page.deleteLater()
@@ -2224,22 +2229,23 @@ def test_main_window_open_page_workspace_step_argument(tmp_path, monkeypatch):
 
     window.open_page("workspace", "4")
     assert window.stack.currentWidget() is window.workspace
-    assert window.workspace.current_step == 3
+    assert window.workspace.current_step == 2
     assert not window.workspace.step_four.isHidden()
-    assert window.workspace.step_one.isHidden()
+    assert not window.workspace.step_one.isHidden()
     window.close()
     app.processEvents()
 
 
-def test_workspace_step_bar_has_five_steps_and_keyboard_navigates(tmp_path):
+def test_workspace_step_bar_has_three_steps_and_keyboard_navigates(tmp_path):
     app = QApplication.instance() or QApplication([])
     page = WorkspacePage(Settings(tmp_path / "settings.json"))
     page.mode_bili_button.click()
 
-    assert len(page.step_bar.steps) == 5
+    page.draft.video_path = "synthetic.mp4"
+    assert len(page.step_bar.steps) == 3
     for _ in range(6):
         QTest.keyClick(page.step_bar, Qt.Key.Key_Right)
-    assert page.current_step == 4
+    assert page.current_step == 2
     for _ in range(6):
         QTest.keyClick(page.step_bar, Qt.Key.Key_Left)
     assert page.current_step == 0
@@ -2284,15 +2290,15 @@ def test_workspace_step_two_dropped_the_flow_card(tmp_path):
     app.processEvents()
 
 
-def test_workspace_step_four_embeds_copy_preview(tmp_path):
+def test_workspace_publish_stage_embeds_copy_preview(tmp_path):
     app = QApplication.instance() or QApplication([])
     from adofai_publisher.ui.pages import CopyPreview
 
     page = WorkspacePage(Settings(tmp_path / "settings.json"))
     assert isinstance(page.copy_preview, CopyPreview)
-    assert page.step_four.isAncestorOf(page.copy_preview)
+    assert page.publish_stage.isAncestorOf(page.copy_preview)
 
-    page._show_step(3)
+    page._show_step(2)
     page.title_input.setText("【冰与火之舞】Beneath the Vortex")
     page.desc_input.setPlainText("谱面信息与成绩")
     page.tags_input.setText("冰与火之舞, ADOFAI")
@@ -2360,7 +2366,7 @@ def test_ctrl_j_from_other_page_opens_publish_step(tmp_path, monkeypatch):
     window._shortcut_publish()
 
     assert window.stack.currentWidget() is window.workspace
-    assert window.workspace.current_step == 4
+    assert window.workspace.current_step == 2
     window.close()
     app.processEvents()
 
@@ -2432,7 +2438,7 @@ def test_preview_publish_jumps_to_workspace_last_step(tmp_path, monkeypatch):
     app.processEvents()
 
     assert window.stack.currentWidget() is window.workspace
-    assert window.workspace.current_step == 4
+    assert window.workspace.current_step == 2
     window.close()
     app.processEvents()
 
@@ -2442,7 +2448,7 @@ def test_ctrl_j_submits_tuf_from_workspace_publish_step(tmp_path, monkeypatch):
     app = QApplication.instance() or QApplication([])
     window = MainWindow(Settings(tmp_path / "settings.json"))
     window._navigate("workspace")
-    window.workspace._show_step(4)
+    window.workspace._show_step(2)
     window.draft.bvid = "BV1xx411c7mD"
     submitted: list[bool] = []
     monkeypatch.setattr(window, "_start_tuf", lambda: submitted.append(True))
@@ -3743,58 +3749,34 @@ def test_main_window_starts_submission_from_level(tmp_path, monkeypatch):
     assert window.stack.currentWidget() is window.workspace
     assert window.workspace.current_step == 0
     assert not window.workspace.step_one.isHidden()
-    assert window.workspace.step_two.isHidden()
+    assert not window.workspace.step_two.isHidden()
     assert window.workspace.step_three.isHidden()
     assert window.workspace.search_input.text() == "17713"
     window.close()
     app.processEvents()
 
 
-def test_start_submission_from_level_walks_publish_mode_and_video(
-    tmp_path, monkeypatch
-):
-    """从谱面库投稿：第 1 步选发布方式 → 第 2 步选视频 → 第 3 步仍带原谱面。"""
+def test_start_submission_from_level_walks_publish_mode_and_video(tmp_path, monkeypatch):
+    """从谱面库投稿：顶部选发布方式，先选视频，再进入已绑定的谱面与成绩。"""
     monkeypatch.setenv("ADOFAI_TUF_HOME", str(tmp_path))
     app = QApplication.instance() or QApplication([])
     window = MainWindow(Settings(tmp_path / "settings.json"))
-    level = LevelInfo(
-        tuf_id=20201,
-        song="Step One Song",
-        artist="Artist",
-        charter="Charter",
-        difficulty="P11",
-        bpm=150,
-        tilecount=200,
-    )
-
+    level = LevelInfo(tuf_id=20201, song="Step One Song", artist="Artist", charter="Charter", difficulty="P11", bpm=150, tilecount=200)
     window._start_submission_from_level(level)
     workspace = window.workspace
     assert workspace.current_step == 0
-
-    # 第 1 步：发布方式由用户确认后，下一步进入选片。
     workspace.mode_dual_button.click()
     assert workspace.mode_dual_button.isChecked()
-    workspace.next_button.click()
-    assert workspace.current_step == 1
     assert not workspace.step_two.isHidden()
-    assert workspace.step_one.isHidden()
-
-    # 第 2 步：没有视频时被门禁拦下，不会跳到谱面步骤。
-    messages: list[str] = []
-    monkeypatch.setattr(
-        QMessageBox,
-        "information",
-        lambda *args, **kwargs: messages.append(str(args[2])),
-    )
+    assert not workspace.step_one.isHidden()
     workspace.next_button.click()
-    assert workspace.current_step == 1
-    assert any("视频" in message for message in messages)
-
+    assert workspace.current_step == 0
+    assert "视频" in workspace.navigation_hint.text()
     video = tmp_path / "run.mp4"
     video.write_bytes(b"fake video")
     workspace.draft.video_path = str(video)
     workspace.next_button.click()
-    assert workspace.current_step == 2
+    assert workspace.current_step == 1
     assert not workspace.step_three.isHidden()
     assert workspace.step_two.isHidden()
     assert workspace._level is not None
@@ -5399,8 +5381,9 @@ def test_chart_library_filter_row_fits_minimum_window(tmp_path, monkeypatch):
     app.processEvents()
 
     page = window.library
-    # 真实最小窗口下页面确实被压到 824 左右，而不是被最小宽度撑回 875+。
-    assert page.width() <= 830
+    # 1080 窗口会收起侧栏文字；库页使用实际剩余宽度，不把旧侧栏宽度当常量。
+    assert window.width() == 1080
+    assert page.width() == window.stack.width()
 
     widgets = (
         page.sort_combo,
@@ -5852,6 +5835,7 @@ def test_top_bar_login_chips_open_settings_login_section(tmp_path, monkeypatch):
         assert window.settings_page.profile_input.text() == "D:/tmp/keep-me"
         assert called == [True, True]
     finally:
+        window.settings_page.discard_changes()
         window.close()
         app.processEvents()
 

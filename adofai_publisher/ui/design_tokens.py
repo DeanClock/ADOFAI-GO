@@ -77,10 +77,12 @@ class ThemeTokens:
 
 @dataclass(frozen=True)
 class Metrics:
-    """尺寸、间距、字号与动效时长。单位均为逻辑像素 / 毫秒。"""
+    """尺寸与间距为逻辑像素，字号为点，动效时长为毫秒。"""
 
     # 外壳
-    sidebar_width: int = 232
+    sidebar_width: int = 216
+    sidebar_compact_width: int = 64
+    sidebar_breakpoint: int = 1180
     nav_item_height: int = 40
     topbar_height: int = 56
 
@@ -102,13 +104,13 @@ class Metrics:
 
     # 字号
     font_caption: int = 10
-    font_small: int = 11
-    font_body: int = 13
-    font_subtitle: int = 12
-    font_card_title: int = 14
-    font_page_title: int = 19
-    font_heading: int = 24
-    font_display: int = 26
+    font_small: int = 10
+    font_body: int = 11
+    font_subtitle: int = 10
+    font_card_title: int = 12
+    font_page_title: int = 16
+    font_heading: int = 20
+    font_display: int = 20
 
     # 标题字重（正文保持 QSS 默认 400，不在这里改）
     title_weight: int = TITLE_WEIGHT
@@ -151,15 +153,15 @@ LIGHT_TOKENS = ThemeTokens(
     line_soft="#EFEAE1",
     ink="#2B2A26",
     ink_muted="#6F6A60",
-    ink_faint="#8C8578",
+    ink_faint="#756E62",
     clay="#B85735",
     clay_hover="#A94E2F",
     clay_pressed="#9E4528",
-    on_accent="#FFF8F2",
+    on_accent="#FFFFFF",
     accent_soft="rgba(184, 87, 53, 0.10)",
     success="#3F7D58",
     success_soft="rgba(63, 125, 88, 0.12)",
-    warning="#A66A1F",
+    warning="#8B5B1C",
     warning_soft="rgba(166, 106, 31, 0.12)",
     danger="#B23A32",
     danger_soft="rgba(178, 58, 50, 0.12)",
@@ -181,10 +183,10 @@ DARK_TOKENS = ThemeTokens(
     line_soft="#34312C",
     ink="#EDE8DF",
     ink_muted="#A9A295",
-    ink_faint="#8B8377",
-    clay="#D97757",
+    ink_faint="#A39A8D",
+    clay="#E28A6C",
     clay_hover="#CF6B4C",
-    clay_pressed="#C26245",
+    clay_pressed="#C96B4E",
     on_accent="#201510",
     accent_soft="rgba(217, 119, 87, 0.16)",
     success="#7FBF9A",

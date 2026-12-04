@@ -145,6 +145,13 @@ _TONE_ALIASES = {
 }
 
 _FILTER_ATTR = "_adofai_interactions_filter"
+_REDUCE_MOTION = False
+
+
+def set_reduce_motion(enabled: bool) -> None:
+    """设置页的减弱动效开关；进程环境变量拥有更高优先级。"""
+    global _REDUCE_MOTION
+    _REDUCE_MOTION = bool(enabled)
 
 
 def _is_pointer_widget(widget: QWidget) -> bool:
@@ -156,7 +163,12 @@ def animations_enabled() -> bool:
 
     离屏平台（pytest / 截图）与显式 ``ADOFAI_REDUCE_MOTION=1`` 时一律关闭。
     """
-    if os.environ.get("ADOFAI_REDUCE_MOTION") == "1":
+    override = os.environ.get("ADOFAI_REDUCE_MOTION")
+    if override is not None:
+        reduced = override.strip().lower() not in ("0", "false", "no", "off", "")
+    else:
+        reduced = _REDUCE_MOTION
+    if reduced:
         return False
     platform = os.environ.get("QT_QPA_PLATFORM", "").strip().lower()
     platform = platform.split(":", 1)[0]

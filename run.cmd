@@ -1,6 +1,6 @@
 @echo off
 rem ADOFAI GO launcher.
-rem Usage:  run.cmd [--page NAME] [--tab N] ...
+rem Usage:  run.cmd [--page NAME] [--tab N] [--stage video^|performance^|publish] ...
 rem Debug:  run.cmd --print-command [args]  prints the command line and exits.
 setlocal
 cd /d "%~dp0"

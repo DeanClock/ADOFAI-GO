@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Sequence
 
 DEFAULT_WINDOW_SIZE = (1280, 860)
-MIN_WINDOW_SIZE = (1080, 720)
+MIN_WINDOW_SIZE = (960, 640)
 
 # 恢复位置前，窗口顶部（标题栏）至少要有这么多像素落在某块屏幕的可用区域里，
 # 否则视为「跑到屏幕外」，不恢复，改用主屏居中。宽度也够用户抓得住标题栏。
@@ -81,7 +81,7 @@ class Rect:
 class Placement:
     """一次恢复计算的结果。
 
-    ``minimum_size`` 是在这块屏幕上可以安全使用的最小尺寸：屏幕比 1080×720
+    ``minimum_size`` 是在这块屏幕上可以安全使用的最小尺寸：屏幕比 960×640
     还小时会临时放宽，避免标题栏被最小尺寸顶出屏幕。
     """
 

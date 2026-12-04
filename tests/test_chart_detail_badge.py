@@ -6,6 +6,7 @@ import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import pytest
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QFont, QFontMetrics, QPixmap
 from PySide6.QtWidgets import QApplication
@@ -17,6 +18,17 @@ from adofai_publisher.ui.chart_library import (
     ChartDetailDialog,
     ChartItem,
 )
+from adofai_publisher.ui.theme import metrics, role_font, set_text_scale, text_scale
+
+
+@pytest.fixture(autouse=True)
+def nominal_text_scale():
+    previous_scale = text_scale()
+    set_text_scale(100)
+    try:
+        yield
+    finally:
+        set_text_scale(previous_scale)
 
 
 class _FakeThumbnailLoader(QObject):
@@ -73,11 +85,8 @@ def _close(app: QApplication, dialog: ChartDetailDialog) -> None:
 
 
 def _small_badge_font() -> QFont:
-    """与实现一致的 12px 度量字体，用来验证兜底文本真的装得下。"""
-    font = QFont("Microsoft YaHei UI")
-    font.setPixelSize(12)
-    font.setBold(True)
-    return font
+    """使用辅助文字角色的真实点字号，验证兜底文本真的装得下。"""
+    return role_font("caption", True)
 
 
 def test_badge_shows_short_code_and_keeps_full_text_in_tooltip():
@@ -92,7 +101,7 @@ def test_badge_shows_short_code_and_keeps_full_text_in_tooltip():
             assert dialog._badge_label.text() == expected
             # 完整难度原文不丢，只是挪进 tooltip。
             assert dialog._badge_label.toolTip() == difficulty
-            assert "font-size: 17px" in dialog._badge_label.styleSheet()
+            assert f"font-size: {metrics().font_card_title}pt" in dialog._badge_label.styleSheet()
             assert dialog._badge_label.size().width() == DETAIL_BADGE_SIZE
         finally:
             _close(app, dialog)
@@ -104,7 +113,7 @@ def test_badge_keeps_plain_code():
     try:
         assert dialog._badge_label.text() == "P10"
         assert dialog._badge_label.toolTip() == "P10"
-        assert "font-size: 17px" in dialog._badge_label.styleSheet()
+        assert f"font-size: {metrics().font_card_title}pt" in dialog._badge_label.styleSheet()
     finally:
         _close(app, dialog)
 
@@ -114,12 +123,12 @@ def test_badge_shrinks_and_elides_long_text():
     dialog = _dialog(_tuf_item("Unranked"))
     try:
         label = dialog._badge_label
-        assert "font-size: 12px" in label.styleSheet()
-        # 66px 放不下整串：12px 下仍超宽，走 ElideRight 兜底。
+        assert f"font-size: {metrics().font_caption}pt" in label.styleSheet()
+        # 66px 放不下整串：辅助文字角色下仍超宽，走 ElideRight 兜底。
         assert label.text() != "Unranked"
         assert label.text().endswith("…")
-        metrics = QFontMetrics(_small_badge_font())
-        assert metrics.horizontalAdvance(label.text()) <= DETAIL_BADGE_TEXT_WIDTH
+        font_metrics = QFontMetrics(_small_badge_font())
+        assert font_metrics.horizontalAdvance(label.text()) <= DETAIL_BADGE_TEXT_WIDTH
         assert label.size().width() == DETAIL_BADGE_SIZE
         assert label.size().height() == DETAIL_BADGE_SIZE
         assert label.toolTip() == "Unranked"
@@ -132,7 +141,7 @@ def test_badge_local_unbound_still_shows_fallback():
     dialog = _dialog(_local_item())
     try:
         assert dialog._badge_label.text() == "未匹配"
-        assert "font-size: 17px" in dialog._badge_label.styleSheet()
+        assert f"font-size: {metrics().font_card_title}pt" in dialog._badge_label.styleSheet()
     finally:
         _close(app, dialog)
 

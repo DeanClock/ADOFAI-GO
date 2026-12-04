@@ -110,12 +110,12 @@ def test_tokens_follow_confirmed_palette():
     assert LIGHT_TOKENS.paper_bottom == "#F1ECE2"
     assert LIGHT_TOKENS.clay == "#B85735"
     assert LIGHT_TOKENS.success == "#3F7D58"
-    assert LIGHT_TOKENS.warning == "#A66A1F"
+    assert LIGHT_TOKENS.warning == "#8B5B1C"
     assert LIGHT_TOKENS.danger == "#B23A32"
 
     assert DARK_TOKENS.paper_top == "#262624"
     assert DARK_TOKENS.paper_bottom == "#1F1E1D"
-    assert DARK_TOKENS.clay == "#D97757"
+    assert DARK_TOKENS.clay == "#E28A6C"
     assert DARK_TOKENS.success == "#7FBF9A"
     assert DARK_TOKENS.warning == "#E0B36A"
     assert DARK_TOKENS.danger == "#E08A82"
@@ -123,7 +123,7 @@ def test_tokens_follow_confirmed_palette():
 
 def test_metrics_scale_values():
     m = theme.metrics()
-    assert m.sidebar_width == 232
+    assert m.sidebar_width == 216
     assert m.nav_item_height == 40
     assert m.radius_sheet == 14
     assert m.radius_card == 12

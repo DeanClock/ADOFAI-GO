@@ -20,7 +20,7 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractButton,
     QButtonGroup,
@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
@@ -41,7 +42,7 @@ from ..config import log_dir
 from ..resources import icon_path
 from .icons import line_icon
 from .interactions import animations_enabled
-from .theme import active_theme, metrics, palette
+from .theme import active_theme, metrics, palette, role_font, theme_bus
 
 def _qcolor(value: str) -> QColor:
     """palette 里有 QSS 的 ``rgba(...)`` 写法，QColor 不认，需要手动解析。"""
@@ -89,6 +90,7 @@ class NavItem(QAbstractButton):
         self.key = key
         self.number = number
         self.label = label
+        self._compact = False
         self.setCheckable(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -102,7 +104,14 @@ class NavItem(QAbstractButton):
         return f"{self.number}   {self.label}"
 
     def sizeHint(self) -> QSize:  # type: ignore[override]
-        return QSize(200, metrics().nav_item_height)
+        return QSize(36 if self._compact else 188, metrics().nav_item_height)
+
+    def set_compact(self, compact: bool) -> None:
+        self._compact = bool(compact)
+        shortcut = _NAV_TOOLTIPS.get(self.key, "")
+        self.setToolTip(f"{self.label} ({shortcut})" if compact else shortcut)
+        self.updateGeometry()
+        self.update()
 
     def enterEvent(self, event) -> None:  # type: ignore[override]
         super().enterEvent(event)
@@ -171,36 +180,36 @@ class NavItem(QAbstractButton):
             dpr=self.devicePixelRatioF(),
         )
         icon_y = (rect.height() - self.ICON_SIZE) // 2
-        painter.drawPixmap(14, icon_y, icon)
+        painter.drawPixmap((rect.width() - self.ICON_SIZE) // 2 if self._compact else 14, icon_y, icon)
 
         text_color = (
             colors["accent"]
             if checked
             else (colors["text"] if hovered else colors["muted"])
         )
-        font = QFont(self.font())
-        font.setPointSizeF(10.0)
-        font.setBold(checked)
+        font = role_font("body", checked)
         painter.setFont(font)
         painter.setPen(QColor(text_color))
-        text_rect = rect.adjusted(40, 0, -38, 0)
-        painter.drawText(
-            text_rect,
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            self.label,
-        )
+        number_space = QFontMetrics(role_font("caption")).horizontalAdvance(self.number) + 24
+        text_rect = rect.adjusted(40, 0, -number_space, 0)
+        if not self._compact:
+            painter.drawText(
+                text_rect,
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                painter.fontMetrics().elidedText(self.label, Qt.TextElideMode.ElideRight, max(0, text_rect.width())),
+            )
 
-        number_font = QFont(self.font())
-        number_font.setPointSizeF(8.5)
+        number_font = role_font("caption")
         painter.setFont(number_font)
         painter.setPen(
-            QColor(colors["accent"] if checked else colors["faint"])
+            QColor(colors["accent"] if checked else colors["muted"])
         )
-        painter.drawText(
-            rect.adjusted(0, 0, -12, 0),
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-            self.number,
-        )
+        if not self._compact:
+            painter.drawText(
+                rect.adjusted(0, 0, -12, 0),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                self.number,
+            )
 
         if self.hasFocus():
             pen = QPen(QColor(colors["accent"]), 1.0)
@@ -211,9 +220,10 @@ class NavItem(QAbstractButton):
 
 
 class SideBar(QWidget):
-    """232px 图标侧边栏：品牌区 + 导航 + 本地提示。"""
+    """216px 导航，可收为 64px 图标栏；紧凑布局保留全部导航与名称。"""
 
     navigate = Signal(str)
+    compact_changed = Signal(bool)
 
     def __init__(
         self,
@@ -222,9 +232,11 @@ class SideBar(QWidget):
     ) -> None:
         super().__init__(parent)
         self.setObjectName("SideBar")
+        self._compact = False
         self.setFixedWidth(metrics().sidebar_width)
 
         layout = QVBoxLayout(self)
+        self._layout = layout
         layout.setContentsMargins(14, 18, 14, 16)
         layout.setSpacing(6)
 
@@ -234,45 +246,116 @@ class SideBar(QWidget):
         logo.setObjectName("LogoBadge")
         logo.setFixedSize(32, 32)
         logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        logo.setPixmap(QPixmap(str(icon_path("app-logo.png"))))
-        if not logo.pixmap().isNull():
+        self._logo_badge = logo
+        self._logo_source = QPixmap(str(icon_path("app-logo.png")))
+        if not self._logo_source.isNull():
             logo.setPixmap(
-                logo.pixmap().scaled(
+                self._logo_source.scaled(
                     30,
                     30,
                     Qt.AspectRatioMode.KeepAspectRatio,
                     Qt.TransformationMode.SmoothTransformation,
                 )
             )
-        name_box = QVBoxLayout()
+        self._brand_text = QWidget()
+        name_box = QVBoxLayout(self._brand_text)
+        name_box.setContentsMargins(0, 0, 0, 0)
         name_box.setSpacing(0)
         name = QLabel("ADOFAI GO")
         name.setObjectName("AppName")
         version = QLabel(f"v{__version__}")
         version.setObjectName("AppVersion")
         name_box.addWidget(name)
-        name_box.addWidget(version)
+        version_row = QHBoxLayout()
+        version_row.setContentsMargins(0, 0, 0, 0)
+        version_row.setSpacing(6)
+        self._version_row = version_row
+        version_row.addWidget(version)
+        self._brand_name = name
+        self._brand_version = version
+        name_box.addLayout(version_row)
         logo_row.addWidget(logo)
-        logo_row.addLayout(name_box, 1)
+        logo_row.addWidget(self._brand_text, 1)
         layout.addLayout(logo_row)
-        layout.addSpacing(18)
+        self.toggle_button = QPushButton("‹")
+        self.toggle_button.setObjectName("SidebarToggle")
+        self.toggle_button.setFixedSize(24, 24)
+        self.toggle_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.toggle_button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.toggle_button.setAccessibleName("收起导航")
+        self.toggle_button.setAccessibleDescription("切换侧边栏导航宽度")
+        self.toggle_button.setToolTip("收起导航")
+        version_row.addWidget(self.toggle_button)
+        self.toggle_button.clicked.connect(lambda: self.set_compact(not self._compact))
+        self._refresh_toggle_theme()
+
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        nav_host = QWidget()
+        nav_layout = QVBoxLayout(nav_host)
+        nav_layout.setContentsMargins(0, 0, 0, 0)
+        nav_layout.setSpacing(6)
+        scroll.setWidget(nav_host)
+        layout.addWidget(scroll, 1)
 
         self.group = QButtonGroup(self)
         self.group.setExclusive(True)
         self.buttons: dict[str, NavItem] = {}
         for index, (key, label) in enumerate(items):
             number = "00" if key == "home" else f"{index:02d}"
-            item = NavItem(key, number, label, self)
+            item = NavItem(key, number, label, nav_host)
             item.clicked.connect(lambda _=False, k=key: self.navigate.emit(k))
             self.group.addButton(item)
             self.buttons[key] = item
-            layout.addWidget(item)
-        layout.addStretch(1)
+            nav_layout.addWidget(item)
+        first_nav_item = self.buttons.get("home")
+        if first_nav_item is not None:
+            QWidget.setTabOrder(self.toggle_button, first_nav_item)
+        nav_layout.addStretch(1)
 
         hint = QLabel("本地运行 · 无遥测")
         hint.setObjectName("Faint")
         hint.setWordWrap(True)
         layout.addWidget(hint)
+        self._hint = hint
+
+    def is_compact(self) -> bool:
+        return self._compact
+
+    def set_compact(self, compact: bool) -> None:
+        compact = bool(compact)
+        if compact == self._compact:
+            return
+        self._compact = compact
+        self.setFixedWidth(metrics().sidebar_compact_width if compact else metrics().sidebar_width)
+        self._layout.setContentsMargins(8 if compact else 14, 18, 8 if compact else 14, 16)
+        logo_size = 24 if compact else 32
+        self._logo_badge.setFixedSize(logo_size, logo_size)
+        if not self._logo_source.isNull():
+            icon_size = 22 if compact else 30
+            self._logo_badge.setPixmap(
+                self._logo_source.scaled(
+                    icon_size,
+                    icon_size,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+        self._brand_name.setVisible(not compact)
+        self._brand_version.setVisible(not compact)
+        logo_layout = self._layout.itemAt(0).layout()
+        if logo_layout is not None:
+            logo_layout.setSpacing(0 if compact else 10)
+        self._hint.setVisible(not compact)
+        self.toggle_button.setText("›" if compact else "‹")
+        title = "展开导航" if compact else "收起导航"
+        self.toggle_button.setToolTip(title)
+        self.toggle_button.setAccessibleName(title)
+        for button in self.buttons.values():
+            button.set_compact(compact)
+        self.compact_changed.emit(compact)
 
     def set_current(self, key: str) -> None:
         button = self.buttons.get(key)
@@ -280,9 +363,33 @@ class SideBar(QWidget):
             button.setChecked(True)
 
     def refresh_theme(self) -> None:
+        self._refresh_toggle_theme()
         for button in self.buttons.values():
+            button.setMinimumHeight(metrics().nav_item_height)
+            button.updateGeometry()
             button.update()
         self.update()
+
+    def _refresh_toggle_theme(self) -> None:
+        colors = palette(active_theme())
+        radius = metrics().radius_control
+        self.toggle_button.setStyleSheet(
+            "QPushButton#SidebarToggle {"
+            f"background: {colors['sidebar']};"
+            f"border: 1px solid {colors['border']};"
+            f"border-radius: {radius}px;"
+            "padding: 0;"
+            f"color: {colors['muted']}; font-size: 17px; font-weight: 600;"
+            "} QPushButton#SidebarToggle:hover {"
+            f"background: {colors['card_hover']};"
+            f"border-color: {colors['accent']}; color: {colors['text']};"
+            "} QPushButton#SidebarToggle:pressed {"
+            f"background: {colors['accent_soft']};"
+            f"border-color: {colors['accent_strong']};"
+            "} QPushButton#SidebarToggle:focus {"
+            f"border: 1px solid {colors['accent']};"
+            "}"
+        )
 
 
 class AnimatedStack(QStackedWidget):
@@ -294,6 +401,11 @@ class AnimatedStack(QStackedWidget):
         super().__init__(parent)
         self._overlay: QLabel | None = None
         self._animation: QPropertyAnimation | None = None
+        theme_bus().changed.connect(self._appearance_changed)
+
+    def _appearance_changed(self, _theme: str) -> None:
+        if not animations_enabled():
+            self._finish_overlay()
 
     def setCurrentIndex(self, index: int) -> None:  # type: ignore[override]
         if (
@@ -365,19 +477,27 @@ class StatusSpinner(QWidget):
         super().__init__(parent)
         self.setFixedSize(16, 16)
         self._angle = 0
+        self._busy = False
         self._timer = QTimer(self)
         self._timer.setInterval(50)
         self._timer.timeout.connect(self._tick)
+        theme_bus().changed.connect(self._appearance_changed)
         self.hide()
+
+    def _appearance_changed(self, _theme: str) -> None:
+        self.set_busy(self._busy)
 
     def is_spinning(self) -> bool:
         return self._timer.isActive()
 
     def set_busy(self, busy: bool) -> None:
+        self._busy = busy
         if busy:
             self.show()
-            if not self._timer.isActive():
+            if animations_enabled() and not self._timer.isActive():
                 self._timer.start()
+            elif not animations_enabled():
+                self._timer.stop()
         else:
             self._timer.stop()
             self.hide()
@@ -407,13 +527,14 @@ class StatusLine(QFrame):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("StatusLine")
-        self.setFixedHeight(34)
+        self.setMinimumHeight(34)
         self._recent: deque[str] = deque(maxlen=self.MAX_LOG_LINES)
         self._panel: QFrame | None = None
         self._view: QPlainTextEdit | None = None
         self._base_text = "就绪"
 
         layout = QHBoxLayout(self)
+        self._layout = layout
         layout.setContentsMargins(12, 4, 12, 4)
         layout.setSpacing(8)
         self.spinner = StatusSpinner(self)
@@ -425,6 +546,7 @@ class StatusLine(QFrame):
         self.log_button.setObjectName("GhostButton")
         self.log_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.log_button.clicked.connect(self.toggle_log)
+        self._compact = False
         layout.addWidget(self.spinner)
         layout.addWidget(self.text_label, 1)
         layout.addWidget(self.meta_label)
@@ -433,6 +555,41 @@ class StatusLine(QFrame):
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._clear_message)
+
+    def set_compact(self, compact: bool) -> None:
+        """工作台显示时收紧状态行；其它页面保持标准尺寸。"""
+        compact = bool(compact)
+        if compact == self._compact:
+            return
+        self._compact = compact
+        if compact:
+            self._layout.setContentsMargins(12, 0, 12, 0)
+            self._layout.setAlignment(self.text_label, Qt.AlignmentFlag.AlignTop)
+            self.log_button.setStyleSheet("padding: 0px 8px; min-height: 20px;")
+            self.log_button.setFixedHeight(20)
+            self._update_compact_height()
+        else:
+            self.setMinimumHeight(34)
+            self._layout.setContentsMargins(12, 4, 12, 4)
+            self._layout.setAlignment(self.text_label, Qt.AlignmentFlag.AlignVCenter)
+            self.log_button.setStyleSheet("")
+            self.log_button.setMinimumHeight(0)
+            self.log_button.setMaximumHeight(16777215)
+        self.updateGeometry()
+        if self._panel is not None and self._panel.isVisible():
+            QTimer.singleShot(0, self.position_panel)
+
+    def _update_compact_height(self) -> None:
+        log_height = max(20, self.log_button.fontMetrics().height() + 2)
+        self.log_button.setFixedHeight(log_height)
+        content_height = max(
+            self.text_label.sizeHint().height(),
+            self.meta_label.sizeHint().height(),
+            self.spinner.sizeHint().height(),
+            log_height,
+        )
+        # 留出两像素布局余量，同时让大字号状态文字不被裁切。
+        self.setMinimumHeight(max(24, content_height + 2))
 
     # -- 状态文本 ---------------------------------------------------------
 
@@ -459,6 +616,9 @@ class StatusLine(QFrame):
 
     def refresh_theme(self) -> None:
         self.spinner.update()
+        if self._compact:
+            self._update_compact_height()
+            self.updateGeometry()
         self.update()
         if self._panel is not None:
             self._panel.update()

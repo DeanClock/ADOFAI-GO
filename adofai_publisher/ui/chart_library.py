@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QLayout,
     QListWidget,
     QListWidgetItem,
     QListView,
@@ -80,7 +81,8 @@ from ..tuf_browse import (
     pgu_name,
     q_bucket_label,
 )
-from .theme import active_palette, active_theme, metrics, palette
+from .theme import active_palette, active_theme, metrics, palette, role_font
+from .design_tokens import METRICS
 
 
 def _choice_combo() -> QComboBox:
@@ -346,12 +348,31 @@ class ChartCardDelegate(QStyledItemDelegate):
         self._scaled_thumbnails.clear()
 
     def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:  # type: ignore[override]
-        return QSize(120, 92 if self._compact else 116)
+        return QSize(120, round((96 if self._compact else 110) * self._drawing_scale()))
+
+    @staticmethod
+    def _drawing_scale() -> float:
+        # 以原绘制坐标为基准整体放大，文字与操作命中区域使用同一变换。
+        return metrics().font_small / METRICS.font_small
+
+    def _font(self, role: str = "body", bold: bool | None = None) -> QFont:
+        font = role_font(role, bold)
+        font.setPointSizeF(font.pointSizeF() / self._drawing_scale())
+        return font
 
     def _card_rect(self, rect: QRect) -> QRect:
         return rect.adjusted(6, 4, -6, -4)
 
     def _action_rects(self, rect: QRect, item: ChartItem) -> tuple[QRect, QRect]:
+        scale = self._drawing_scale()
+        logical = QRect(0, 0, round(rect.width() / scale), round(rect.height() / scale))
+        buttons = self._logical_action_rects(logical, item)
+        return tuple(QRect(rect.left() + round(button.left() * scale),
+                           rect.top() + round(button.top() * scale),
+                           round(button.width() * scale), round(button.height() * scale))
+                     if not button.isNull() else QRect() for button in buttons)
+
+    def _logical_action_rects(self, rect: QRect, item: ChartItem) -> tuple[QRect, QRect]:
         if not self.actions_visible:
             return QRect(), QRect()
         card = self._card_rect(rect)
@@ -412,6 +433,16 @@ class ChartCardDelegate(QStyledItemDelegate):
         return f"{_fmt_int(level.unique_clears or level.clears)} 通关 · {_fmt_int(level.likes)} 赞"
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:  # type: ignore[override]
+        scale = self._drawing_scale()
+        logical = QStyleOptionViewItem(option)
+        logical.rect = QRect(0, 0, round(option.rect.width() / scale), round(option.rect.height() / scale))
+        painter.save()
+        painter.translate(option.rect.topLeft())
+        painter.scale(scale, scale)
+        self._paint_card(painter, logical, index)
+        painter.restore()
+
+    def _paint_card(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
         item = index.data(ChartListModel.ItemRole)
         if not isinstance(item, ChartItem):
             return
@@ -455,13 +486,12 @@ class ChartCardDelegate(QStyledItemDelegate):
         else:
             self._draw_difficulty_badge(painter, lead, item, diff_color)
 
-        download_rect, detail_rect = self._action_rects(option.rect, item)
+        download_rect, detail_rect = self._logical_action_rects(option.rect, item)
         text_left = lead.right() + 12
         text_right = detail_rect.left() - 12 if self.actions_visible else card.right() - 14
         text_width = max(40, text_right - text_left)
 
-        small_font = QFont("Microsoft YaHei UI", 8)
-        small_font.setPixelSize(11)
+        small_font = self._font("small")
         painter.setFont(small_font)
         painter.setPen(QColor(c["faint"]))
         if level.tuf_id:
@@ -474,7 +504,9 @@ class ChartCardDelegate(QStyledItemDelegate):
         else:
             header = "本地谱面" if item.source == "local" else (level.artist or "")
         stats = self.stats_text(item)
-        stats_rect = QRect(card.right() - 190, card.top() + 8, 178, 16)
+        if card.width() < 420:
+            stats = ""
+        stats_rect = QRect(card.right() - 190, card.top() + 6, 178, 20)
         if stats:
             painter.drawText(
                 stats_rect,
@@ -483,29 +515,28 @@ class ChartCardDelegate(QStyledItemDelegate):
             )
         if header:
             painter.drawText(
-                QRect(text_left, card.top() + 8, max(40, stats_rect.left() - text_left - 8), 16),
+                QRect(text_left, card.top() + 6, max(40, (stats_rect.left() - 8
+                      if stats else card.right() - 14) - text_left), 20),
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                 header,
             )
 
-        title_font = QFont("Microsoft YaHei UI", 12 if self._compact else 13)
-        title_font.setBold(True)
+        title_font = self._font("card_title", True)
         painter.setFont(title_font)
         painter.setPen(QColor(c["text"]))
         title = QFontMetrics(title_font).elidedText(
             level.song or "(未命名谱面)", Qt.TextElideMode.ElideRight, text_width
         )
-        title_y = card.top() + (26 if self._compact else 28)
+        title_y = card.top() + (18 if self._compact else 23)
         painter.drawText(
-            QRect(text_left, title_y, text_width, 20),
+            QRect(text_left, title_y, text_width, 21),
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
             title,
         )
 
-        tag_y = card.top() + (46 if self._compact else 52)
+        tag_y = card.top() + (39 if self._compact else 45)
         x = text_left
-        tag_font = QFont("Microsoft YaHei UI", 8)
-        tag_font.setPixelSize(10)
+        tag_font = self._font("caption")
         pills = 0
         max_pills = 6 if self._compact else 8
         parse_error = item.parse_error
@@ -566,9 +597,9 @@ class ChartCardDelegate(QStyledItemDelegate):
             )
         else:
             painter.setPen(QColor(c["muted"]))
-        meta_y = card.top() + (68 if self._compact else 76)
+        meta_y = card.top() + (57 if self._compact else 65)
         painter.drawText(
-            QRect(text_left, meta_y, text_width, 16),
+            QRect(text_left, meta_y, text_width, 18),
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
             meta,
         )
@@ -579,7 +610,7 @@ class ChartCardDelegate(QStyledItemDelegate):
             if creator_parts:
                 painter.setPen(QColor(c["faint"]))
                 painter.drawText(
-                    QRect(text_left, card.top() + 94, text_width, 14),
+                    QRect(text_left, card.top() + 83, text_width, 17),
                     Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                     QFontMetrics(small_font).elidedText(
                         "谱师：" + "  ·  ".join(creator_parts),
@@ -676,8 +707,7 @@ class ChartCardDelegate(QStyledItemDelegate):
         painter.setBrush(fill)
         painter.setPen(QPen(diff_color, 1))
         painter.drawRoundedRect(badge, 9, 9)
-        badge_font = QFont("Microsoft YaHei UI", 11 if self._compact else 12)
-        badge_font.setBold(True)
+        badge_font = self._font("card_title", True)
         badge_text = self.badge_text(item)
         text_rect = badge.adjusted(3, 3, -3, -3)
         device = painter.device()
@@ -748,7 +778,7 @@ class ChartCardDelegate(QStyledItemDelegate):
         primary: bool,
         enabled: bool,
     ) -> None:
-        painter.setFont(QFont("Microsoft YaHei UI", 8))
+        painter.setFont(self._font("small"))
         if primary and enabled:
             painter.setBrush(QColor(c["accent"]))
             painter.setPen(QPen(QColor(c["accent"]), 1))
@@ -835,12 +865,16 @@ class DifficultyRangeSlider(QWidget):
         self._pending: int | None = None
         self._hover = 0
         self._theme = active_theme()
-        self.setFixedHeight(max(36, int(height)))
+        self._base_height = max(36, int(height))
+        self.setFixedHeight(round(self._base_height * metrics().font_small / METRICS.font_small))
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAccessibleName("难度范围，方向键调整下限，Shift 加方向键调整上限")
 
     def set_theme(self, theme: str) -> None:
         self._theme = theme
+        self.setFixedHeight(round(self._base_height * metrics().font_small / METRICS.font_small))
         self.update()
 
     def refresh_theme(self) -> None:
@@ -879,6 +913,10 @@ class DifficultyRangeSlider(QWidget):
         c = palette(self._theme)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if self.hasFocus():
+            painter.setPen(QPen(QColor(c["accent"]), 1, Qt.PenStyle.DashLine))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(self.rect().adjusted(1, 1, -2, -2), 5, 5)
         if not self.isEnabled():
             # 自定义绘制不会自动变灰，这里整体压暗表示「已关闭」。
             painter.setOpacity(0.38)
@@ -920,8 +958,7 @@ class DifficultyRangeSlider(QWidget):
                 x - radius, track.center().y() - radius, radius * 2, radius * 2
             )
 
-        label_font = QFont("Microsoft YaHei UI", 8)
-        label_font.setBold(True)
+        label_font = role_font("small", True)
         painter.setFont(label_font)
         label_metrics = QFontMetrics(label_font)
         painter.setPen(QColor(c["text"]))
@@ -934,28 +971,38 @@ class DifficultyRangeSlider(QWidget):
             width = label_metrics.horizontalAdvance(text) + 10
             left = max(0, min(self.width() - width, x - width // 2))
             painter.drawText(
-                QRect(left, 2, width, 14),
+                QRect(left, 2, width, label_metrics.height()),
                 Qt.AlignmentFlag.AlignCenter,
                 text,
             )
 
-        small = QFont("Microsoft YaHei UI", 8)
-        small.setPixelSize(10)
+        small = role_font("caption")
         painter.setFont(small)
         painter.setPen(QColor(c["faint"]))
         hint_y = track.bottom() + 4
         if self._low_hint and self.low > 1:
             painter.drawText(
-                QRect(8, hint_y, 80, 14), Qt.AlignmentFlag.AlignLeft, self._low_hint
+                QRect(8, hint_y, self.width() // 2 - 8, QFontMetrics(small).height()), Qt.AlignmentFlag.AlignLeft, self._low_hint
             )
         if self._high_hint and (
             self._high_hint_always or self.high < self.maximum
         ):
             painter.drawText(
-                QRect(self.width() - 88, hint_y, 80, 14),
+                QRect(self.width() // 2, hint_y, self.width() // 2 - 8, QFontMetrics(small).height()),
                 Qt.AlignmentFlag.AlignRight,
                 self._high_hint,
             )
+
+    def keyPressEvent(self, event: Any) -> None:
+        if event.key() in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+            step = 1 if event.key() == Qt.Key.Key_Right else -1
+            if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                self.set_range(self.low, max(self.low, self.high + step))
+            else:
+                self.set_range(min(self.high, self.low + step), self.high)
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def _handle_near(self, x: int) -> int:
         """光标离哪个把手够近（1=低端，2=高端，0=都不近）。"""
@@ -1237,11 +1284,10 @@ def _short_difficulty_code(value: str) -> str:
     return match.group(0) if match else ""
 
 
-def _badge_font(pixel_size: int) -> QFont:
+def _badge_font(point_size: int) -> QFont:
     """与徽章 QSS 一致的度量字体（标题字族 + 700 字重），用于按宽度省略。"""
-    font = QFont("Microsoft YaHei UI")
-    font.setPixelSize(pixel_size)
-    font.setBold(True)
+    font = role_font("card_title", True)
+    font.setPointSizeF(point_size)
     return font
 
 
@@ -1257,9 +1303,7 @@ class _CoverView(QWidget):
         self._pixmap: QPixmap | None = None
         self._placeholder = "加载中…"
         self.setFixedSize(DETAIL_COVER_SIZE, DETAIL_COVER_SIZE)
-        font = QFont("Microsoft YaHei UI")
-        font.setPixelSize(12)
-        self.setFont(font)
+        self.setFont(role_font("caption"))
         self.setToolTip("TUF 曲绘加载中…")
 
     def pixmap(self) -> QPixmap | None:
@@ -1465,7 +1509,7 @@ class ChartDetailDialog(QDialog):
                 chip.setStyleSheet(
                     f"background: {_qss_color(color, 26)};"
                     f"border: 1px solid {_qss_color(color, 96)};"
-                    "border-radius: 9px; padding: 4px 8px; font-size: 11px;"
+                    f"border-radius: 9px; padding: 4px 8px; font-size: {metrics().font_caption}pt;"
                 )
                 tag_grid.addWidget(
                     chip, index // 4, index % 4, Qt.AlignmentFlag.AlignLeft
@@ -1615,9 +1659,9 @@ class ChartDetailDialog(QDialog):
             else:
                 badge = "?"
             full_badge = badge
-        font_size = 17 if len(badge) <= 3 else 12
+        font_size = metrics().font_card_title if len(badge) <= 3 else metrics().font_caption
         text = badge
-        if font_size != 17:
+        if len(badge) > 3:
             text = QFontMetrics(_badge_font(font_size)).elidedText(
                 badge, Qt.TextElideMode.ElideRight, DETAIL_BADGE_TEXT_WIDTH
             )
@@ -1626,7 +1670,7 @@ class ChartDetailDialog(QDialog):
         self._badge_label.setStyleSheet(
             f"background: {_qss_color(color, 30)}; color: {_qss_color(color)};"
             f"border: 1px solid {_qss_color(color, 150)};"
-            f"border-radius: 14px; font-size: {font_size}px; font-weight: 700;"
+            f"border-radius: 14px; font-size: {font_size}pt; font-weight: 700;"
         )
         self._title_label.setText(level.song or "(未命名谱面)")
         if self.item.source == "tuf":
@@ -1859,8 +1903,7 @@ class ChartDetailDialog(QDialog):
         grid = QGridLayout()
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(6)
-        text_font = QFont("Microsoft YaHei UI", 8)
-        text_font.setPixelSize(11)
+        text_font = role_font("small")
         for row, variant in enumerate(variants):
             name = QLabel(variant.member)
             name.setWordWrap(True)
@@ -1886,7 +1929,7 @@ class ChartDetailDialog(QDialog):
             mark.setStyleSheet(
                 f"background: {_qss_color(color, 30)}; color: {_qss_color(color)};"
                 f"border: 1px solid {_qss_color(color, 130)};"
-                "border-radius: 8px; padding: 2px 8px; font-size: 11px;"
+                f"border-radius: 8px; padding: 2px 8px; font-size: {metrics().font_caption}pt;"
             )
             self._variant_marks[variant.member] = mark
             grid.addWidget(mark, row, 2)
@@ -2298,6 +2341,14 @@ class SubmissionQueueDialog(QDialog):
             self.detailRequested.emit(item)
 
 
+class _LibraryStack(QStackedWidget):
+    """非当前页的完整筛选区不能撑高已收起筛选的本地页。"""
+
+    def minimumSizeHint(self) -> QSize:
+        current = self.currentWidget()
+        return current.minimumSizeHint() if current is not None else super().minimumSizeHint()
+
+
 class ChartLibraryPage(QWidget):
     searchRequested = Signal(dict)
     loadMoreRequested = Signal(dict)
@@ -2346,17 +2397,21 @@ class ChartLibraryPage(QWidget):
         self.local_delegate.set_theme(theme)
         self.difficulty_slider.set_theme(theme)
         self.local_difficulty_slider.set_theme(theme)
+        self.online_list.doItemsLayout()
+        self.local_list.doItemsLayout()
         self.online_list.viewport().update()
         self.local_list.viewport().update()
+        self._reflow_local_filters()
 
     def refresh_theme(self) -> None:
         self.set_theme(active_theme())
 
     def _build_ui(self) -> None:
+        self._responsive_grids: list[tuple[QGridLayout, list[QWidget], int, int]] = []
         m = metrics()
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(m.page_pad_x, 8, m.page_pad_x, 18)
-        outer.setSpacing(m.space_12)
+        outer.setContentsMargins(m.page_pad_x, 6, m.page_pad_x, 10)
+        outer.setSpacing(m.space_8)
 
         switch_row = QHBoxLayout()
         switch_row.setSpacing(m.space_8)
@@ -2404,7 +2459,7 @@ class ChartLibraryPage(QWidget):
         self.download_panel.hide()
         outer.addWidget(self.download_panel)
 
-        self.stack = QStackedWidget()
+        self.stack = _LibraryStack()
         self.stack.addWidget(self._build_online_view())
         self.stack.addWidget(self._build_local_view())
         outer.addWidget(self.stack, 1)
@@ -2422,12 +2477,13 @@ class ChartLibraryPage(QWidget):
         self.thumbnail_loader = shared_thumbnail_loader()
         self.thumbnail_loader.thumbnailReady.connect(self._on_thumbnail_ready)
         self.online_delegate.set_thumbnail_loader(self.thumbnail_loader)
+        self._reflow_controls()
 
     def _build_online_view(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(8)
+        layout.setSpacing(6)
 
         search_row = QHBoxLayout()
         search_row.setSpacing(metrics().space_8)
@@ -2438,7 +2494,7 @@ class ChartLibraryPage(QWidget):
         self.search_input.setToolTip(
             "支持 TUF 搜索语法：song:carnation、bpm:>150、id=1234，点「搜索语法」查看全部字段"
         )
-        self.search_input.setMinimumHeight(38)
+        self.search_input.setMinimumHeight(34)
         self.search_input.setClearButtonEnabled(True)
         self.search_input.returnPressed.connect(self._emit_search)
         self.search_input.textChanged.connect(self._schedule_search)
@@ -2461,8 +2517,11 @@ class ChartLibraryPage(QWidget):
         # 只收紧筛选面板里按钮的横向内边距（纵向仍是 7px，高度不变）。
         filters.setStyleSheet("QPushButton#GhostButton { padding: 7px 8px; }")
         filter_layout = QVBoxLayout(filters)
-        filter_layout.setContentsMargins(8, 8, 8, 8)
+        filter_layout.setContentsMargins(8, 6, 8, 6)
         filter_layout.setSpacing(0)
+        # 窄窗筛选项会自动分成多行；锁住布局自然最小高度，避免窗口变矮时
+        # 网格压叠控件，列表可滚动承担剩余空间。
+        filter_layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
 
         # 第一行：标题 + 主难度滑块（整行，避免被按钮挤窄）。
         slider_row = QHBoxLayout()
@@ -2476,11 +2535,11 @@ class ChartLibraryPage(QWidget):
         self.difficulty_slider.rangeChanged.connect(lambda *_: self._schedule_search())
         slider_row.addWidget(self.difficulty_slider, 1)
         filter_layout.addLayout(slider_row)
-        filter_layout.addSpacing(8)
+        filter_layout.addSpacing(4)
 
         # 第二行：左端排序控件（原来单独占一行，移到这里用掉空白），
         # 右端筛选下拉框，右端与滑块右端对齐。
-        filter_row = QHBoxLayout()
+        filter_row = QGridLayout()
         # 1080 宽度下这一行只有约 742px，压到 6px 才能让每个控件的文字都完整。
         filter_row.setSpacing(6)
         sort_label = QLabel("排序")
@@ -2497,12 +2556,8 @@ class ChartLibraryPage(QWidget):
         self.sort_combo.currentIndexChanged.connect(lambda *_: self._emit_search())
         self.order_button = QPushButton("↓ 降序")
         self.order_button.setObjectName("GhostButton")
-        self.order_button.setFixedWidth(76)
+        self.order_button.setMinimumWidth(76)
         self.order_button.clicked.connect(self._toggle_order)
-        filter_row.addWidget(sort_label)
-        filter_row.addWidget(self.sort_combo)
-        filter_row.addWidget(self.order_button)
-        filter_row.addStretch(1)
         self.special_button = FilterMenuButton("特殊难度")
         for name in SPECIAL_DIFFICULTIES:
             self.special_button.add_item(name, name)
@@ -2536,17 +2591,19 @@ class ChartLibraryPage(QWidget):
             self.tags_button,
         ):
             button.changed.connect(self._schedule_search)
-            filter_row.addWidget(button)
         self.reset_button = QPushButton("重置")
         self.reset_button.setObjectName("GhostButton")
         self.reset_button.clicked.connect(self._reset_filters)
-        filter_row.addWidget(self.reset_button)
         # 视图切换也并入筛选行右端：下拉框在真实主题下高 38px，
         # 留在 meta 行会把结果列表往下顶，移到这里 meta 行只剩单行文字。
         self.view_combo = _choice_combo()
         self.view_combo.addItems(["标准视图", "紧凑视图"])
         self.view_combo.currentIndexChanged.connect(self._set_compact)
-        filter_row.addWidget(self.view_combo)
+        self._responsive_grids.append((filter_row, [
+            sort_label, self.sort_combo, self.order_button, self.special_button,
+            self.q_button, self.curation_button, self.tags_button,
+            self.reset_button, self.view_combo,
+        ], 9, 5))
         filter_layout.addLayout(filter_row)
         layout.addWidget(filters)
 
@@ -2567,6 +2624,7 @@ class ChartLibraryPage(QWidget):
 
         self.online_model = ChartListModel(self)
         self.online_list = self._make_list(self.online_model)
+        layout.addLayout(self._current_actions(self.online_list))
         self.online_empty = QLabel("没有匹配的谱面")
         self.online_empty.setObjectName("ChartEmpty")
         self.online_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -2591,7 +2649,7 @@ class ChartLibraryPage(QWidget):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(10)
+        layout.setSpacing(4)
 
         toolbar = QHBoxLayout()
         toolbar.setSpacing(metrics().space_8)
@@ -2599,6 +2657,9 @@ class ChartLibraryPage(QWidget):
         self.local_count.setObjectName("Muted")
         toolbar.addWidget(self.local_count)
         toolbar.addStretch(1)
+        self.local_tools_button = QPushButton("谱面库工具")
+        self.local_tools_button.setObjectName("GhostButton")
+        self.local_tools_menu = QMenu(self.local_tools_button)
         for text, signal in (
             ("刷新", self.refreshRequested),
             ("导入本地目录", self.importRequested),
@@ -2609,10 +2670,16 @@ class ChartLibraryPage(QWidget):
             ("清理失效", self.pruneRequested),
             ("打开目录", self.openDirRequested),
         ):
-            button = QPushButton(text)
-            button.setObjectName("GhostButton")
-            button.clicked.connect(signal.emit)
-            toolbar.addWidget(button)
+            if text == "导入本地目录":
+                self.local_import_button = QPushButton(text)
+                self.local_import_button.setObjectName("PrimaryButton")
+                self.local_import_button.clicked.connect(signal.emit)
+                toolbar.addWidget(self.local_import_button)
+            else:
+                action = self.local_tools_menu.addAction(text)
+                action.triggered.connect(signal.emit)
+        self.local_tools_button.setMenu(self.local_tools_menu)
+        toolbar.addWidget(self.local_tools_button)
         self.local_delete_button = QPushButton("删除选中")
         self.local_delete_button.setObjectName("DangerButton")
         self.local_delete_button.setEnabled(False)
@@ -2620,15 +2687,37 @@ class ChartLibraryPage(QWidget):
             "从谱面库索引移除选中的谱面（Ctrl / Shift 多选），不会删除磁盘文件"
         )
         self.local_delete_button.clicked.connect(self._request_delete_selected)
-        toolbar.addWidget(self.local_delete_button)
         layout.addLayout(toolbar)
 
-        filter_row = QHBoxLayout()
+        filter_row = QGridLayout()
         filter_row.setSpacing(metrics().space_8)
         self.local_search = QLineEdit()
         self.local_search.setPlaceholderText("搜索曲名、曲师、谱师、难度或 TUF 编号")
         self.local_search.setClearButtonEnabled(True)
         self.local_search.textChanged.connect(self._apply_local_filter)
+        search_row = QHBoxLayout()
+        search_row.addWidget(self.local_search, 1)
+        self.local_filters_button = QPushButton("筛选与排序")
+        self.local_filters_button.setObjectName("GhostButton")
+        self.local_filters_button.setCheckable(True)
+        self.local_filters_button.setChecked(True)
+        self.local_filters_button.setToolTip("展开或收起状态、分类、合集、难度及排序选项")
+        search_row.addWidget(self.local_filters_button)
+        layout.addLayout(search_row)
+        self.local_filters_area = QScrollArea()
+        self.local_filters_area.setWidgetResizable(True)
+        self.local_filters_area.setFrameShape(QFrame.Shape.NoFrame)
+        self.local_filters_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.local_filters_content = QWidget()
+        filters_layout = QVBoxLayout(self.local_filters_content)
+        filters_layout.setContentsMargins(0, 0, 0, 0)
+        filters_layout.setSpacing(4)
+        # 高度不足时滚动整个筛选区，不让父布局把多行控件压到彼此重叠。
+        filters_layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
+        self.local_filters_area.setWidget(self.local_filters_content)
+        self.local_filters_button.toggled.connect(self.local_filters_area.setVisible)
+        layout.addWidget(self.local_filters_area)
+        self._local_filters_compact: bool | None = None
         self.local_filter_combo = _choice_combo()
         self.local_filter_combo.addItems(["全部状态", "已下载", "未匹配", "已投稿"])
         self.local_filter_combo.currentIndexChanged.connect(self._apply_local_filter)
@@ -2640,61 +2729,80 @@ class ChartLibraryPage(QWidget):
             self._on_category_filter_changed
         )
         self.local_collection_combo = _choice_combo()
-        self.local_collection_combo.setMinimumWidth(150)
+        self.local_collection_combo.setMinimumWidth(0)
+        self.local_collection_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.local_collection_combo.setMinimumContentsLength(4)
         self.local_collection_combo.currentIndexChanged.connect(
             self._on_collection_filter_changed
         )
-        filter_row.addWidget(self.local_search, 1)
-        filter_row.addWidget(self.local_filter_combo)
-        filter_row.addWidget(self.local_category_combo)
-        filter_row.addWidget(self.local_collection_combo)
-        layout.addLayout(filter_row)
+        self._responsive_grids.append((filter_row, [self.local_filter_combo,
+            self.local_category_combo, self.local_collection_combo], 3, 3))
+        filters_layout.addLayout(filter_row)
 
         slider_row = QFrame()
+        self.local_sort_panel = slider_row
         slider_row.setObjectName("FilterPanel")
-        slider_layout = QHBoxLayout(slider_row)
-        slider_layout.setContentsMargins(14, 10, 14, 10)
+        slider_layout = QGridLayout(slider_row)
+        slider_layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
+        slider_layout.setContentsMargins(14, 4, 14, 4)
         slider_layout.setSpacing(10)
         self.local_difficulty_slider = DifficultyRangeSlider()
-        self.local_difficulty_slider.setMinimumWidth(300)
+        self.local_difficulty_slider.setMinimumWidth(180)
         self.local_difficulty_slider.rangeChanged.connect(lambda *_: self._apply_local_filter())
-        slider_layout.addWidget(self.local_difficulty_slider, 1)
+        slider_layout.addWidget(self.local_difficulty_slider, 0, 0)
 
         self.local_sort_combo = _choice_combo()
         self.local_sort_combo.addItem("最近更新", "recent")
         self.local_sort_combo.addItem("名称排序", "name")
         self.local_sort_combo.addItem("难度排序", "difficulty")
         self.local_sort_combo.currentIndexChanged.connect(self._apply_local_filter)
-        slider_layout.addWidget(self.local_sort_combo)
 
         self.local_order_button = QPushButton("↓ 降序")
         self.local_order_button.setObjectName("GhostButton")
-        self.local_order_button.setFixedWidth(88)
+        self.local_order_button.setMinimumWidth(88)
         self.local_order_button.clicked.connect(self._toggle_local_order)
-        slider_layout.addWidget(self.local_order_button)
 
         self.local_random_button = QPushButton("随机抽谱")
         self.local_random_button.setObjectName("GhostButton")
         self.local_random_button.clicked.connect(self._pick_random)
-        slider_layout.addWidget(self.local_random_button)
 
         self.queue_button = QPushButton("待投稿队列")
         self.queue_button.setObjectName("GhostButton")
         self.queue_button.clicked.connect(lambda: self.queueRequested.emit())
-        slider_layout.addWidget(self.queue_button)
 
         reset_local = QPushButton("重置筛选")
         reset_local.setObjectName("GhostButton")
         reset_local.clicked.connect(self._reset_local_filters)
-        slider_layout.addWidget(reset_local)
-        layout.addWidget(slider_row)
+        self._responsive_grids.append((slider_layout, [self.local_difficulty_slider,
+            self.local_sort_combo, self.local_order_button, self.local_random_button,
+            self.queue_button, reset_local], 6, 3))
+        self._local_filter_controls = [self.local_filter_combo, self.local_category_combo,
+            self.local_collection_combo, self.local_sort_combo, self.local_order_button,
+            self.local_random_button, self.queue_button, reset_local]
+        filters_layout.addWidget(slider_row)
+        # 筛选收起后，常用次要操作仍可直接从具名工具菜单执行。
+        self.local_tools_menu.addSeparator()
+        for text, button in (("随机抽谱", self.local_random_button),
+                             ("待投稿队列", self.queue_button),
+                             ("重置筛选", reset_local)):
+            self.local_tools_menu.addAction(text, button.click)
 
-        self.local_status = QLabel("下载或导入的谱面会出现在这里，双击卡片查看详情")
+        self.local_status = QLabel("下载或导入的谱面会出现在这里，Enter 或双击查看详情；Ctrl / Shift 多选")
         self.local_status.setObjectName("Faint")
+        self.local_status.setWordWrap(True)
         layout.addWidget(self.local_status)
 
         self.local_model = ChartListModel(self)
         self.local_list = self._make_list(self.local_model)
+        current_actions = self._current_actions(self.local_list)
+        current_actions.addWidget(self.local_delete_button)
+        layout.addLayout(current_actions)
+        self.local_remove_action = QAction("从谱面库移除选中", self.local_list)
+        self.local_remove_action.setEnabled(False)
+        self.local_remove_action.triggered.connect(self._request_delete_selected)
+        self.local_list.addAction(self.local_remove_action)
         # 本地谱面支持 Ctrl / Shift 多选，用于批量从索引移除。
         self.local_list.setSelectionMode(
             QAbstractItemView.SelectionMode.ExtendedSelection
@@ -2720,10 +2828,85 @@ class ChartLibraryPage(QWidget):
         view.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         view.setSpacing(0)
-        view.doubleClicked.connect(
+        view.activated.connect(
             lambda index: self._emit_detail(index.data(ChartListModel.ItemRole))
         )
+        view.setAccessibleName("谱面列表，按 Enter 查看详情，菜单键打开谱面操作")
+        detail = QAction("查看详情", view)
+        detail.triggered.connect(lambda: self._emit_detail(
+            view.currentIndex().data(ChartListModel.ItemRole)))
+        download = QAction("下载谱面…", view)
+        download.triggered.connect(lambda: self._on_download(
+            view.currentIndex().data(ChartListModel.ItemRole)))
+        view.addActions([detail, download])
+        view.setContextMenuPolicy(Qt.ContextMenuPolicy.ActionsContextMenu)
+        def update_actions(*_: Any) -> None:
+            item = view.currentIndex().data(ChartListModel.ItemRole)
+            detail.setEnabled(isinstance(item, ChartItem))
+            download.setEnabled(isinstance(item, ChartItem) and bool(item.tuf_id)
+                                and (item.source == "local" or not item.downloaded))
+            download.setText("重新下载谱面…" if isinstance(item, ChartItem)
+                             and item.source == "local" else "下载谱面…")
+        view.selectionModel().currentChanged.connect(update_actions)
+        model.modelReset.connect(update_actions)
+        model.dataChanged.connect(update_actions)
+        update_actions()
         return view
+
+    def _current_actions(self, view: QListView) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.addWidget(QLabel("当前谱面"))
+        for action in view.actions():
+            button = QPushButton(action.text())
+            button.setObjectName("GhostButton")
+            button.setEnabled(action.isEnabled())
+            button.clicked.connect(action.trigger)
+            action.changed.connect(lambda a=action, b=button: (
+                b.setEnabled(a.isEnabled()), b.setText(a.text())))
+            row.addWidget(button)
+        row.addStretch(1)
+        return row
+
+    def _reflow_controls(self) -> None:
+        if hasattr(self, "online_delegate"):
+            for delegate in (self.online_delegate, self.local_delegate):
+                delegate.set_actions_visible(self.width() >= 900)
+            self.online_list.viewport().update()
+            self.local_list.viewport().update()
+        for grid, controls, wide_columns, compact_columns in self._responsive_grids:
+            columns = compact_columns if self.width() < 900 else wide_columns
+            for widget in controls:
+                grid.removeWidget(widget)
+            for index, widget in enumerate(controls):
+                grid.addWidget(widget, index // columns, index % columns)
+            for column in range(wide_columns):
+                grid.setColumnStretch(column, 1 if column < columns else 0)
+        self._reflow_local_filters()
+
+    def _reflow_local_filters(self) -> None:
+        if not hasattr(self, "local_filters_area"):
+            return
+        compact = self.height() < 650
+        if compact != self._local_filters_compact:
+            self._local_filters_compact = compact
+            self.local_filters_button.setChecked(not compact)
+            self.local_filters_area.setVisible(not compact)
+        # 状态说明在短窗口中移至列表提示，保留搜索和当前项操作的可见空间。
+        self.local_status.setVisible(not compact)
+        self.local_list.setToolTip(self.local_status.text())
+        for control in self._local_filter_controls:
+            control.ensurePolished()
+            control.setMinimumHeight(0)
+            control.setMinimumHeight(control.minimumSizeHint().height())
+        self.local_filters_content.layout().invalidate()
+        self.local_filters_content.layout().activate()
+        natural_height = self.local_filters_content.minimumSizeHint().height()
+        height_limit = max(80, min(160, self.height() - 400)) if compact else natural_height
+        self.local_filters_area.setFixedHeight(min(natural_height, height_limit))
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._reflow_controls()
 
     def _on_thumbnail_ready(self, tuf_id: int) -> None:
         """缩略图到货后只刷新对应编号的在线行，不整表重绘。"""
@@ -2796,6 +2979,7 @@ class ChartLibraryPage(QWidget):
         count = len(self.selected_local_keys())
         button.setEnabled(bool(count))
         button.setText(f"删除选中 ({count})" if count else "删除选中")
+        self.local_remove_action.setEnabled(bool(count))
 
     def _request_delete_selected(self) -> None:
         keys = self.selected_local_keys()

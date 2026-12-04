@@ -16,6 +16,7 @@ from PySide6.QtWidgets import QApplication, QStyleOptionViewItem
 from adofai_publisher.models import LevelInfo
 from adofai_publisher.ui import chart_library
 from adofai_publisher.ui.chart_library import ChartCardDelegate, ChartItem, ChartListModel
+from adofai_publisher.ui.theme import role_font, set_text_scale, text_scale
 
 
 # DPR 验证物理像素缩放，另改绘图设备逻辑 DPI，避免只测默认屏幕的字体度量。
@@ -111,6 +112,12 @@ def app():
 def isolated_home(monkeypatch, tmp_path):
     monkeypatch.setenv("ADOFAI_TUF_HOME", str(tmp_path))
     monkeypatch.setenv("ADOFAI_NO_AUTOLOGIN", "1")
+    previous_scale = text_scale()
+    set_text_scale(100)
+    try:
+        yield
+    finally:
+        set_text_scale(previous_scale)
 
 
 def _paint_badge(app, monkeypatch, item, compact, dpr, dpi, icon=None):
@@ -126,8 +133,9 @@ def _paint_badge(app, monkeypatch, item, compact, dpr, dpi, icon=None):
     model = ChartListModel()
     model.set_items([item])
     option = QStyleOptionViewItem()
-    option.rect = QRect(0, 0, 600, 92 if compact else 116)
-    assert delegate.sizeHint(option, model.index(0, 0)).height() == option.rect.height()
+    option.rect = QRect(0, 0, 600, 0)
+    # 与 QListView 分配行空间的方式一致，跟随当前字体角色所需的真实行高。
+    option.rect.setHeight(delegate.sizeHint(option, model.index(0, 0)).height())
     card = option.rect.adjusted(6, 4, -6, -4)
     size = 40 if compact else 46
     badge = QRect(card.left() + 14, card.top() + (card.height() - size) // 2, size, size)
@@ -208,8 +216,7 @@ def test_short_difficulty_keeps_text_and_only_shrinks_if_needed(
     painter, image = _paint_badge(app, monkeypatch, item, compact, dpr, dpi)
     draw = _assert_fitted_text(painter, image)
     assert draw.text == expected
-    original = QFont("Microsoft YaHei UI", 11 if compact else 12)
-    original.setBold(True)
+    original = role_font("card_title", True)
     metrics = QFontMetrics(original, image)
     if (
         metrics.horizontalAdvance(expected) <= painter.badge.width() - 6

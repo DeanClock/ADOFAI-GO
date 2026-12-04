@@ -6,20 +6,37 @@ from typing import Any
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QFrame,
+    QBoxLayout,
     QGridLayout,
     QHBoxLayout,
     QLabel,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
 from .chart_library import ChartItem
+from .appearance import BackgroundWidget
 from .theme import metrics
 from .widgets import Card
+
+
+class _HomeHeroBackground(BackgroundWidget):
+    """首页欢迎区只显示可选背景图，避免未配置图片时形成额外色块。"""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent, scope="home")
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
+
+    def paintEvent(self, event: Any) -> None:
+        if self._image.isNull() or not self._strength:
+            return
+        super().paintEvent(event)
 
 
 def _greeting() -> str:
@@ -32,6 +49,8 @@ def _greeting() -> str:
 
 
 class HomePage(QWidget):
+    resumeDraftRequested = Signal()
+    newDraftRequested = Signal()
     queueRequested = Signal()
     analyzeRequested = Signal()
     browseTufRequested = Signal()
@@ -66,26 +85,48 @@ class HomePage(QWidget):
         layout.setContentsMargins(2, 4, 2, 12)
         layout.setSpacing(14)
 
-        hero = QHBoxLayout()
+        self.hero = _HomeHeroBackground()
+        hero_backdrop = QVBoxLayout(self.hero)
+        hero_backdrop.setContentsMargins(20, 20, 20, 20)
+        self.hero_surface = QFrame()
+        self.hero_surface.setObjectName("Card")
+        hero_backdrop.addWidget(self.hero_surface)
+        hero = QVBoxLayout(self.hero_surface)
+        hero.setContentsMargins(18, 16, 18, 16)
         hero_text = QVBoxLayout()
         hero_text.setSpacing(3)
         greeting = QLabel(_greeting())
         greeting.setObjectName("HomeGreeting")
         subtitle = QLabel("ADOFAI GO · 找谱、整理、投稿，一个地方搞定。")
         subtitle.setObjectName("HomeSubtitle")
+        subtitle.setWordWrap(True)
+        greeting.setWordWrap(True)
         hero_text.addWidget(greeting)
         hero_text.addWidget(subtitle)
-        hero.addLayout(hero_text, 1)
+        hero.addLayout(hero_text)
+        hero_actions = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self._hero_actions = hero_actions
+        self.resume_draft_button = QPushButton("继续当前投稿")
+        self.resume_draft_button.setObjectName("PrimaryButton")
+        self.resume_draft_button.clicked.connect(self.resumeDraftRequested.emit)
+        self.new_draft_button = QPushButton("新建投稿")
+        self.new_draft_button.clicked.connect(self.newDraftRequested.emit)
+        hero_actions.addWidget(self.resume_draft_button)
+        hero_actions.addWidget(self.new_draft_button)
+        hero_actions.addStretch(1)
+        hero.addLayout(hero_actions)
         self.pending_chip = QLabel("待投稿 0 张")
         self.pending_chip.setObjectName("ChipWarn")
-        hero.addWidget(self.pending_chip, 0, Qt.AlignmentFlag.AlignVCenter)
-        layout.addLayout(hero)
+        hero_actions.addWidget(self.pending_chip)
+        layout.addWidget(self.hero)
+        self.set_has_draft(False)
 
         self.guide_card = Card(
             "快速上手ADOFAI GO基础功能",
             "先走最短流程：录制 → 工作台 → 文案与发布。其他功能以后再用也不迟。",
         )
-        guide_steps = QHBoxLayout()
+        guide_steps = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self._guide_steps = guide_steps
         guide_steps.setSpacing(8)
         guide_steps.addWidget(
             self._guide_step(
@@ -99,7 +140,7 @@ class HomePage(QWidget):
             self._guide_step(
                 "02",
                 "工作台",
-                "先在「01 工作台」第 1 步选双投或仅 B 站，再拖视频、绑定谱面、填判定。",
+                "先在「01 工作台」顶部选择双投或仅 B 站，再拖视频、绑定谱面、填判定。",
             ),
             1,
         )
@@ -107,7 +148,7 @@ class HomePage(QWidget):
             self._guide_step(
                 "03",
                 "文案与发布",
-                "在「01 工作台」第 4 步填写文案并直接发布，也可先去「02 文案预览」核对。",
+                "在「01 工作台」第三阶段填写文案并直接发布，也可先去「02 文案预览」核对。",
             ),
             1,
         )
@@ -121,7 +162,8 @@ class HomePage(QWidget):
         guide_note.setWordWrap(True)
         self.guide_card.body.addWidget(guide_note)
 
-        guide_actions = QHBoxLayout()
+        guide_actions = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self._guide_actions = guide_actions
         guide_actions.setSpacing(8)
         self.guide_workspace_button = QPushButton("去工作台")
         self.guide_workspace_button.setObjectName("PrimaryButton")
@@ -153,9 +195,15 @@ class HomePage(QWidget):
         guide_actions.addWidget(self.guide_obs_settings_button)
         guide_actions.addStretch(1)
         self.guide_card.body.addLayout(guide_actions)
-        layout.addWidget(self.guide_card)
+        self.guide_toggle = QPushButton("展开完整上手指南")
+        self.guide_toggle.setObjectName("GhostButton")
+        self.guide_toggle.setCheckable(True)
+        self.guide_toggle.toggled.connect(self._toggle_guide)
+        self.guide_card.hide()
 
-        stats = QHBoxLayout()
+        stats = QGridLayout()
+        self._stats_layout = stats
+        self._stat_frames: list[QFrame] = []
         stats.setSpacing(10)
         self.stat_values: dict[str, QLabel] = {}
         self.stat_hints: dict[str, QLabel] = {}
@@ -167,25 +215,35 @@ class HomePage(QWidget):
         ):
             frame = QFrame()
             frame.setObjectName("StatCard")
-            box = QVBoxLayout(frame)
-            box.setContentsMargins(16, 13, 16, 13)
-            box.setSpacing(1)
+            frame.setMinimumHeight(54)
+            frame.setSizePolicy(
+                QSizePolicy.Policy.Expanding,
+                QSizePolicy.Policy.Fixed,
+            )
+            box = QHBoxLayout(frame)
+            box.setContentsMargins(14, 10, 14, 10)
+            box.setSpacing(6)
             value = QLabel("0")
             value.setObjectName("StatValue")
             label = QLabel(title)
             label.setObjectName("StatLabel")
             hint_label = QLabel(hint)
             hint_label.setObjectName("StatHint")
-            box.addWidget(value)
             box.addWidget(label)
-            box.addWidget(hint_label)
+            box.addStretch(1)
+            box.addWidget(value)
+            hint_label.hide()
+            frame.setToolTip(hint)
             self.stat_values[key] = value
             self.stat_hints[key] = hint_label
-            stats.addWidget(frame, 1)
+            self._stat_frames.append(frame)
+            stats.addWidget(frame, 0, len(self._stat_frames) - 1)
         layout.addLayout(stats)
 
-        tools = Card("快捷工具", "不用来回翻侧边栏，常用入口都在这里。")
+        tools = Card("快捷工具", "投稿、谱面与游戏的常用入口。")
         tool_grid = QGridLayout()
+        self._tool_grid = tool_grid
+        self._tool_groups: list[QWidget] = []
         tool_grid.setHorizontalSpacing(8)
         tool_grid.setVerticalSpacing(8)
         self.queue_tool = self._tool_button("待投稿队列", "查看已匹配但还没投稿的谱面")
@@ -217,17 +275,39 @@ class HomePage(QWidget):
         buttons[5].clicked.connect(lambda: self.organizeRequested.emit())
         buttons[6].clicked.connect(lambda: self.ummRequested.emit())
         buttons[8].clicked.connect(lambda: self.openDirRequested.emit())
-        for index, button in enumerate(buttons):
-            tool_grid.addWidget(button, index // 3, index % 3)
+        for index, (title, indexes) in enumerate((
+            ("投稿", (0,)), ("谱面", (2, 3)), ("游戏", (7, 6)),
+        )):
+            group = QWidget()
+            group_layout = QVBoxLayout(group)
+            group_layout.setContentsMargins(0, 0, 0, 0)
+            label = QLabel(title)
+            label.setObjectName("Muted")
+            group_layout.addWidget(label)
+            for button_index in indexes:
+                group_layout.addWidget(buttons[button_index])
+            group_layout.addStretch(1)
+            self._tool_groups.append(group)
+            tool_grid.addWidget(group, 0, index)
         for col in range(3):
             tool_grid.setColumnStretch(col, 1)
         tools.body.addLayout(tool_grid)
-        layout.addWidget(tools)
+        self.more_tools_button = QPushButton("更多工具")
+        self.more_tools_button.setObjectName("GhostButton")
+        more_tools = QMenu(self.more_tools_button)
+        for index in (1, 4, 5, 8):
+            button = buttons[index]
+            button.hide()
+            button.setParent(self)
+            more_tools.addAction(button.text(), button.click)
+        self.more_tools_button.setMenu(more_tools)
+        tools.body.addWidget(self.more_tools_button, 0, Qt.AlignmentFlag.AlignLeft)
 
-        recent = QHBoxLayout()
+        recent = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self._recent_layout = recent
         recent.setSpacing(12)
 
-        records_card = Card("最近投稿", "双击载入到工作台。")
+        records_card = Card("最近投稿", "按 Enter 或双击载入到工作台。")
         self.recent_records = QListWidget()
         self.recent_records.setObjectName("HomeList")
         self.recent_records.setMinimumHeight(210)
@@ -236,11 +316,11 @@ class HomePage(QWidget):
         )
         self.recent_records.setWordWrap(True)
         self.recent_records.setTextElideMode(Qt.TextElideMode.ElideRight)
-        self.recent_records.itemDoubleClicked.connect(self._open_record)
+        self.recent_records.itemActivated.connect(self._open_record)
         records_card.body.addWidget(self.recent_records, 1)
         recent.addWidget(records_card, 1)
 
-        charts_card = Card("最近谱面", "双击查看详情。")
+        charts_card = Card("最近谱面", "按 Enter 或双击查看详情。")
         self.recent_charts = QListWidget()
         self.recent_charts.setObjectName("HomeList")
         self.recent_charts.setMinimumHeight(210)
@@ -249,12 +329,54 @@ class HomePage(QWidget):
         )
         self.recent_charts.setWordWrap(True)
         self.recent_charts.setTextElideMode(Qt.TextElideMode.ElideRight)
-        self.recent_charts.itemDoubleClicked.connect(self._open_chart)
+        self.recent_charts.itemActivated.connect(self._open_chart)
         charts_card.body.addWidget(self.recent_charts, 1)
         recent.addWidget(charts_card, 1)
 
         layout.addLayout(recent)
+        layout.addWidget(tools)
+        layout.addWidget(self.guide_toggle, 0, Qt.AlignmentFlag.AlignLeft)
+        layout.addWidget(self.guide_card)
         layout.addStretch(1)
+
+    def set_has_draft(self, has_draft: bool) -> None:
+        self.resume_draft_button.setEnabled(bool(has_draft))
+        self.resume_draft_button.setToolTip(
+            "回到工作台继续当前草稿" if has_draft else "当前没有未完成的投稿，点击新建投稿开始"
+        )
+        self.new_draft_button.setObjectName("" if has_draft else "PrimaryButton")
+        self.new_draft_button.style().unpolish(self.new_draft_button)
+        self.new_draft_button.style().polish(self.new_draft_button)
+
+    def set_appearance(self, settings: Any) -> None:
+        self.hero.set_appearance(settings)
+
+    def _toggle_guide(self, expanded: bool) -> None:
+        self.guide_card.setVisible(expanded)
+        self.guide_toggle.setText("收起完整上手指南" if expanded else "展开完整上手指南")
+
+    def resizeEvent(self, event: Any) -> None:
+        super().resizeEvent(event)
+        direction = (QBoxLayout.Direction.TopToBottom if self.width() < 900
+                     else QBoxLayout.Direction.LeftToRight)
+        self._recent_layout.setDirection(direction)
+        self._guide_steps.setDirection(direction)
+        self._guide_actions.setDirection(direction)
+        self._hero_actions.setDirection(direction)
+        columns = 2 if self.width() < 900 else 4
+        for frame in self._stat_frames:
+            self._stats_layout.removeWidget(frame)
+        for index, frame in enumerate(self._stat_frames):
+            self._stats_layout.addWidget(frame, index // columns, index % columns)
+        for column in range(4):
+            self._stats_layout.setColumnStretch(column, 1 if column < columns else 0)
+        tool_columns = 1 if self.width() < 900 else 3
+        for group in self._tool_groups:
+            self._tool_grid.removeWidget(group)
+        for index, group in enumerate(self._tool_groups):
+            self._tool_grid.addWidget(group, index // tool_columns, index % tool_columns)
+        for column in range(3):
+            self._tool_grid.setColumnStretch(column, 1 if column < tool_columns else 0)
 
     def _tool_button(self, text: str, tip: str) -> QPushButton:
         button = QPushButton(text)

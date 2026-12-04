@@ -2,11 +2,12 @@ from __future__ import annotations
 
 from copy import deepcopy
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-from PySide6.QtCore import Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication, QPixmap
+from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QFontMetrics, QGuiApplication, QImage, QPixmap
 from PySide6.QtWidgets import (
+    QBoxLayout,
     QButtonGroup,
     QCheckBox,
     QDialog,
@@ -78,7 +79,8 @@ from .widgets import (
     hline,
 )
 
-WORKSPACE_STEPS = 5
+WORKSPACE_STAGES = ("video", "performance", "publish")
+WORKSPACE_STEPS = len(WORKSPACE_STAGES)
 
 CREATIVE_DECLARATIONS = [
     "内容无需标注",
@@ -88,6 +90,102 @@ CREATIVE_DECLARATIONS = [
     "个人观点，仅供参考",
     "内容为转载",
 ]
+
+
+class _CenteredFlowLayout(FlowLayout):
+    """自动换行时让每一行控件围绕可用区域中心线排列。"""
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        h_spacing: int = 10,
+        v_spacing: int = 8,
+        *,
+        center_widget: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent, h_spacing=h_spacing, v_spacing=v_spacing)
+        self._center_widget = center_widget
+        if center_widget is not None:
+            center_widget.installEventFilter(self)
+
+    def set_center_widget(self, widget: QWidget | None) -> None:
+        """让每行相对指定内容区的中心线对齐，而非只看布局自身宽度。"""
+        if self._center_widget is widget:
+            return
+        if self._center_widget is not None:
+            self._center_widget.removeEventFilter(self)
+        self._center_widget = widget
+        if widget is not None:
+            widget.installEventFilter(self)
+        self.invalidate()
+        self.activate()
+
+    def eventFilter(self, watched, event) -> bool:
+        if (
+            watched is self._center_widget
+            and event.type() in (QEvent.Type.Move, QEvent.Type.Resize)
+        ):
+            self.invalidate()
+            self.activate()
+        return super().eventFilter(watched, event)
+
+    def _center_x(self, area: QRect, line_width: int) -> int:
+        center = area.x() + area.width() / 2
+        if self._center_widget is not None:
+            parent = self.parentWidget()
+            if parent is not None:
+                global_center = self._center_widget.mapToGlobal(
+                    QPoint(self._center_widget.width() // 2, 0)
+                )
+                center = parent.mapFromGlobal(global_center).x()
+        left = area.x()
+        right = area.right() - line_width + 1
+        return max(left, min(int(round(center - line_width / 2)), right))
+
+    def _do_layout(self, rect, test_only: bool) -> int:
+        margins = self.contentsMargins()
+        area = rect.adjusted(
+            margins.left(),
+            margins.top(),
+            -margins.right(),
+            -margins.bottom(),
+        )
+        lines = []
+        current = []
+        current_width = 0
+        current_height = 0
+        for item in self._items:
+            hint = item.sizeHint()
+            candidate_width = (
+                hint.width()
+                if not current
+                else current_width + self._h_spacing + hint.width()
+            )
+            if current and candidate_width > area.width() + 1:
+                lines.append((current, current_width, current_height))
+                current = []
+                current_width = 0
+                current_height = 0
+            if current:
+                current_width += self._h_spacing
+            current.append(item)
+            current_width += hint.width()
+            current_height = max(current_height, hint.height())
+        if current:
+            lines.append((current, current_width, current_height))
+
+        y = area.y()
+        for line_index, (items, line_width, line_height) in enumerate(lines):
+            if line_index:
+                y += self._v_spacing
+            x = self._center_x(area, line_width)
+            for item in items:
+                hint = item.sizeHint()
+                if not test_only:
+                    item.setGeometry(QRect(QPoint(x, y), hint))
+                x += hint.width() + self._h_spacing
+            y += line_height
+        return y - rect.y() + margins.bottom()
 
 
 def _scroll_container(inner: QWidget) -> QScrollArea:
@@ -110,6 +208,7 @@ def _clear_layout(layout) -> None:
         item = layout.takeAt(0)
         widget = item.widget()
         if widget is not None:
+            widget.hide()
             widget.deleteLater()
             continue
         child = item.layout()
@@ -149,8 +248,14 @@ class WorkspacePage(QWidget):
         self._auto_copy = False
         self._filling_copy = False
         self._snippet_buttons: list[QPushButton] = []
+        self._last_copy_editor = None
+        self._copy_selections = {}
+        self._responsive_rows: list[QBoxLayout] = []
+        self._publish_view = "edit"
 
         root = QVBoxLayout(self)
+        self._root_layout = root
+        self._scrolling_stage_header = False
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
         # 步骤条独占一条「眉页」：带自己的表面色与底部 1px 分割线，
@@ -158,10 +263,10 @@ class WorkspacePage(QWidget):
         self.step_header = QFrame()
         self.step_header.setObjectName("StepHeader")
         header_layout = QVBoxLayout(self.step_header)
-        header_layout.setContentsMargins(28, 8, 28, 8)
+        header_layout.setContentsMargins(28, 4, 28, 4)
         header_layout.setSpacing(0)
         self.step_bar = StepBar(
-            ["发布方式", "选片", "谱面 & 数据", "文案", "检查与发布"]
+            ["视频与封面", "谱面与成绩", "文案与发布"]
         )
         self.step_bar.stepClicked.connect(self.go_step)
         header_layout.addWidget(self.step_bar)
@@ -170,12 +275,11 @@ class WorkspacePage(QWidget):
         self.stack_inner = QWidget()
         self.stack_inner.setObjectName("WorkspaceBody")
         self.stack_layout = QVBoxLayout(self.stack_inner)
-        self.stack_layout.setContentsMargins(28, 12, 28, 8)
-        self.stack_layout.setSpacing(14)
+        self.stack_layout.setContentsMargins(28, 8, 28, 4)
+        self.stack_layout.setSpacing(12)
         self.stack_scroll = QScrollArea()
         self.stack_scroll.setObjectName("WorkspaceScroll")
-        # 常用词条按钮是 NoFocus；若滚动区可点击聚焦，点词条时焦点会被抢到滚动区，
-        # 插入时就判断不到当前正在编辑的输入框。
+        # 滚动容器不加入键盘焦点链；输入框与词条按钮沿正常焦点顺序操作。
         self.stack_scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.stack_scroll.setWidgetResizable(True)
         self.stack_scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -188,92 +292,145 @@ class WorkspacePage(QWidget):
         self._build_step_three()
         self._build_step_four()
         self._build_step_five()
+        self._assemble_stages(root)
         self.set_publish_mode(self._publish_mode(), persist=False)
 
         bottom = QWidget()
-        bottom_layout = QHBoxLayout(bottom)
-        bottom_layout.setContentsMargins(28, 8, 28, 18)
-        bottom_layout.addStretch(1)
+        bottom_layout = QVBoxLayout(bottom)
+        bottom_layout.setContentsMargins(28, 4, 28, 0)
+        bottom_layout.setSpacing(2)
+        self.publish_check_summary = _label("", "StatusText")
+        self.publish_check_summary.setWordWrap(True)
+        bottom_layout.addWidget(self.publish_check_summary)
+        actions = QHBoxLayout()
+        actions.setContentsMargins(0, 0, 0, 0)
+        actions.setSpacing(8)
         self.back_button = QPushButton("上一步")
         self.back_button.clicked.connect(self.previous_step)
         self.next_button = QPushButton("下一步")
-        self.next_button.setObjectName("PrimaryButton")
         self.next_button.clicked.connect(self.next_step)
-        bottom_layout.addWidget(self.back_button)
-        bottom_layout.addWidget(self.next_button)
+        self.publish_jump_button = QPushButton("前往执行发布")
+        self.publish_jump_button.setObjectName("PrimaryButton")
+        self.publish_jump_button.clicked.connect(lambda _checked=False: self.open_publish_step())
+        nav_alignment = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom
+        actions.addWidget(self.back_button, 0, nav_alignment)
+        actions.addWidget(self.next_button, 0, nav_alignment)
+        actions.addWidget(self.publish_jump_button, 0, Qt.AlignmentFlag.AlignLeft)
+        actions.addStretch(1)
+        bottom_layout.addLayout(actions)
         root.addWidget(bottom)
         self._show_step(0)
+        self.set_navigation_button_geometry()
+
+    def set_navigation_button_geometry(self) -> None:
+        """以相同内边距和边框统一导航按钮；字号增大时等比例扩容以免裁切。"""
+        colors = palette(active_theme())
+        self.back_button.setObjectName("WorkspaceNavButton")
+        self.next_button.setObjectName("WorkspaceNavButton")
+        next_is_primary = self.current_step < WORKSPACE_STEPS - 1
+
+        def apply_style(button: QPushButton, *, primary: bool) -> None:
+            if primary:
+                background = colors["accent"]
+                foreground = colors["selection_text"]
+                border = colors["accent"]
+                hover = colors["accent_strong"]
+                pressed = colors["accent"]
+                pressed_foreground = colors["selection_text"]
+                weight = "700"
+            else:
+                background = colors["surface"]
+                foreground = colors["text"]
+                border = colors["border"]
+                hover = colors["surface"]
+                pressed = colors["accent_soft"]
+                pressed_foreground = colors["text"]
+                weight = "400"
+            button.setStyleSheet(
+                "QPushButton#WorkspaceNavButton {"
+                f"background: {background}; color: {foreground}; border: 1px solid {border}; "
+                f"border-radius: 8px; padding: 0px 8px; font-weight: {weight};"
+                "}"
+                "QPushButton#WorkspaceNavButton:hover {"
+                f"background: {hover}; border-color: {colors['accent']};"
+                "}"
+                "QPushButton#WorkspaceNavButton:pressed {"
+                f"background: {pressed}; color: {pressed_foreground}; border-color: {colors['accent']};"
+                "}"
+                "QPushButton#WorkspaceNavButton:disabled {"
+                f"background: {colors['surface']}; color: {colors['faint']}; border-color: {colors['border_soft']};"
+                "}"
+                "QPushButton#WorkspaceNavButton:focus {"
+                f"border: 1px solid {colors['accent']};"
+                "}"
+            )
+            button.style().unpolish(button)
+            button.style().polish(button)
+
+        apply_style(self.back_button, primary=False)
+        apply_style(self.next_button, primary=next_is_primary)
+
+        widths = []
+        heights = []
+        for button, primary in (
+            (self.back_button, False),
+            (self.next_button, next_is_primary),
+        ):
+            font = button.font()
+            font.setBold(primary)
+            metrics = QFontMetrics(font)
+            widths.append(metrics.horizontalAdvance(button.text()))
+            heights.append(metrics.height())
+
+        # 96×36 是 100% 字号时的紧凑基准。字号放大时只按实际标签需要
+        # 扩展共同外框，确保“独立预览”完整可读且两颗按钮始终等大。
+        width = max(96, max(widths, default=0) + 22)
+        height = max(36, max(heights, default=0) + 12)
+        for button in (self.back_button, self.next_button):
+            button.setFixedSize(width, height)
+            button.setSizePolicy(
+                QSizePolicy.Policy.Fixed,
+                QSizePolicy.Policy.Fixed,
+            )
 
     def _build_step_one(self) -> None:
+        # 发布方式属于整份草稿，始终留在阶段导航上方。
         self.step_one = QWidget()
-        layout = QVBoxLayout(self.step_one)
-        layout.setContentsMargins(0, 4, 0, 0)
-        layout.setSpacing(14)
-
-        columns = QHBoxLayout()
-        columns.setSpacing(14)
-
-        mode_card = Card(
-            "第一步 · 发布方式",
-            "先决定这次只发 B 站，还是 B 站与 TUF 双投；选择会立即保存。",
-        )
-        mode_row = QHBoxLayout()
+        layout = _CenteredFlowLayout(self.step_one, h_spacing=10, v_spacing=6)
+        self._publish_mode_layout = layout
+        layout.setContentsMargins(28, 8, 28, 4)
+        layout.addWidget(_label("发布方式", "Muted"))
         self.mode_group = QButtonGroup(self)
         self.mode_group.setExclusive(True)
         self.mode_dual_button = QPushButton("双投（B 站 + TUF）")
         self.mode_bili_button = QPushButton("仅 B 站")
-        for button, mode in (
-            (self.mode_dual_button, "dual"),
-            (self.mode_bili_button, "bili_only"),
-        ):
+        for button, mode in ((self.mode_dual_button, "dual"), (self.mode_bili_button, "bili_only")):
             button.setObjectName("SegmentButton")
             button.setCheckable(True)
-            button.clicked.connect(
-                lambda _=False, selected=mode: self._set_publish_mode(selected)
-            )
+            button.clicked.connect(lambda _=False, selected=mode: self._set_publish_mode(selected))
             self.mode_group.addButton(button)
-            mode_row.addWidget(button)
-        mode_row.addStretch(1)
-        mode_card.body.addLayout(mode_row)
-        for hint in (
-            "双投：绑定 TUF 谱面、填判定与体感难度，拿到 BV 号后自动提交记录。",
-            "仅 B 站：只上传视频，不校验判定与物量。",
-        ):
-            hint_label = _label(hint, "Muted")
-            hint_label.setWordWrap(True)
-            mode_card.body.addWidget(hint_label)
-        mode_card.body.addStretch(1)
-        columns.addWidget(mode_card, 3)
-
-        side_card = Card("接着做", "恢复上次没填完的草稿，或翻看以前的投稿。")
+            layout.addWidget(button)
         self.resume_draft_button = QPushButton("继续上次草稿")
-        self.resume_draft_button.setObjectName("GhostButton")
         self.resume_draft_button.clicked.connect(self.draftRestoreRequested)
-        side_card.body.addWidget(self.resume_draft_button)
+        layout.addWidget(self.resume_draft_button)
         self.recent_entries_button = QPushButton("最近投稿")
-        self.recent_entries_button.setObjectName("GhostButton")
         self.recent_entries_button.clicked.connect(self.historyRequested)
-        side_card.body.addWidget(self.recent_entries_button)
-        shortcut_tips = FlowLayout(h_spacing=8, v_spacing=8)
-        for text in ("Ctrl+N 新建", "Ctrl+J 提交", "Ctrl+0~6 切换页面"):
-            shortcut_tips.addWidget(chip(text))
-        side_card.body.addLayout(shortcut_tips)
-        side_card.body.addStretch(1)
-        columns.addWidget(side_card, 2)
-
-        layout.addLayout(columns)
-        self.stack_layout.addWidget(self.step_one)
+        layout.addWidget(self.recent_entries_button)
 
     def _build_step_two(self) -> None:
         self.step_two = QWidget()
+        self._publish_mode_layout.set_center_widget(self.step_two)
         layout = QVBoxLayout(self.step_two)
         layout.setContentsMargins(0, 4, 0, 0)
         layout.setSpacing(14)
-        media_row = QHBoxLayout()
+        media_row = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self._responsive_rows.append(media_row)
         media_row.setSpacing(14)
 
-        card = Card("第二步 · 选择通关视频", "视频只在本机读取，工具不会上传到任何第三方服务器。")
+        card = Card("选择通关视频", "视频只在本机读取，工具不会上传到任何第三方服务器。")
         self.drop_zone = DropZone()
+        self.drop_zone.title.setWordWrap(True)
+        self.drop_zone.hint.setWordWrap(True)
         # 右侧封面卡片放大预览后会更高：让投递区吸收多出来的高度，
         # 卡片标题与副标题仍贴顶，不会被拉开。
         self.drop_zone.setSizePolicy(
@@ -370,6 +527,8 @@ class WorkspacePage(QWidget):
         self.level_info = QFrame()
         self.level_info.setObjectName("PreviewShell")
         info_layout = QGridLayout(self.level_info)
+        self.level_info_layout = info_layout
+        self.level_labels = {}
         info_layout.setContentsMargins(14, 12, 14, 12)
         info_layout.setHorizontalSpacing(18)
         info_layout.setVerticalSpacing(8)
@@ -387,7 +546,9 @@ class WorkspacePage(QWidget):
         for index, (key, label_text) in enumerate(fields):
             row_index = index // 4
             col_index = (index % 4) * 2
-            info_layout.addWidget(_label(label_text, "Faint"), row_index, col_index)
+            label = _label(label_text, "Faint")
+            self.level_labels[key] = label
+            info_layout.addWidget(label, row_index, col_index)
             value = _label("-", "Value")
             value.setWordWrap(True)
             self.level_values[key] = value
@@ -398,10 +559,14 @@ class WorkspacePage(QWidget):
         layout.addWidget(search_card)
 
         judge_card = Card("判定数据", "照游戏结算页原样填写，精准度会按 TUF 权重实时计算。")
-        self.x_perfect_check = QCheckBox("X 完美（结算页有 -完美 / 完美+ 时勾上）")
+        self.x_perfect_check = QCheckBox("X 完美")
         self.x_perfect_check.toggled.connect(self._on_x_perfect_toggled)
         judge_card.body.addWidget(self.x_perfect_check)
-        judge_row = QHBoxLayout()
+        x_perfect_hint = _label("结算页有 -完美 / 完美+ 时勾上。", "Faint")
+        x_perfect_hint.setWordWrap(True)
+        judge_card.body.addWidget(x_perfect_hint)
+        judge_row = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self._responsive_rows.append(judge_row)
         judge_row.setSpacing(24)
         self.judgement_grid = JudgementGrid()
         self.judgement_grid.changed.connect(self._on_judgements_changed)
@@ -457,7 +622,7 @@ class WorkspacePage(QWidget):
         snippet_card = Card(
             "常用词条",
             "先点一下标题、简介或标签，再点词条，就会插入到该框的光标处；"
-            "有选区时替换选区。点「新增词条」可直接添加，编辑与删除在「06 设置 → 文案模板」。",
+            "有选区时替换选区。点「新增词条」可直接添加，编辑与删除在「设置 → 投稿与文案」。",
         )
         self.snippet_box = QVBoxLayout()
         self.snippet_box.setSpacing(8)
@@ -518,17 +683,20 @@ class WorkspacePage(QWidget):
         part_row.addStretch(1)
         copy_card.body.addLayout(part_row)
 
-        decl_row = QHBoxLayout()
+        decl_row = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self._responsive_rows.append(decl_row)
         decl_row.addWidget(_label("创作声明", "Muted"))
         self.declaration_combo = ChoiceCombo()
         self.declaration_combo.addItems(CREATIVE_DECLARATIONS)
         self.declaration_combo.currentTextChanged.connect(self.changed)
         decl_row.addWidget(self.declaration_combo)
         decl_hint = _label("B 站必填，默认「内容无需标注」", "Faint")
+        decl_hint.setWordWrap(True)
         decl_row.addWidget(decl_hint)
         decl_row.addStretch(1)
         copy_card.body.addLayout(decl_row)
-        layout.addWidget(copy_card)
+        # 第一屏优先给标题与简介；词条留在表单之后，减少开始编辑前的滚动。
+        layout.insertWidget(0, copy_card)
 
         preview_card = Card("文案预览", "改上面的标题、简介或标签，这里会跟着更新。")
         self.copy_preview = CopyPreview()
@@ -536,7 +704,7 @@ class WorkspacePage(QWidget):
             lambda _text: self._refresh_preview()
         )
         preview_card.body.addWidget(self.copy_preview)
-        layout.addWidget(preview_card)
+        self.preview_card = preview_card
         layout.addStretch(1)
         self.stack_layout.addWidget(self.step_four)
 
@@ -583,10 +751,7 @@ class WorkspacePage(QWidget):
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
             )
             row.addWidget(group_label)
-            grid = QGridLayout()
-            grid.setHorizontalSpacing(6)
-            grid.setVerticalSpacing(6)
-            grid.setColumnStretch(6, 1)
+            grid = FlowLayout(h_spacing=6, v_spacing=6)
             for index, item in enumerate(group_items):
                 button = QPushButton(item["text"])
                 button.setObjectName("SnippetCard")
@@ -595,7 +760,7 @@ class WorkspacePage(QWidget):
                     QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed
                 )
                 button.setCursor(Qt.CursorShape.PointingHandCursor)
-                button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
                 button.setCheckable(True)
                 button.setToolTip(f"插入「{item['text']}」到光标处")
                 button.clicked.connect(
@@ -603,7 +768,7 @@ class WorkspacePage(QWidget):
                         self._insert_copy_snippet(text, source)
                     )
                 )
-                grid.addWidget(button, index // 6, index % 6)
+                grid.addWidget(button)
                 self._snippet_buttons.append(button)
             row.addLayout(grid, 1)
             self.snippet_box.addLayout(row)
@@ -631,19 +796,22 @@ class WorkspacePage(QWidget):
     def _insert_copy_snippet(
         self, snippet: str, source: QPushButton | None = None
     ) -> bool:
-        if self.title_input.hasFocus():
-            self._insert_into_line_edit(self.title_input, snippet)
-            target_name = "标题"
-        elif self.tags_input.hasFocus():
-            self._insert_into_line_edit(self.tags_input, snippet)
-            target_name = "标签"
-        elif self.desc_input.hasFocus():
-            self._insert_into_plain_text(self.desc_input, snippet)
+        editor = next((widget for widget in (self.title_input, self.tags_input, self.desc_input)
+                       if widget.hasFocus()), self._last_copy_editor)
+        if editor is not None and not editor.hasFocus():
+            self._restore_copy_selection(editor)
+        if editor in (self.title_input, self.tags_input):
+            self._insert_into_line_edit(editor, snippet)
+            target_name = "标题" if editor is self.title_input else "标签"
+        elif editor is self.desc_input:
+            self._insert_into_plain_text(editor, snippet)
             target_name = "简介"
         else:
             for button in self._snippet_buttons:
                 button.setChecked(False)
-            self.snippet_hint.setText("先点一下标题、简介或标签，再点词条")
+            self.snippet_hint.setText("先选择标题、简介或标签，再插入词条。")
+            self.title_input.setFocus(Qt.FocusReason.OtherFocusReason)
+            self.stack_scroll.ensureWidgetVisible(self.title_input)
             return False
         for button in self._snippet_buttons:
             button.setChecked(button is source)
@@ -682,94 +850,232 @@ class WorkspacePage(QWidget):
         widget.setTextCursor(new_cursor)
         widget.setFocus()
 
+    def _assemble_stages(self, root: QVBoxLayout) -> None:
+        root.insertWidget(0, self.step_one)
+        self.navigation_hint = _label("", "StatusText")
+        self.navigation_hint.setWordWrap(True)
+        self.navigation_hint.hide()
+        self.stack_layout.insertWidget(0, self.navigation_hint)
+        self.publish_stage = QWidget()
+        stage_layout = QVBoxLayout(self.publish_stage)
+        stage_layout.setContentsMargins(0, 0, 0, 0)
+        self.publish_view_buttons = QWidget()
+        switches = QHBoxLayout(self.publish_view_buttons)
+        switches.setContentsMargins(0, 0, 0, 0)
+        self.edit_view_button = QPushButton("编辑文案")
+        self.preview_view_button = QPushButton("查看预览")
+        self.publish_view_group = QButtonGroup(self)
+        for button, view in ((self.edit_view_button, "edit"), (self.preview_view_button, "preview")):
+            button.setCheckable(True)
+            button.setObjectName("SegmentButton")
+            self.publish_view_group.addButton(button)
+            button.clicked.connect(lambda _=False, value=view: self.set_publish_view(value))
+            switches.addWidget(button)
+        switches.addStretch(1)
+        stage_layout.addWidget(self.publish_view_buttons)
+        self.publish_columns = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self.publish_columns.setSpacing(14)
+        stage_layout.addLayout(self.publish_columns)
+        self.publish_review = QWidget()
+        review = QVBoxLayout(self.publish_review)
+        review.setContentsMargins(0, 0, 0, 0)
+        review.addWidget(self.preview_card)
+        review.addStretch(1)
+        self.publish_columns.addWidget(self.step_four, 3)
+        self.publish_columns.addWidget(self.publish_review, 2)
+        # 检查、执行与日志始终使用全宽，避免滚到执行区域时左栏留出大片空白。
+        stage_layout.addWidget(self.step_five)
+        self.stack_layout.addWidget(self.publish_stage)
+        for widget in (self.title_input, self.desc_input, self.tags_input):
+            widget.installEventFilter(self)
+        self._adapt_layout()
+
+    def _remember_copy_selection(self, editor) -> None:
+        if isinstance(editor, QLineEdit):
+            self._copy_selections[editor] = (editor.cursorPosition(), editor.selectionStart(), len(editor.selectedText()))
+        elif isinstance(editor, QPlainTextEdit):
+            cursor = editor.textCursor()
+            self._copy_selections[editor] = (cursor.position(), cursor.anchor())
+
+    def _restore_copy_selection(self, editor) -> None:
+        state = self._copy_selections.get(editor)
+        if state is None:
+            return
+        if isinstance(editor, QLineEdit):
+            position, start, length = state
+            if start >= 0 and length:
+                editor.setSelection(start, length)
+            else:
+                editor.setCursorPosition(position)
+        else:
+            position, anchor = state
+            cursor = editor.textCursor()
+            cursor.setPosition(anchor)
+            cursor.setPosition(position, cursor.MoveMode.KeepAnchor)
+            editor.setTextCursor(cursor)
+
+    def eventFilter(self, watched, event) -> bool:
+        if watched in (self.title_input, self.desc_input, self.tags_input):
+            if event.type() == QEvent.Type.FocusIn:
+                self._last_copy_editor = watched
+            elif event.type() == QEvent.Type.FocusOut:
+                self._remember_copy_selection(watched)
+        return super().eventFilter(watched, event)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if hasattr(self, "publish_columns"):
+            self._adapt_layout()
+
+    def _adapt_layout(self) -> None:
+        compact = self.stack_scroll.viewport().width() < 900
+        # 窄屏和矮窗口把导航并入正文，给大字号表单留下可滚动的工作区域。
+        scrolling_header = compact or self.height() < 600
+        if scrolling_header != self._scrolling_stage_header:
+            self._scrolling_stage_header = scrolling_header
+            for widget in (self.step_one, self.step_header):
+                self._root_layout.removeWidget(widget)
+                self.stack_layout.removeWidget(widget)
+            if scrolling_header:
+                self.stack_layout.insertWidget(0, self.step_one)
+                self.stack_layout.insertWidget(1, self.step_header)
+                self.step_one.layout().setContentsMargins(0, 8, 0, 4)
+                self.step_header.layout().setContentsMargins(0, 4, 0, 4)
+            else:
+                self._root_layout.insertWidget(0, self.step_one)
+                self._root_layout.insertWidget(1, self.step_header)
+                self.step_one.layout().setContentsMargins(28, 8, 28, 4)
+                self.step_header.layout().setContentsMargins(28, 4, 28, 4)
+            self.step_one.show()
+            self.step_header.show()
+        if hasattr(self, "level_info_layout"):
+            pairs = 1 if compact else 4
+            for index, key in enumerate(self.level_values):
+                self.level_info_layout.addWidget(self.level_labels[key], index // pairs, (index % pairs) * 2)
+                self.level_info_layout.addWidget(self.level_values[key], index // pairs, (index % pairs) * 2 + 1)
+        for row in self._responsive_rows:
+            row.setDirection(QBoxLayout.Direction.TopToBottom if compact else QBoxLayout.Direction.LeftToRight)
+        self.publish_columns.setDirection(QBoxLayout.Direction.TopToBottom if compact else QBoxLayout.Direction.LeftToRight)
+        self.publish_view_buttons.setVisible(compact)
+        self.step_four.setVisible(not compact or self._publish_view == "edit")
+        self.publish_review.setVisible(not compact or self._publish_view == "preview")
+        self.edit_view_button.setChecked(self._publish_view == "edit")
+        self.preview_view_button.setChecked(self._publish_view == "preview")
+
+    def set_publish_view(self, view: str) -> None:
+        if self._publish_view == "edit" and view == "preview" and self._last_copy_editor is not None:
+            self._remember_copy_selection(self._last_copy_editor)
+        self._publish_view = "preview" if view == "preview" else "edit"
+        self._refresh_check()
+        self._adapt_layout()
+        if self._publish_view == "edit" and self._last_copy_editor is not None:
+            self._restore_copy_selection(self._last_copy_editor)
+
+    @property
+    def current_stage(self) -> str:
+        return WORKSPACE_STAGES[self.current_step]
+
     def _show_step(self, index: int) -> None:
         self.current_step = max(0, min(index, WORKSPACE_STEPS - 1))
-        steps = [
-            self.step_one,
-            self.step_two,
-            self.step_three,
-            self.step_four,
-            self.step_five,
-        ]
-        for widget in steps:
-            widget.setVisible(widget is steps[self.current_step])
+        for position, widget in enumerate((self.step_two, self.step_three, self.publish_stage)):
+            widget.setVisible(position == self.current_step)
         self.step_bar.set_current(self.current_step)
-        self.next_button.setText(
-            "打开完整预览" if self.current_step == len(steps) - 1 else "下一步"
-        )
+        is_publish = self.current_step == 2
+        self.next_button.setText("独立预览" if is_publish else "下一步")
+        self.set_navigation_button_geometry()
+        self.publish_check_summary.setVisible(is_publish)
+        self.publish_jump_button.setVisible(is_publish)
         self.back_button.setEnabled(self.current_step > 0)
-        if self.current_step == 3:
-            self._refresh_preview()
-        if self.current_step == 4:
+        self.navigation_hint.hide()
+        if self.current_step == 2:
             self.publish_panel.set_publish_mode(self._publish_mode())
             self.publish_panel.set_draft(self._snapshot())
         self._refresh_check()
+        self._adapt_layout()
+        self.stack_scroll.verticalScrollBar().setValue(0)
+        if self._scrolling_stage_header:
+            QTimer.singleShot(0, self, self._scroll_stage_start)
+
+    def _scroll_stage_start(self) -> None:
+        if self._scrolling_stage_header:
+            widget = (self.step_two, self.step_three, self.publish_stage)[self.current_step]
+            self.stack_scroll.verticalScrollBar().setValue(widget.y())
+
+    def _show_missing(self, message: str, widget: QWidget, stage: int) -> None:
+        self._show_step(stage)
+        self.navigation_hint.setText(message)
+        set_tone(self.navigation_hint, "warn")
+        self.navigation_hint.show()
+        widget.setFocus(Qt.FocusReason.OtherFocusReason)
+        self.stack_scroll.ensureWidgetVisible(widget, 0, 12)
 
     def go_step(self, index: int) -> None:
         index = max(0, min(index, WORKSPACE_STEPS - 1))
-        mode_selected = (
-            self.mode_dual_button.isChecked() or self.mode_bili_button.isChecked()
-        )
-        if index > 0 and not mode_selected:
+        if index > 0 and not self.draft.video_path:
+            self._show_missing("先选择通关视频，再继续填写谱面与成绩。", self.drop_zone, 0)
             return
-        if index >= 3 and not self._level and self._publish_mode() != "bili_only":
+        if index == 2 and not self._level and self._publish_mode() != "bili_only":
+            self._show_missing("双投需要先绑定 TUF 谱面；也可以在顶部选择仅 B 站。", self.search_input, 1)
             return
         self._show_step(index)
 
     def next_step(self) -> None:
-        if self.current_step == 0:
-            self._show_step(1)
-            return
-        if self.current_step == 1:
-            if not self.draft.video_path:
-                QMessageBox.information(self, "还差一步", "先选择通关视频。")
-                return
-            self._show_step(2)
-            return
-        if self.current_step == 2:
-            if not self._level and self._publish_mode() != "bili_only":
-                QMessageBox.information(self, "还差一步", "先绑定 TUF 谱面。")
-                return
-            self._show_step(3)
-            return
-        if self.current_step == 3:
-            self._show_step(4)
+        if self.current_step < WORKSPACE_STEPS - 1:
+            self.go_step(self.current_step + 1)
             return
         self.sync_to_draft()
         self.previewRequested.emit()
 
     def previous_step(self) -> None:
-        if self.current_step == 0:
-            return
-        self._show_step(self.current_step - 1)
+        if self.current_step:
+            self._show_step(self.current_step - 1)
+
+    def open_stage(self, stage: str, focus: bool = True) -> bool:
+        if stage not in WORKSPACE_STAGES:
+            return False
+        self._show_step(WORKSPACE_STAGES.index(stage))
+        if stage == "publish":
+            self.set_publish_view("edit")
+            if focus:
+                self.title_input.setFocus(Qt.FocusReason.OtherFocusReason)
+            self.stack_scroll.verticalScrollBar().setValue(0)
+        return True
 
     def open_publish_step(self, focus: bool = True) -> None:
-        self._show_step(WORKSPACE_STEPS - 1)
+        self.open_stage("publish", focus=False)
         if focus:
-            QTimer.singleShot(0, self._focus_publish_panel)
+            QTimer.singleShot(0, self, self._focus_publish_panel)
 
     def open_step_argument(self, value: str) -> bool:
-        """开发验收直达某一步：``--page workspace --tab <步骤>``。
-
-        直接调用 ``_show_step`` 绕过 ``go_step`` 的发布方式、视频与谱面门禁；
-        界面上的步骤条和「下一步」仍走原有门禁。未知值返回 False 且不切步。
-        """
+        """旧的 1..5 入口仍定位发布方式、视频、谱面、文案和发布区域。"""
         text = "".join(str(value or "").split()).lower()
         aliases = {
-            "1": 0, "发布方式": 0, "发布": 0, "mode": 0, "publishmode": 0,
-            "2": 1, "选片": 1, "视频": 1, "video": 1, "pick": 1,
-            "3": 2, "谱面": 2, "谱面&数据": 2, "level": 2, "chart": 2, "data": 2,
-            "4": 3, "文案": 3, "copy": 3, "copywriting": 3,
-            "5": 4, "检查": 4, "检查与发布": 4, "发布检查": 4, "check": 4, "review": 4,
+            "1": "mode", "发布方式": "mode", "mode": "mode", "publishmode": "mode",
+            "2": "video", "选片": "video", "视频": "video", "video": "video", "pick": "video",
+            "3": "performance", "谱面": "performance", "谱面&数据": "performance", "level": "performance", "chart": "performance", "data": "performance", "performance": "performance",
+            "4": "copy", "文案": "copy", "copy": "copy", "copywriting": "copy",
+            "5": "review", "检查": "review", "检查与发布": "review", "发布检查": "review", "check": "review", "review": "review", "publish": "review", "发布": "review",
         }
-        index = aliases.get(text)
-        if index is None:
+        target = aliases.get(text)
+        if target is None:
             return False
-        self._show_step(index)
+        stage = "video" if target in ("mode", "video") else "performance" if target == "performance" else "publish"
+        self.open_stage(stage, focus=False)
+        if target == "mode":
+            self.mode_dual_button.setFocus()
+        elif target == "video":
+            self.stack_scroll.ensureWidgetVisible(self.drop_zone)
+        elif target == "copy":
+            self.set_publish_view("edit")
+            self.title_input.setFocus()
+            self.stack_scroll.ensureWidgetVisible(self.title_input)
+        elif target == "review":
+            self.set_publish_view("preview")
+            QTimer.singleShot(0, self, self._focus_publish_panel)
         return True
 
     def _focus_publish_panel(self) -> None:
-        self.stack_scroll.ensureWidgetVisible(self.publish_panel, 0, 12)
+        self.stack_scroll.ensureWidgetVisible(self.publish_panel.action_card, 0, 12)
         self.publish_panel.upload_button.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _on_video_selected(self, path: str) -> None:
@@ -924,25 +1230,22 @@ class WorkspacePage(QWidget):
     def _on_desc_changed(self) -> None:
         if not self._filling_copy:
             self._auto_copy = False
-        self._refresh_preview()
+        self._refresh_check()
         self.changed.emit()
 
     def _on_tags_changed(self) -> None:
         if not self._filling_copy:
             self._auto_copy = False
-        self._refresh_preview()
+        self._refresh_check()
         self.changed.emit()
 
     def _auto_fill_copy(self, notify: bool = True) -> None:
         if not self._level:
             if notify:
-                QMessageBox.information(
-                    self,
-                    "请手动填写文案",
-                    "仅 B 站模式下没有绑定 TUF 谱面，请手动填写标题、简介和标签。"
-                    if self._publish_mode() == "bili_only"
-                    else "需要先绑定 TUF 谱面，才能生成文案。",
-                )
+                if self._publish_mode() == "bili_only":
+                    self._show_missing("没有绑定 TUF 谱面，请手动填写标题、简介和标签。", self.title_input, 2)
+                else:
+                    self._show_missing("需要先绑定 TUF 谱面，才能生成文案。", self.search_input, 1)
             return
         snapshot = self._snapshot()
         accuracy_text = format_accuracy(snapshot.judgements)
@@ -988,7 +1291,10 @@ class WorkspacePage(QWidget):
     def _refresh_preview(self) -> None:
         if not hasattr(self, "copy_preview"):
             return
-        self.copy_preview.refresh(self._snapshot(), self._publish_mode())
+        snapshot = self._snapshot()
+        self.copy_preview.refresh(snapshot, self._publish_mode())
+        if hasattr(self, "publish_panel"):
+            self.publish_panel.refresh_summary(snapshot)
 
     def _refresh_check(self) -> None:
         self._refresh_preview()
@@ -1001,6 +1307,15 @@ class WorkspacePage(QWidget):
             publish_mode=self._publish_mode(),
         )
         self.issue_list.set_issues(issues)
+        if hasattr(self, "publish_check_summary"):
+            errors = sum(issue.is_error for issue in issues)
+            warnings = sum(issue.is_warning for issue in issues)
+            self.publish_check_summary.setText(
+                f"发布前检查：{errors} 项必须补全 · {warnings} 项建议"
+                if errors or warnings
+                else "发布前检查：已通过，执行发布前请核对预览。"
+            )
+            set_tone(self.publish_check_summary, "warn" if errors or warnings else "ok")
 
     def _publish_mode(self) -> str:
         mode = str(self.settings.get("publish_mode") or "dual")
@@ -1039,6 +1354,9 @@ class WorkspacePage(QWidget):
             self._on_judgements_changed()
 
     def load_draft(self, draft: Draft) -> None:
+        self._last_copy_editor = None
+        self._copy_selections.clear()
+        self._publish_view = "edit"
         self.draft = Draft.from_dict(draft.to_dict())
         self.drop_zone.set_file(draft.video_path)
         # 两个槽各自回填；旧草稿没有 cover_path_43，按空串处理，不报错。
@@ -1113,7 +1431,7 @@ class WorkspacePage(QWidget):
 
 
 class CopyPreview(QWidget):
-    """B 站最终效果 + TUF 提交字段；预览页与工作台第 4 步共用同一份渲染。"""
+    """B 站最终效果 + TUF 提交字段；预览页与工作台发布阶段共用同一份渲染。"""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -1121,7 +1439,8 @@ class CopyPreview(QWidget):
         self._rendering_cover = False
         self._cover_cache_path = ""
         self._cover_cache_pixmap: QPixmap | None = None
-        columns = QHBoxLayout(self)
+        columns = QBoxLayout(QBoxLayout.Direction.TopToBottom, self)
+        self.columns = columns
         columns.setContentsMargins(0, 0, 0, 0)
         columns.setSpacing(18)
 
@@ -1134,14 +1453,14 @@ class CopyPreview(QWidget):
         shell_layout.setSpacing(10)
         cover = QFrame()
         cover.setObjectName("CoverPlaceholder")
-        cover.setMinimumHeight(190)
+        cover.setFixedHeight(190)
         cover_layout = QVBoxLayout(cover)
         cover_layout.setContentsMargins(0, 0, 0, 0)
-        cover_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.cover_image = QLabel("ADOFAI\nA Dance of Fire and Ice")
         self.cover_image.setObjectName("CoverPreview")
         self.cover_image.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.cover_image.setMinimumHeight(190)
+        self.cover_image.setWordWrap(True)
         # 与 CoverPicker 同理：忽略 pixmap 的 sizeHint，避免 resize → 重新
         # setPixmap → 撑大布局 → 再 resize 的正反馈。
         self.cover_image.setSizePolicy(
@@ -1158,7 +1477,7 @@ class CopyPreview(QWidget):
         self.preview_desc = _label("", "Muted")
         self.preview_desc.setWordWrap(True)
         shell_layout.addWidget(self.preview_desc)
-        self.preview_tags = QHBoxLayout()
+        self.preview_tags = FlowLayout(h_spacing=6, v_spacing=6)
         self.preview_tags.setSpacing(6)
         shell_layout.addLayout(self.preview_tags)
         left.addWidget(shell)
@@ -1188,7 +1507,7 @@ class CopyPreview(QWidget):
             self.tuf_values[key] = value
             self.tuf_form.addRow(_label(label_text, "Muted"), value)
         right.addWidget(tuf_card)
-        self.tuf_hint = _label("TUF 记录会在 B 站拿到 BV 号后自动提交。", "Faint")
+        self.tuf_hint = _label("取得 B 站 BV 号后，点击「提交 TUF 记录」提交。", "Faint")
         self.tuf_hint.setWordWrap(True)
         right.addWidget(self.tuf_hint)
         right.addStretch(1)
@@ -1211,7 +1530,7 @@ class CopyPreview(QWidget):
         self.tuf_hint.setText(
             "当前为仅 B 站模式：本次不会提交 TUF 记录。"
             if bili_only
-            else "TUF 记录会在 B 站拿到 BV 号后自动提交。"
+            else "取得 B 站 BV 号后，点击「提交 TUF 记录」提交。"
         )
         self._render_cover(draft)
         self.preview_title.setText(draft.title or "（还没有标题）")
@@ -1220,10 +1539,14 @@ class CopyPreview(QWidget):
         while self.preview_tags.count():
             item = self.preview_tags.takeAt(0)
             if item.widget():
+                # deleteLater 要等事件循环释放；先隐藏，避免旧标签以默认的
+                # 640×480 几何叠在整块预览上，连续切页截图时尤其明显。
+                item.widget().hide()
                 item.widget().deleteLater()
         for tag in draft.tags[:8]:
             self.preview_tags.addWidget(chip(tag))
-        self.preview_tags.addStretch(1)
+        self.preview_tags.invalidate()
+        self.preview_tags.parentWidget().layout().invalidate()
 
         self.tuf_values["level"].setText(
             f"{level.song} / {level.difficulty} / {level.charter}" if level else "-"
@@ -1261,8 +1584,8 @@ class CopyPreview(QWidget):
                 )
             cover_pixmap = self._cover_cache_pixmap
             if not cover_pixmap.isNull():
-                target_w = max(320, self.cover_image.width())
-                target_h = max(190, self.cover_image.height())
+                target_w = max(1, self.cover_image.width())
+                target_h = max(1, self.cover_image.height())
                 scaled = cover_pixmap.scaled(
                     target_w,
                     target_h,
@@ -1281,6 +1604,7 @@ class CopyPreview(QWidget):
 
     def resizeEvent(self, event) -> None:  # type: ignore[override]
         super().resizeEvent(event)
+        self.columns.setDirection(QBoxLayout.Direction.TopToBottom if self.width() < 900 else QBoxLayout.Direction.LeftToRight)
         if self._last_draft is not None:
             self._render_cover(self._last_draft)
 
@@ -1308,6 +1632,8 @@ class PreviewPage(QWidget):
 
         self.copy_preview = CopyPreview()
         outer.addWidget(self.copy_preview, 1)
+        self.issue_list = IssueList()
+        outer.addWidget(self.issue_list)
 
         button_row = QHBoxLayout()
         edit = QPushButton("返回修改")
@@ -1325,7 +1651,9 @@ class PreviewPage(QWidget):
 
     def refresh(self, draft: Draft) -> None:
         mode = str(self.settings.get("publish_mode") or "dual")
-        self.copy_preview.refresh(draft, mode)
+        snapshot = Draft.from_dict(draft.to_dict())
+        self.copy_preview.refresh(snapshot, mode)
+        self.issue_list.set_issues(check_draft(snapshot, banned_words=self.settings.get("banned_words"), check_video_file=True, publish_mode=mode))
 
 
 class PublishPanel(QWidget):
@@ -1385,7 +1713,7 @@ class PublishPanel(QWidget):
         self.manual_label = _label("", "Value")
         self.manual_label.setWordWrap(True)
         manual_layout.addWidget(self.manual_label)
-        manual_buttons = QHBoxLayout()
+        manual_buttons = FlowLayout(h_spacing=8, v_spacing=6)
         self.manual_done_button = QPushButton("我已完成")
         self.manual_done_button.setObjectName("PrimaryButton")
         self.manual_done_button.setToolTip("已经在浏览器里完成这一步，让工具继续")
@@ -1400,12 +1728,11 @@ class PublishPanel(QWidget):
         )
         manual_buttons.addWidget(self.manual_done_button)
         manual_buttons.addWidget(self.manual_cancel_button)
-        manual_buttons.addStretch(1)
         manual_layout.addLayout(manual_buttons)
         self.manual_box.setVisible(False)
         self.action_card.body.addWidget(self.manual_box)
 
-        status_row = QHBoxLayout()
+        status_row = FlowLayout(h_spacing=8, v_spacing=6)
         self.bili_status = chip("B 站：等待上传", "warn")
         self.tuf_status = chip("TUF：等待 BV", "warn")
         self.review_chip = chip("审核：未同步")
@@ -1414,10 +1741,9 @@ class PublishPanel(QWidget):
         status_row.addWidget(self.tuf_status)
         status_row.addWidget(self.review_chip)
         status_row.addWidget(self.account_status)
-        status_row.addStretch(1)
         self.action_card.body.addLayout(status_row)
 
-        button_row = QHBoxLayout()
+        button_row = FlowLayout(h_spacing=8, v_spacing=6)
         self.upload_button = QPushButton("上传到 B 站")
         self.upload_button.setObjectName("PrimaryButton")
         self.upload_button.clicked.connect(self.uploadRequested)
@@ -1439,7 +1765,6 @@ class PublishPanel(QWidget):
         button_row.addWidget(self.tuf_button)
         button_row.addWidget(self.review_refresh_button)
         button_row.addWidget(open_button)
-        button_row.addStretch(1)
         self.action_card.body.addLayout(button_row)
 
         bv_row = QHBoxLayout()
@@ -1452,6 +1777,10 @@ class PublishPanel(QWidget):
         bv_row.addWidget(self.bv_input, 1)
         bv_row.addWidget(self.bv_save)
         self.action_card.body.addLayout(bv_row)
+        self.bv_status = _label("", "StatusText")
+        self.bv_status.setWordWrap(True)
+        self.bv_status.hide()
+        self.action_card.body.addWidget(self.bv_status)
         outer.addWidget(self.action_card)
 
         progress_card = Card("执行日志", "")
@@ -1505,6 +1834,12 @@ class PublishPanel(QWidget):
 
     def set_draft(self, draft: Draft) -> None:
         self._draft = draft
+        self.refresh_summary(draft)
+        self._tuf_record_id = str(draft.tuf_record_id or "")
+        self.set_review(draft.review_status, draft.review_checked_at, draft.review_message)
+        self.set_bvid(draft.bvid)
+
+    def refresh_summary(self, draft: Draft) -> None:
         level = draft.level
         self.summary_values["song"].setText(level.song if level else "-")
         self.summary_values["difficulty"].setText(level.difficulty if level else "-")
@@ -1521,13 +1856,6 @@ class PublishPanel(QWidget):
         self.summary_values["tags"].setText(" / ".join(draft.tags) or "-")
         self.summary_values["partition"].setText(draft.partition)
         self.summary_values["declaration"].setText(draft.creative_declaration or "内容无需标注")
-        self._tuf_record_id = str(draft.tuf_record_id or "")
-        self.set_review(
-            draft.review_status,
-            draft.review_checked_at,
-            draft.review_message,
-        )
-        self.set_bvid(draft.bvid)
 
     def set_bvid(self, bvid: str) -> None:
         self._bvid = bvid or ""
@@ -1644,18 +1972,23 @@ class PublishPanel(QWidget):
     def _commit_bv(self) -> None:
         value = self.bv_input.text().strip()
         if not value:
+            self.bv_status.setText("先填写 BV 号，或粘贴 B 站视频链接。")
+            set_tone(self.bv_status, "warn")
+            self.bv_status.show()
+            self.bv_input.setFocus()
             return
         import re
 
         match = re.search(r"BV[0-9A-Za-z]{10}", value)
         if match is None:
-            QMessageBox.warning(
-                self,
-                "BV 号格式不正确",
-                "请填写形如 BV1xx411c7mD 的 BV 号，或直接粘贴 B 站视频链接。",
-            )
+            self.bv_status.setText("BV 号格式不正确：请填写形如 BV1xx411c7mD 的 BV 号，或粘贴 B 站视频链接。")
+            set_tone(self.bv_status, "bad")
+            self.bv_status.show()
+            self.bv_input.setFocus()
+            self.bv_input.selectAll()
             return
         bvid = match.group(0)
+        self.bv_status.hide()
         self.set_bvid(bvid)
         if self._draft is not None:
             self._draft.bvid = bvid
@@ -1690,13 +2023,13 @@ class HistoryPage(QWidget):
         super().__init__(parent)
         self._records: list[dict[str, Any]] = []
         self._filtered_records: list[dict[str, Any]] = []
+        self._details_dialog: QDialog | None = None
         outer = QVBoxLayout(self)
         outer.setContentsMargins(28, 8, 28, 18)
         outer.setSpacing(12)
-        toolbar = QHBoxLayout()
+        toolbar = FlowLayout(h_spacing=8, v_spacing=6)
         self.count_label = _label("0 条记录", "Muted")
         toolbar.addWidget(self.count_label)
-        toolbar.addStretch(1)
         self.review_sync_button = QPushButton("同步审核状态")
         self.review_sync_button.setToolTip(
             "从 TUF 读取已投稿记录的审核进度（待处理 / 已通过 / 未通过）"
@@ -1721,12 +2054,16 @@ class HistoryPage(QWidget):
         toolbar.addWidget(self.review_sync_button)
         toolbar.addWidget(self.tuf_list_button)
         toolbar.addWidget(refresh)
+        self.show_details_button = QPushButton("查看详情")
+        self.show_details_button.clicked.connect(self.show_selected_details)
+        toolbar.addWidget(self.show_details_button)
         toolbar.addWidget(load)
         toolbar.addWidget(delete)
         toolbar.addWidget(clear)
         outer.addLayout(toolbar)
 
-        filter_row = QHBoxLayout()
+        filter_row = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self.filter_row = filter_row
         filter_row.setSpacing(8)
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("搜索曲名 / 标题 / BV 号 / TUF 编号")
@@ -1778,10 +2115,32 @@ class HistoryPage(QWidget):
         header.setToolTip("拖动列边界调整宽度（56–480）；放不下时可使用底部横向滚动条")
         self.table.setHorizontalScrollMode(QTableWidget.ScrollMode.ScrollPerPixel)
         self.table.setToolTip("右键：载入到工作台、复制 BV 号、打开 B 站视频或删除记录")
-        self.table.doubleClicked.connect(lambda _: self._load_selected())
+        self.table.doubleClicked.connect(lambda _: self.show_selected_details())
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._show_context_menu)
-        outer.addWidget(self.table, 1)
+        self.table.installEventFilter(self)
+        self.table.itemSelectionChanged.connect(self._refresh_details)
+        self.history_columns = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self.history_columns.setSpacing(14)
+        self.history_columns.addWidget(self.table, 3)
+        self.detail_card = Card("投稿详情", "选中一条记录可查看详情并载入工作台。")
+        self.detail_text = QPlainTextEdit()
+        self.detail_text.setReadOnly(True)
+        self.detail_text.setMinimumWidth(0)
+        self.detail_text.setMinimumHeight(130)
+        self.detail_card.body.addWidget(self.detail_text)
+        self.detail_load_button = QPushButton("载入到工作台")
+        self.detail_load_button.setObjectName("PrimaryButton")
+        self.detail_load_button.clicked.connect(self._load_selected)
+        self.detail_card.body.addWidget(self.detail_load_button)
+        self.history_columns.addWidget(self.detail_card, 2)
+        outer.addLayout(self.history_columns, 1)
+        self.failure_label = _label("", "StatusText")
+        self.failure_label.setWordWrap(True)
+        self.failure_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.failure_label.hide()
+        outer.addWidget(self.failure_label)
+        self._refresh_details()
 
         self.empty_label = _label("还没有投稿记录。完成一次双投后会出现在这里。", "Muted")
         self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1794,6 +2153,7 @@ class HistoryPage(QWidget):
         self.review_combo.currentIndexChanged.connect(
             lambda _index: self._apply_filters()
         )
+        self._adapt_history_layout()
 
     def set_records(self, records: list[dict[str, Any]]) -> None:
         self._records = list(records)
@@ -1833,6 +2193,7 @@ class HistoryPage(QWidget):
         if filtered:
             self.empty_label.setVisible(False)
             self.table.setVisible(True)
+            self._adapt_history_layout()
             return
         self.table.setVisible(False)
         self.empty_label.setText(
@@ -1841,8 +2202,10 @@ class HistoryPage(QWidget):
             else "还没有投稿记录。完成一次双投后会出现在这里。"
         )
         self.empty_label.setVisible(True)
+        self._adapt_history_layout()
 
     def _render_rows(self, records: list[dict[str, Any]]) -> None:
+        selected_id = self._selected_id()
         self.table.setRowCount(0)
         for record in records:
             row = self.table.rowCount()
@@ -1875,6 +2238,89 @@ class HistoryPage(QWidget):
                     normalize_review_status(record.get("review_status")),
                 )
         self._apply_cell_colors()
+        if records:
+            selected_row = next((i for i, record in enumerate(records) if str(record.get("id") or "") == selected_id), 0)
+            self.table.selectRow(selected_row)
+        self._refresh_details()
+
+    def eventFilter(self, watched, event) -> bool:
+        if watched is self.table and event.type() == QEvent.Type.KeyPress and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.show_selected_details()
+            return True
+        return super().eventFilter(watched, event)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if hasattr(self, "history_columns"):
+            self._adapt_history_layout()
+
+    def _adapt_history_layout(self) -> None:
+        compact = self.width() < 900
+        self.filter_row.setDirection(QBoxLayout.Direction.TopToBottom if compact else QBoxLayout.Direction.LeftToRight)
+        self.detail_card.setVisible(not compact and bool(self._filtered_records))
+
+    def show_selected_details(self, _checked: bool = False) -> QDialog | None:
+        if self._record_at(self.table.currentRow()) is None:
+            return None
+        if self._details_dialog is not None:
+            self._details_dialog.raise_()
+            self._details_dialog.activateWindow()
+            return self._details_dialog
+        dialog = QDialog(self)
+        dialog.setWindowTitle("投稿详情")
+        dialog.resize(min(680, max(360, self.width() - 48)), min(620, max(360, self.height() - 48)))
+        layout = QVBoxLayout(dialog)
+        text = QPlainTextEdit(self.detail_text.toPlainText())
+        text.setReadOnly(True)
+        text.setObjectName("HistoryDetailText")
+        layout.addWidget(text, 1)
+        actions = FlowLayout(h_spacing=8, v_spacing=6)
+        load_button = QPushButton("载入到工作台")
+        load_button.setObjectName("PrimaryButton")
+        load_button.setAutoDefault(False)
+        load_button.clicked.connect(self._load_selected)
+        load_button.clicked.connect(dialog.accept)
+        actions.addWidget(load_button)
+        close_button = QPushButton("关闭")
+        close_button.setAutoDefault(False)
+        close_button.clicked.connect(dialog.reject)
+        actions.addWidget(close_button)
+        layout.addLayout(actions)
+        self._details_dialog = dialog
+        dialog.finished.connect(lambda _result: setattr(self, "_details_dialog", None))
+        dialog.finished.connect(dialog.deleteLater)
+        dialog.open()
+        return dialog
+
+    def set_error(self, message: str) -> None:
+        """持久保留失败原因；Toast 可另行提醒。空消息清除提示。"""
+        self.failure_label.setText(str(message or ""))
+        self.failure_label.setVisible(bool(message))
+        set_tone(self.failure_label, "bad" if message else None)
+
+    def _refresh_details(self) -> None:
+        record = self._record_at(self.table.currentRow())
+        if not hasattr(self, "detail_text"):
+            return
+        self.detail_load_button.setEnabled(record is not None)
+        self.show_details_button.setEnabled(record is not None)
+        if record is None:
+            self.detail_text.setPlainText("选中记录后可查看谱面、投稿状态与失败原因。")
+            return
+        fields = (
+            ("标题", record.get("title") or record.get("song")),
+            ("谱面", record.get("song")),
+            ("难度", record.get("difficulty")),
+            ("精准度", record.get("accuracy")),
+            ("BV 号", record.get("bvid")),
+            ("TUF 编号", record.get("tuf_id")),
+            ("投稿状态", _status_text(record.get("status"))),
+            ("审核状态", review_text(record.get("review_status"))),
+            ("审核说明", record.get("review_message")),
+            ("失败原因", record.get("last_error") or record.get("error")),
+            ("时间", str(record.get("created_at") or "").replace("T", " ")),
+        )
+        self.detail_text.setPlainText("\n\n".join(f"{label}：{value}" for label, value in fields if value not in (None, "")))
 
     @staticmethod
     def _set_item_color(item: QTableWidgetItem, color: QColor | None) -> None:
@@ -2259,6 +2705,10 @@ class CopySnippetDialog(QDialog):
 
 class SettingsPage(QWidget):
     saved = Signal(dict)
+    theme_changed = Signal(str)
+    appearance_changed = Signal(dict)
+    appearancePreviewRequested = Signal(dict)
+    appearancePreviewCancelled = Signal()
     loginRequested = Signal()
     clearLoginRequested = Signal()
     savRequested = Signal(str)
@@ -2276,6 +2726,9 @@ class SettingsPage(QWidget):
     def __init__(self, settings: Settings, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.settings = settings
+        # 主窗口提供可回传结果的持久化入口；saved 信号仅在成功后通知。
+        self.persist_settings_callback: Callable[[dict[str, Any]], bool] | None = None
+        self._background_images: dict[str, QImage] = {}
         # 上次 load()/save() 时的表单快照，用来判断是否有未保存修改。
         self._baseline: dict[str, Any] = {}
         # 编辑表单后延迟刷新「有未保存的更改」提示（防抖，约 0.5 秒）。
@@ -2299,13 +2752,64 @@ class SettingsPage(QWidget):
         self._scroll_area.setWidget(content)
         root.addWidget(self._scroll_area, 1)
 
-        form_card = Card("常规", "修改后点击底部“保存设置”。")
+        form_card = Card("外观", "先预览，保存后生效；放弃会恢复已保存的外观。")
+        account_form_card = Card("浏览器", "用于工具专用的登录与投稿浏览器。")
+        game_form_card = Card("谱面下载", "下载目录、命名与解压方式。")
+        publishing_form_card = Card("投稿默认值", "统一设置草稿恢复、分区与标签。")
         form = QFormLayout()
         form.setHorizontalSpacing(20)
         form.setVerticalSpacing(12)
         self.theme_combo = ChoiceCombo()
-        self.theme_combo.addItems(["深色（推荐）", "浅色"])
+        self.theme_combo.addItem("深色", "dark")
+        self.theme_combo.addItem("浅色", "light")
+        self.theme_combo.addItem("跟随系统", "system")
         form.addRow(_label("主题", "Muted"), self.theme_combo)
+        self.text_scale_combo = ChoiceCombo()
+        for value in (100, 125, 150, 200):
+            self.text_scale_combo.addItem(f"{value}%", value)
+        form.addRow(_label("文字大小", "Muted"), self.text_scale_combo)
+        self.reduce_motion_check = QCheckBox("减少动态效果")
+        form.addRow("", self.reduce_motion_check)
+        self.background_path_input = QLineEdit()
+        self.background_path_input.setReadOnly(True)
+        self.background_path_input.setPlaceholderText("未选择背景图片")
+        background_row = QHBoxLayout()
+        background_row.addWidget(self.background_path_input, 1)
+        self.background_choose_button = QPushButton("选择图片")
+        self.background_choose_button.clicked.connect(self._browse_background)
+        background_row.addWidget(self.background_choose_button)
+        self.background_clear_button = QPushButton("清除")
+        self.background_clear_button.clicked.connect(lambda: self.background_path_input.clear())
+        background_row.addWidget(self.background_clear_button)
+        form.addRow(_label("静态背景", "Muted"), background_row)
+        self.background_thumbnail = QLabel("未设置背景")
+        self.background_thumbnail.setObjectName("CoverPreview")
+        self.background_thumbnail.setFixedSize(240, 135)
+        self.background_thumbnail.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.background_thumbnail.setWordWrap(True)
+        self.background_thumbnail.setToolTip("所选背景图片的缩略图；完整效果请点击预览外观。")
+        form.addRow(_label("背景缩略", "Muted"), self.background_thumbnail)
+        self.background_path_input.textChanged.connect(self._update_background_thumbnail)
+        self.background_fit_combo = ChoiceCombo()
+        self.background_fit_combo.addItem("铺满（保持比例裁剪）", "cover")
+        self.background_fit_combo.addItem("完整显示（保持比例）", "contain")
+        form.addRow(_label("显示方式", "Muted"), self.background_fit_combo)
+        self.background_strength_spin = QSpinBox()
+        self.background_strength_spin.setRange(0, 100)
+        self.background_strength_spin.setSuffix("%")
+        form.addRow(_label("背景强度", "Muted"), self.background_strength_spin)
+        preview_button = QPushButton("预览外观")
+        preview_button.clicked.connect(self.preview_appearance)
+        form.addRow("", preview_button)
+        self.appearance_status = _label("", "StatusText")
+        self.appearance_status.setWordWrap(True)
+        form.addRow("", self.appearance_status)
+        form_card.body.addLayout(form)
+        outer.addWidget(form_card)
+        form = QFormLayout()
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        account_form_card.body.addLayout(form)
+        outer.addWidget(account_form_card)
         self.channel_combo = ChoiceCombo()
         self.channel_combo.addItem("Chrome（推荐）", "chrome")
         self.channel_combo.addItem("Edge", "msedge")
@@ -2319,6 +2823,10 @@ class SettingsPage(QWidget):
         profile_row.addWidget(self.profile_input, 1)
         profile_row.addWidget(browse)
         form.addRow(_label("浏览器配置目录", "Muted"), profile_row)
+        form = QFormLayout()
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        game_form_card.body.addLayout(form)
+        outer.addWidget(game_form_card)
         level_dir_row = QHBoxLayout()
         self.level_dir_input = QLineEdit()
         self.level_dir_input.setPlaceholderText("留空使用默认目录")
@@ -2330,12 +2838,16 @@ class SettingsPage(QWidget):
         self.level_filename_input = QLineEdit()
         self.level_filename_input.setPlaceholderText("{song} - {charter} ({tuf_id}).ard")
         form.addRow(_label("谱面命名模板", "Muted"), self.level_filename_input)
-        self.organize_levels = QCheckBox("下载时按难度分类存放（P / P14 / 曲名）")
+        self.organize_levels = QCheckBox("下载时按难度分类存放\n（P / P14 / 曲名）")
         form.addRow("", self.organize_levels)
         self.auto_extract_levels = QCheckBox(
-            "TUF 下载后自动解压成文件夹（不保留压缩包）"
+            "TUF 下载后自动解压成文件夹\n（不保留压缩包）"
         )
         form.addRow("", self.auto_extract_levels)
+        form = QFormLayout()
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        publishing_form_card.body.addLayout(form)
+        outer.addWidget(publishing_form_card)
         self.restore_draft = QCheckBox("启动时恢复上次未完成的草稿")
         form.addRow("", self.restore_draft)
         self.partition_combo = ChoiceCombo()
@@ -2346,9 +2858,6 @@ class SettingsPage(QWidget):
         self.tags_input = QLineEdit()
         self.tags_input.setPlaceholderText("用逗号分隔")
         form.addRow(_label("默认标签", "Muted"), self.tags_input)
-        form_card.body.addLayout(form)
-        outer.addWidget(form_card)
-
         template_card = Card("文案模板", "可用变量：{song} {artist} {charter} {difficulty} {bpm} {duration} {accuracy} {tuf_url} {bvid}")
         self.title_template = QLineEdit()
         template_card.body.addWidget(_label("标题模板", "Muted"))
@@ -2360,7 +2869,7 @@ class SettingsPage(QWidget):
         template_card.body.addWidget(hline())
         template_card.body.addWidget(_label("工作台快捷词条", "Muted"))
         snippet_hint = _label(
-            "这些词会显示在「01 工作台 → 第 4 步 文案」的卡片区；"
+            "这些词会显示在「工作台 → 文案与发布」的卡片区；"
             "点击卡片插入标题或简介的光标处。修改后点击底部「保存设置」。",
             "Faint",
         )
@@ -2382,7 +2891,7 @@ class SettingsPage(QWidget):
         self.snippet_table.setMaximumHeight(240)
         self.snippet_table.cellDoubleClicked.connect(lambda *_: self._edit_snippet())
         template_card.body.addWidget(self.snippet_table)
-        snippet_actions = QHBoxLayout()
+        snippet_actions = FlowLayout(h_spacing=8, v_spacing=6)
         self.snippet_add_button = QPushButton("新增词条")
         self.snippet_add_button.setObjectName("PrimaryButton")
         self.snippet_add_button.clicked.connect(self._add_snippet)
@@ -2397,7 +2906,6 @@ class SettingsPage(QWidget):
         snippet_actions.addWidget(self.snippet_add_button)
         snippet_actions.addWidget(self.snippet_edit_button)
         snippet_actions.addWidget(self.snippet_delete_button)
-        snippet_actions.addStretch(1)
         snippet_actions.addWidget(self.snippet_restore_button)
         template_card.body.addLayout(snippet_actions)
         self.snippet_count = _label("", "Faint")
@@ -2406,8 +2914,8 @@ class SettingsPage(QWidget):
         self._refresh_snippet_table()
         outer.addWidget(template_card)
 
-        tool_card = Card("工具与账号", "")
-        self.tool_card = tool_card
+        sav_card = Card("游戏存档", "仅在你主动校验时读取指定存档。")
+        tool_card = sav_card
         sav_row = QHBoxLayout()
         self.sav_input = QLineEdit()
         self.sav_input.setPlaceholderText("自动查找 data.sav，或手动指定")
@@ -2422,6 +2930,9 @@ class SettingsPage(QWidget):
         tool_card.body.addLayout(sav_row)
         self.sav_status = _label("存档未校验", "Faint")
         tool_card.body.addWidget(self.sav_status)
+        outer.addWidget(sav_card)
+        tool_card = Card("账号", "登录与清除操作仅在主动点击时执行。")
+        self.tool_card = tool_card
         login_row = QHBoxLayout()
         self.login_status = _label("登录态未检查", "Muted")
         login_button = QPushButton("打开浏览器登录双站")
@@ -2461,6 +2972,8 @@ class SettingsPage(QWidget):
 
         data_label = _label(f"数据目录：{base_dir()}", "Faint")
         data_label.setWordWrap(True)
+        data_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        data_label.setToolTip(str(base_dir()))
         tool_card.body.addWidget(data_label)
         outer.addWidget(tool_card)
 
@@ -2487,7 +3000,7 @@ class SettingsPage(QWidget):
         obs_form.addRow(_label("密码", "Muted"), self.obs_password_input)
         self.obs_card.body.addLayout(obs_form)
 
-        obs_buttons = QHBoxLayout()
+        obs_buttons = FlowLayout(h_spacing=8, v_spacing=6)
         self.obs_launch_button = QPushButton("启动 OBS")
         self.obs_launch_button.setObjectName("PrimaryButton")
         self.obs_launch_button.clicked.connect(self._on_obs_launch)
@@ -2503,7 +3016,6 @@ class SettingsPage(QWidget):
         obs_buttons.addWidget(self.obs_test_button)
         obs_buttons.addWidget(self.obs_start_button)
         obs_buttons.addWidget(self.obs_stop_button)
-        obs_buttons.addStretch(1)
         self.obs_card.body.addLayout(obs_buttons)
 
         self.obs_status = _label(
@@ -2516,7 +3028,8 @@ class SettingsPage(QWidget):
 
         self.obs_advanced_button = QToolButton()
         self.obs_advanced_button.setObjectName("ObsAdvancedButton")
-        self.obs_advanced_button.setText("高级设置（地址 / 端口 / OBS 程序路径）")
+        self.obs_advanced_button.setText("高级设置")
+        self.obs_advanced_button.setToolTip("地址 / 端口 / OBS 程序路径")
         self.obs_advanced_button.setCheckable(True)
         self.obs_advanced_button.setChecked(False)
         self.obs_advanced_button.setArrowType(Qt.ArrowType.RightArrow)
@@ -2596,8 +3109,7 @@ class SettingsPage(QWidget):
         )
         self.update_notes.hide()
         self.update_card.body.addWidget(self.update_notes)
-        update_actions = QHBoxLayout()
-        update_actions.addStretch(1)
+        update_actions = FlowLayout(h_spacing=8, v_spacing=6)
         self.update_download_button = QPushButton("打开发布页")
         self.update_download_button.setObjectName("GhostButton")
         self.update_download_button.hide()
@@ -2653,8 +3165,36 @@ class SettingsPage(QWidget):
         save.clicked.connect(self.save)
         save_row.addWidget(save)
         root.addLayout(save_row)
+        discard = QPushButton("放弃更改")
+        discard.clicked.connect(self.discard_changes)
+        save_row.insertWidget(save_row.count() - 1, discard)
+        self._settings_groups = {
+            "appearance": [form_card],
+            "publishing": [publishing_form_card, template_card],
+            "accounts": [account_form_card, tool_card],
+            "game": [game_form_card, sav_card],
+            "obs": [self.obs_card],
+            "about": [self.update_card, about_card],
+        }
+        self.settings_navigation = QWidget()
+        navigation = FlowLayout(self.settings_navigation, h_spacing=8, v_spacing=6)
+        navigation.setContentsMargins(28, 8, 28, 8)
+        self._settings_buttons = {}
+        self._settings_button_group = QButtonGroup(self)
+        for key, text in (("appearance", "外观"), ("publishing", "投稿与文案"), ("accounts", "账号与浏览器"), ("game", "谱面与游戏"), ("obs", "OBS 录制"), ("about", "更新与关于")):
+            button = QPushButton(text)
+            button.setCheckable(True)
+            button.setObjectName("SegmentButton")
+            self._settings_button_group.addButton(button)
+            self._settings_buttons[key] = button
+            button.clicked.connect(lambda _=False, tab=key: self.show_tab(tab))
+            navigation.addWidget(button)
+        root.insertWidget(0, self.settings_navigation)
+        for layout in self.findChildren(QFormLayout):
+            layout.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self._wire_dirty_tracking()
         self.load()
+        self.show_tab("appearance")
 
     def _wire_dirty_tracking(self) -> None:
         """任一表单控件变化后延迟刷新脏标记（不含顶部导航与按钮）。"""
@@ -2680,7 +3220,15 @@ class SettingsPage(QWidget):
         self.dirty_hint.setText("有未保存的更改" if self.is_dirty() else "")
 
     def load(self) -> None:
-        self.theme_combo.setCurrentIndex(0 if self.settings.get("theme") != "light" else 1)
+        from .appearance import normalize_appearance
+        appearance = normalize_appearance(self.settings)
+        self.theme_combo.setCurrentIndex(max(0, self.theme_combo.findData(appearance["theme"])))
+        self.text_scale_combo.setCurrentIndex(max(0, self.text_scale_combo.findData(appearance["text_scale"])))
+        self.reduce_motion_check.setChecked(appearance["reduce_motion"])
+        self.background_path_input.setText(appearance["background_path"])
+        self.background_fit_combo.setCurrentIndex(max(0, self.background_fit_combo.findData(appearance["background_fit"])))
+        self.background_strength_spin.setValue(appearance["background_strength"])
+        self.appearance_status.clear()
         index = self.channel_combo.findData(self.settings.get("browser_channel") or "chrome")
         self.channel_combo.setCurrentIndex(max(0, index))
         self.profile_input.setText(self.settings.get("browser_profile_dir") or "")
@@ -2727,7 +3275,12 @@ class SettingsPage(QWidget):
 
     def collect(self) -> dict[str, Any]:
         return {
-            "theme": "light" if self.theme_combo.currentIndex() == 1 else "dark",
+            "theme": self.theme_combo.currentData() or "system",
+            "text_scale": self.text_scale_combo.currentData() or 100,
+            "reduce_motion": self.reduce_motion_check.isChecked(),
+            "background_path": self.background_path_input.text().strip(),
+            "background_fit": self.background_fit_combo.currentData() or "cover",
+            "background_strength": self.background_strength_spin.value(),
             "browser_channel": self.channel_combo.currentData() or "chrome",
             "browser_profile_dir": self.profile_input.text().strip(),
             "level_dir": self.level_dir_input.text().strip(),
@@ -2756,15 +3309,116 @@ class SettingsPage(QWidget):
         """当前表单是否和上次 load() / save() 时不同。"""
         return self.collect() != self._baseline
 
-    def save(self) -> None:
-        """保存按钮与「离开设置页」提示共用的保存入口。"""
+    def show_tab(self, tab: str) -> bool:
+        aliases = {"general": "appearance", "copy": "publishing", "templates": "publishing", "browser": "accounts", "tools": "game", "update": "about", "updates": "about"}
+        tab = aliases.get(tab, tab)
+        if tab not in self._settings_groups:
+            return False
+        self.current_tab = tab
+        for key, cards in self._settings_groups.items():
+            self._settings_buttons[key].setChecked(key == tab)
+            for card in cards:
+                card.setVisible(key == tab)
+        self._scroll_area.verticalScrollBar().setValue(0)
+        return True
+
+    def _browse_background(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "选择静态背景", "", "图片 (*.png *.jpg *.jpeg *.webp);;所有文件 (*.*)")
+        if not path:
+            return
+        from .appearance import BackgroundError
+        try:
+            self._background_image(path)
+        except BackgroundError as exc:
+            self._appearance_error(str(exc))
+            return
+        self.background_path_input.setText(path)
+        self.appearance_status.setText("图片已选择，预览后可保存。")
+        set_tone(self.appearance_status, None)
+
+    def _background_image(self, path: str) -> QImage:
+        """选择和恢复已保存背景时解码；缩略图与预览复用缓存。"""
+        if path not in self._background_images:
+            from .appearance import load_background
+            image = load_background(path)
+            # 保留当前选择及最近几张图片，避免连续选图时无限占用内存。
+            if len(self._background_images) >= 4:
+                self._background_images.pop(next(iter(self._background_images)))
+            self._background_images[path] = image
+        return self._background_images[path]
+
+    def _update_background_thumbnail(self, path: str) -> None:
+        from .appearance import BackgroundError
+        self.background_thumbnail.setPixmap(QPixmap())
+        if not path:
+            self.background_thumbnail.setText("未设置背景")
+            return
+        try:
+            image = self._background_image(path)
+        except BackgroundError:
+            self.background_thumbnail.setText("背景无法读取\n请重新选择图片")
+            return
+        self.background_thumbnail.setText("")
+        self.background_thumbnail.setPixmap(QPixmap.fromImage(image).scaled(
+            self.background_thumbnail.size(), Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        ))
+
+    def _appearance_error(self, message: str) -> None:
+        self.appearance_status.setText(f"设置未保存：{message}")
+        set_tone(self.appearance_status, "bad")
+        self.show_tab("appearance")
+        self.background_choose_button.setFocus()
+
+    def preview_appearance(self) -> bool:
+        from .appearance import BackgroundError, normalize_appearance
+        values = normalize_appearance(self.collect())
+        try:
+            if values["background_path"]:
+                self._background_image(values["background_path"])
+        except BackgroundError as exc:
+            self._appearance_error(str(exc))
+            return False
+        self.appearancePreviewRequested.emit(values)
+        self.appearance_status.setText("正在预览；保存后生效，放弃更改可恢复。")
+        set_tone(self.appearance_status, None)
+        return True
+
+    def save(self) -> bool:
+        """先完成背景校验和托管，失败时保留整个未保存表单。"""
+        from .appearance import BackgroundError, commit_background
         values = self.collect()
+        selected = values["background_path"]
+        try:
+            if selected and selected != (self.settings.get("background_path") or ""):
+                values["background_path"] = commit_background(selected)
+        except (BackgroundError, OSError) as exc:
+            self._appearance_error(str(exc))
+            return False
+        if self.persist_settings_callback is not None:
+            try:
+                persisted = self.persist_settings_callback(values)
+            except OSError as exc:
+                self._appearance_error(str(exc))
+                return False
+            if not persisted:
+                self._appearance_error("无法写入设置，请检查目录权限后重试。未保存的修改已保留。")
+                return False
+        if selected in self._background_images and values["background_path"] != selected:
+            self._background_images[values["background_path"]] = self._background_images[selected]
+        self.background_path_input.setText(values["background_path"])
         self.saved.emit(values)
+        self.appearance_changed.emit(values)
+        self.theme_changed.emit(values["theme"])
         self._baseline = deepcopy(values)
+        self.appearance_status.setText("设置已保存。")
+        set_tone(self.appearance_status, "ok")
         self._refresh_dirty_hint()
+        return True
 
     def discard_changes(self) -> None:
-        """丢弃未保存修改，表单复位到已保存的设置。"""
+        """丢弃未保存修改，恢复已保存外观和同一份表单。"""
+        self.appearancePreviewCancelled.emit()
         self.load()
 
     def _refresh_snippet_table(self) -> None:
@@ -2928,17 +3582,20 @@ class SettingsPage(QWidget):
         )
 
     def focus_obs_section(self) -> None:
+        self.show_tab("obs")
         self._scroll_area.ensureWidgetVisible(self.obs_card, 0, 12)
         self.obs_password_input.setFocus()
 
     def focus_login_section(self) -> None:
         """把「工具与账号」卡片滚到可见，并聚焦浏览器登录按钮。"""
 
+        self.show_tab("accounts")
         self._scroll_area.ensureWidgetVisible(self.tool_card, 0, 12)
         self.login_button.setFocus()
 
     def focus_update_section(self) -> None:
         """把「软件更新」卡片滚到可见。"""
+        self.show_tab("about")
         self._scroll_area.ensureWidgetVisible(self.update_card, 0, 12)
 
     def set_sav_result(self, message: str, ok: bool | None) -> None:

@@ -99,6 +99,11 @@ DEFAULT_DESC_TEMPLATE = (
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "theme": "dark",
+    "text_scale": 100,
+    "reduce_motion": False,
+    "background_path": "",
+    "background_fit": "cover",
+    "background_strength": 20,
     "browser_channel": "chrome",
     "browser_profile_dir": "",
     "restore_last_draft": True,
@@ -138,6 +143,36 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 
 PUBLISH_MODES = ("dual", "bili_only")
 
+APPEARANCE_KEYS = (
+    "theme", "text_scale", "reduce_motion", "background_path",
+    "background_fit", "background_strength",
+)
+
+
+def normalize_appearance_values(values: Any) -> dict[str, Any]:
+    """只规范外观字段，不访问图片、磁盘或其他设置。"""
+    getter = values.get if hasattr(values, "get") else {}.get
+    theme = getter("theme", "dark")
+    scale = getter("text_scale", 100)
+    strength = getter("background_strength", 20)
+    try:
+        scale = int(scale)
+    except (TypeError, ValueError, OverflowError):
+        scale = 100
+    try:
+        strength = int(strength)
+    except (TypeError, ValueError, OverflowError):
+        strength = 20
+    path = getter("background_path", "")
+    return {
+        "theme": theme if theme in ("system", "light", "dark") else "dark",
+        "text_scale": scale if scale in (100, 125, 150, 200) else 100,
+        "reduce_motion": getter("reduce_motion", False) is True,
+        "background_path": path if isinstance(path, str) else "",
+        "background_fit": "contain" if getter("background_fit", "cover") == "contain" else "cover",
+        "background_strength": max(0, min(100, strength)),
+    }
+
 
 class Settings:
     def __init__(self, path: Path | None = None) -> None:
@@ -162,6 +197,7 @@ class Settings:
                     self._migrate_copy_snippets(raw)
             except (OSError, ValueError):
                 pass
+        self._data.update(normalize_appearance_values(self._data))
         return self._data
 
     def _migrate_hotkey_default(self, raw: dict[str, Any]) -> None:
@@ -188,6 +224,7 @@ class Settings:
         )
 
     def save(self) -> None:
+        self._data.update(normalize_appearance_values(self._data))
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._data["hotkey_default_version"] = 2
         payload = {

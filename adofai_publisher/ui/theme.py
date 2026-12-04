@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, Callable
 
 from .design_tokens import (
@@ -40,6 +41,11 @@ __all__ = [
     "build_qpalette",
     "apply_theme",
     "theme_bus",
+    "apply_appearance",
+    "set_text_scale",
+    "text_scale",
+    "resolve_theme",
+    "role_font",
 ]
 
 
@@ -82,6 +88,8 @@ def palette(theme: str) -> dict[str, str]:
 
 
 _ACTIVE_THEME = "dark"
+_THEME_PREFERENCE = "dark"
+_TEXT_SCALE = 100
 
 
 def set_active_theme(theme: str) -> None:
@@ -104,7 +112,38 @@ def tokens(theme: str | None = None) -> ThemeTokens:
 
 def metrics() -> Metrics:
     """尺寸 / 间距 / 字号 / 动效 token。"""
-    return METRICS
+    if _TEXT_SCALE == 100:
+        return METRICS
+    factor = _TEXT_SCALE / 100
+    fields = {name: round(getattr(METRICS, name) * factor, 2)
+              for name in METRICS.__dataclass_fields__ if name.startswith("font_")}
+    # 导航行只按实际文字高度增长，200% 时七项仍可在最小窗口中访问。
+    fields["nav_item_height"] = max(METRICS.nav_item_height, round(29 * factor + 10))
+    return replace(METRICS, **fields)
+
+
+def set_text_scale(value: Any) -> int:
+    global _TEXT_SCALE
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        number = 100
+    _TEXT_SCALE = number if number in (100, 125, 150, 200) else 100
+    return _TEXT_SCALE
+
+
+def text_scale() -> int:
+    return _TEXT_SCALE
+
+
+def role_font(role: str = "body", bold: bool | None = None) -> Any:
+    """供自绘与原生控件共用的字号角色，单位为点，自动响应文字缩放。"""
+    from PySide6.QtGui import QFont
+    role = role if role in ("body", "caption", "small", "subtitle", "card_title", "page_title", "heading", "display") else "body"
+    font = QFont("Microsoft YaHei UI")
+    font.setPointSizeF(getattr(metrics(), f"font_{role}"))
+    font.setBold(role in ("card_title", "page_title", "heading", "display") if bold is None else bold)
+    return font
 
 
 # ---------------------------------------------------------------------------
@@ -125,7 +164,7 @@ def _foundation(t: ThemeTokens, m: Metrics) -> str:
             _rule(
                 "*",
                 f"font-family: {SANS_FAMILY}",
-                f"font-size: {m.font_body}px",
+                f"font-size: {m.font_body}pt",
                 f"color: {t.ink}",
             ),
             _rule(
@@ -193,7 +232,7 @@ def _shell(t: ThemeTokens, m: Metrics) -> str:
             _rule(
                 "QLabel#AppLogo",
                 f"font-family: {TITLE_FAMILY}",
-                "font-size: 20px",
+                f"font-size: {m.font_display}pt",
                 f"font-weight: {m.title_weight}",
                 f"color: {t.clay}",
             ),
@@ -206,13 +245,13 @@ def _shell(t: ThemeTokens, m: Metrics) -> str:
             _rule(
                 "QLabel#AppName",
                 f"font-family: {TITLE_FAMILY}",
-                "font-size: 14px",
+                f"font-size: {m.font_body}pt",
                 f"font-weight: {m.title_weight}",
             ),
             _rule(
                 "QLabel#AppVersion",
-                f"color: {t.ink_faint}",
-                f"font-size: {m.font_small}px",
+                f"color: {t.ink_muted}",
+                f"font-size: {m.font_small}pt",
             ),
             _rule(
                 "QPushButton#NavButton",
@@ -223,7 +262,7 @@ def _shell(t: ThemeTokens, m: Metrics) -> str:
                 f"border-radius: {m.radius_control}px",
                 f"color: {t.ink_muted}",
                 "background: transparent",
-                f"font-size: {m.font_body}px",
+                f"font-size: {m.font_body}pt",
             ),
             _rule(
                 "QPushButton#NavButton:hover",
@@ -247,19 +286,19 @@ def _shell(t: ThemeTokens, m: Metrics) -> str:
             ),
             _rule(
                 "QFrame#TopBar",
-                "background: transparent",
+                f"background: {t.surface}",
                 f"border-bottom: 1px solid {t.line_soft}",
             ),
             _rule(
                 "QLabel#PageTitle",
                 f"font-family: {TITLE_FAMILY}",
-                f"font-size: {m.font_page_title}px",
+                f"font-size: {m.font_page_title}pt",
                 f"font-weight: {m.title_weight}",
             ),
             _rule(
                 "QLabel#PageSubtitle",
                 f"color: {t.ink_muted}",
-                f"font-size: {m.font_subtitle}px",
+                f"font-size: {m.font_subtitle}pt",
             ),
             _rule(
                 "QFrame#Divider",
@@ -291,11 +330,12 @@ def _shell(t: ThemeTokens, m: Metrics) -> str:
             _rule("QWidget#WorkspaceBody", f"background: {t.paper_top}"),
             _rule(
                 "QFrame#StatusLine",
-                "background: transparent",
+                f"background: {t.surface}",
                 f"border-top: 1px solid {t.line_soft}",
             ),
             _rule("QLabel#StatusText", f"color: {t.ink_muted}"),
             _rule("QLabel#StatusMeta", f"color: {t.ink_faint}"),
+            _rule("QWidget#SideBar QLabel#Faint", f"color: {t.ink_muted}"),
             _rule(
                 "QFrame#RunLogPanel",
                 f"background: {t.surface}",
@@ -309,7 +349,7 @@ def _shell(t: ThemeTokens, m: Metrics) -> str:
                 f"border-radius: {m.radius_control}px",
                 f"color: {t.ink_muted}",
                 f"font-family: {MONO_FAMILY}",
-                f"font-size: {m.font_small}px",
+                f"font-size: {m.font_small}pt",
                 "padding: 6px",
             ),
         ]
@@ -329,7 +369,7 @@ def _controls(t: ThemeTokens, m: Metrics) -> str:
                 f"border: 1px solid {t.line}",
                 f"border-radius: {m.radius_control}px",
                 f"padding: 7px {m.space_8 + 2}px",
-                "min-height: 20px",
+                f"min-height: {max(20, round(m.font_body * 1.34))}px",
                 f"selection-background-color: {t.clay}",
                 f"selection-color: {t.on_accent}",
             ),
@@ -345,7 +385,7 @@ def _controls(t: ThemeTokens, m: Metrics) -> str:
                 f"background: {t.surface}",
                 f"border-color: {t.line_soft}",
             ),
-            _rule("QComboBox", "min-height: 22px"),
+            _rule("QComboBox", f"min-height: {max(20, round(m.font_body * 1.34))}px"),
             _rule("QComboBox::drop-down", "border: none", "width: 22px"),
             _rule(
                 "QComboBox QAbstractItemView",
@@ -367,6 +407,7 @@ def _controls(t: ThemeTokens, m: Metrics) -> str:
                 f"border: 1px solid {t.line}",
                 f"border-radius: {m.radius_control}px",
                 "padding: 7px 14px",
+                f"min-height: {max(20, round(m.font_body * 1.34))}px",
                 f"color: {t.ink}",
             ),
             _rule(
@@ -393,6 +434,7 @@ def _controls(t: ThemeTokens, m: Metrics) -> str:
                 f"color: {t.on_accent}",
                 "font-weight: 700",
                 f"padding: 9px {m.space_16 + 2}px",
+                f"min-height: {max(20, round(m.font_body * 1.34))}px",
             ),
             _rule(
                 "QPushButton#PrimaryButton:hover",
@@ -549,45 +591,45 @@ def _components(t: ThemeTokens, m: Metrics) -> str:
             _rule(
                 "QLabel#CardTitle",
                 f"font-family: {TITLE_FAMILY}",
-                f"font-size: {m.font_card_title}px",
+                f"font-size: {m.font_card_title}pt",
                 f"font-weight: {m.title_weight}",
             ),
             _rule(
                 "QLabel#CardHint",
                 f"color: {t.ink_muted}",
-                f"font-size: {m.font_subtitle}px",
+                f"font-size: {m.font_subtitle}pt",
             ),
             _rule(
                 "QFrame#StatCard",
                 f"background: {t.surface}",
-                f"border: 1px solid {t.line_soft}",
+                f"border: 1px solid {t.line}",
                 f"border-radius: {m.radius_card}px",
             ),
             _rule(
                 "QLabel#StatValue",
                 f"font-family: {TITLE_FAMILY}",
-                f"font-size: {m.font_display}px",
+                f"font-size: {m.font_display}pt",
                 f"font-weight: {m.title_weight}",
             ),
             _rule(
                 "QLabel#StatLabel",
-                f"font-size: {m.font_subtitle}px",
+                f"font-size: {m.font_subtitle}pt",
                 f"color: {t.ink_muted}",
             ),
             _rule(
                 "QLabel#StatHint",
-                f"font-size: {m.font_caption}px",
+                f"font-size: {m.font_caption}pt",
                 f"color: {t.ink_faint}",
             ),
             _rule(
                 "QLabel#HomeGreeting",
                 f"font-family: {TITLE_FAMILY}",
-                f"font-size: {m.font_heading}px",
+                f"font-size: {m.font_heading}pt",
                 f"font-weight: {m.title_weight}",
             ),
             _rule(
                 "QLabel#HomeSubtitle",
-                f"font-size: {m.font_subtitle}px",
+                f"font-size: {m.font_subtitle}pt",
                 f"color: {t.ink_muted}",
             ),
             _rule(
@@ -599,19 +641,19 @@ def _components(t: ThemeTokens, m: Metrics) -> str:
             _rule(
                 "QLabel#GuideStepNumber",
                 f"color: {t.clay}",
-                f"font-size: {m.font_small}px",
+                f"font-size: {m.font_small}pt",
                 "font-weight: 700",
             ),
             _rule(
                 "QLabel#GuideStepTitle",
                 f"font-family: {TITLE_FAMILY}",
-                f"font-size: {m.font_body}px",
+                f"font-size: {m.font_body}pt",
                 f"font-weight: {m.title_weight}",
             ),
             _rule(
                 "QLabel#GuideStepText",
                 f"color: {t.ink_muted}",
-                f"font-size: {m.font_small}px",
+                f"font-size: {m.font_small}pt",
             ),
             # 「高级 / ？说明」折叠按钮：给一条更弱的描边，和正文区分但不像主按钮。
             _rule(
@@ -669,7 +711,7 @@ def _components(t: ThemeTokens, m: Metrics) -> str:
             _rule(
                 "QLabel#SnippetGroup",
                 f"color: {t.ink_muted}",
-                f"font-size: {m.font_small}px",
+                f"font-size: {m.font_small}pt",
                 "font-weight: 600",
                 "padding-top: 7px",
             ),
@@ -688,18 +730,18 @@ def _components(t: ThemeTokens, m: Metrics) -> str:
             _rule(
                 "QLabel#DropTitle",
                 f"font-family: {TITLE_FAMILY}",
-                "font-size: 15px",
+                f"font-size: {m.font_card_title}pt",
                 f"font-weight: {m.title_weight}",
             ),
             _rule(
                 "QLabel#DropHint",
                 f"color: {t.ink_muted}",
-                f"font-size: {m.font_subtitle}px",
+                f"font-size: {m.font_subtitle}pt",
             ),
             _rule(
                 "QLabel#CoverPreview",
                 f"color: {t.ink_muted}",
-                f"font-size: {m.font_body}px",
+                f"font-size: {m.font_body}pt",
             ),
             _rule(
                 "QFrame#DownloadPanel",
@@ -741,14 +783,14 @@ def _components(t: ThemeTokens, m: Metrics) -> str:
                 f"border: 1px solid {t.line}",
                 "border-radius: 6px",
                 f"color: {t.ink}",
-                f"font-size: {m.font_caption}px",
+                f"font-size: {m.font_caption}pt",
                 "text-align: center",
             ),
             _rule("QProgressBar#TaskProgress::chunk", f"background: {t.clay}", "border-radius: 5px"),
             _rule(
                 "QPushButton#TaskAction, QPushButton#TaskActionDanger",
                 "padding: 5px 10px",
-                f"font-size: {m.font_subtitle}px",
+                f"font-size: {m.font_subtitle}pt",
                 f"border-radius: {m.radius_control}px",
                 f"background: {t.surface}",
             ),
@@ -790,7 +832,7 @@ def _components(t: ThemeTokens, m: Metrics) -> str:
                 "QLabel#FlowNumber",
                 f"color: {t.clay}",
                 f"font-family: {MONO_FAMILY}",
-                f"font-size: {m.font_small}px",
+                f"font-size: {m.font_small}pt",
                 "font-weight: 700",
             ),
             _rule(
@@ -809,20 +851,20 @@ def _components(t: ThemeTokens, m: Metrics) -> str:
                 f"color: {t.clay}",
             ),
             _rule("QLabel#Muted", f"color: {t.ink_muted}"),
-            _rule("QLabel#Faint", f"color: {t.ink_faint}", f"font-size: {m.font_small}px"),
+            _rule("QLabel#Faint", f"color: {t.ink_faint}", f"font-size: {m.font_small}pt"),
             _rule("QLabel#Value", "font-weight: 600"),
             _rule("QLabel#Mono", f"font-family: {MONO_FAMILY}"),
             _rule(
                 "QLabel#AccuracyBig",
                 f"font-family: {MONO_FAMILY}",
-                "font-size: 32px",
+                f"font-size: {m.font_display}pt",
                 "font-weight: 700",
                 f"color: {t.clay}",
             ),
             _rule(
                 "QTextEdit#Log",
                 f"font-family: {MONO_FAMILY}",
-                f"font-size: {m.font_small}px",
+                f"font-size: {m.font_small}pt",
                 f"background: {t.field}",
                 f"color: {t.ink_muted}",
                 f"border: 1px solid {t.line}",
@@ -895,7 +937,7 @@ def _components(t: ThemeTokens, m: Metrics) -> str:
                 "border: none",
                 f"border-bottom: 1px solid {t.line}",
                 "padding: 8px 9px",
-                f"font-size: {m.font_small}px",
+                f"font-size: {m.font_small}pt",
                 "font-weight: 600",
             ),
             _rule("QTableCornerButton::section", f"background: {t.surface}", "border: none"),
@@ -927,7 +969,7 @@ def _components(t: ThemeTokens, m: Metrics) -> str:
             _rule(
                 "QLabel#ChartEmpty",
                 f"color: {t.ink_faint}",
-                f"font-size: {m.font_body}px",
+                f"font-size: {m.font_body}pt",
                 "padding: 40px",
             ),
             _rule(
@@ -959,7 +1001,7 @@ def _components(t: ThemeTokens, m: Metrics) -> str:
                 f"border-radius: {m.radius_control}px",
                 "padding: 2px 8px",
                 f"color: {t.clay}",
-                f"font-size: {m.font_small}px",
+                f"font-size: {m.font_small}pt",
             ),
             _rule(
                 "QLabel#ChipOk",
@@ -968,7 +1010,7 @@ def _components(t: ThemeTokens, m: Metrics) -> str:
                 f"border-radius: {m.radius_control}px",
                 "padding: 2px 8px",
                 f"color: {t.success}",
-                f"font-size: {m.font_small}px",
+                f"font-size: {m.font_small}pt",
             ),
             _rule(
                 "QLabel#ChipWarn",
@@ -977,7 +1019,7 @@ def _components(t: ThemeTokens, m: Metrics) -> str:
                 f"border-radius: {m.radius_control}px",
                 "padding: 2px 8px",
                 f"color: {t.warning}",
-                f"font-size: {m.font_small}px",
+                f"font-size: {m.font_small}pt",
             ),
             _rule(
                 "QLabel#ChipBad",
@@ -986,7 +1028,7 @@ def _components(t: ThemeTokens, m: Metrics) -> str:
                 f"border-radius: {m.radius_control}px",
                 "padding: 2px 8px",
                 f"color: {t.danger}",
-                f"font-size: {m.font_small}px",
+                f"font-size: {m.font_small}pt",
             ),
             _rule(
                 "QProgressBar",
@@ -996,7 +1038,7 @@ def _components(t: ThemeTokens, m: Metrics) -> str:
                 "height: 14px",
                 "text-align: center",
                 f"color: {t.ink}",
-                f"font-size: {m.font_small}px",
+                f"font-size: {m.font_small}pt",
             ),
             _rule("QProgressBar::chunk", f"background: {t.clay}", "border-radius: 6px"),
             _rule("QDialog#DownloadTasksDialog", f"background: {t.paper_top}"),
@@ -1057,11 +1099,11 @@ _SECTION_BUILDERS: tuple[tuple[str, Callable[[ThemeTokens, Metrics], str]], ...]
 def qss_sections(theme: str) -> list[tuple[str, str]]:
     """返回 ``[(段名, QSS 片段)]``，顺序固定，便于测试与调试。"""
     t = tokens_for(theme)
-    return [(name, builder(t, METRICS)) for name, builder in _SECTION_BUILDERS]
+    return [(name, builder(t, metrics())) for name, builder in _SECTION_BUILDERS]
 
 
 def build_qss(theme: str) -> str:
-    """把分段 QSS 拼成完整样式表。纯函数：同输入必得同输出。"""
+    """按主题与当前文字缩放，将各段拼成完整样式表。"""
     return "\n".join(body for _name, body in qss_sections(theme))
 
 
@@ -1116,11 +1158,37 @@ def _apply_color_scheme(app: Any, theme: str) -> None:
     if hints is None or scheme is None or not hasattr(hints, "setColorScheme"):
         return
     try:
-        hints.setColorScheme(
-            scheme.Light if theme == "light" else scheme.Dark
-        )
+        hints.setColorScheme({"light": scheme.Light, "dark": scheme.Dark}.get(theme, scheme.Unknown))
     except (AttributeError, TypeError, RuntimeError):  # pragma: no cover
         return
+
+
+def resolve_theme(preference: str, app: Any = None) -> str:
+    """配置允许 system；供界面绘制的实际主题始终只有 light/dark。"""
+    if preference != "system":
+        return "light" if preference == "light" else "dark"
+    app = app or _application()
+    if app is not None:
+        from PySide6.QtCore import Qt
+        try:
+            return "light" if app.styleHints().colorScheme() == Qt.ColorScheme.Light else "dark"
+        except (AttributeError, RuntimeError):
+            pass
+    return "dark"
+
+
+def _watch_system_theme(app: Any) -> None:
+    if getattr(app, "_adofai_system_theme_slot", None) is not None:
+        return
+    try:
+        hints = app.styleHints()
+        def changed(_scheme: Any) -> None:
+            if _THEME_PREFERENCE == "system" and not getattr(app, "_adofai_scheme_guard", False):
+                apply_theme("system", app)
+        hints.colorSchemeChanged.connect(changed)
+        app._adofai_system_theme_slot = changed
+    except (AttributeError, RuntimeError):  # pragma: no cover - 旧 Qt
+        pass
 
 
 def apply_theme(theme: str, app: Any = None, force: bool = False) -> str:
@@ -1128,9 +1196,23 @@ def apply_theme(theme: str, app: Any = None, force: bool = False) -> str:
 
     同一主题重复调用默认不再触发 ``theme_bus().changed``；``force=True`` 可用于强制刷新。
     """
-    normalized = "light" if theme == "light" else "dark"
+    global _THEME_PREFERENCE
+    preference = theme if theme in ("system", "light", "dark") else "dark"
     if app is None:
         app = _application()
+    preference_changed = preference != _THEME_PREFERENCE
+    _THEME_PREFERENCE = preference
+    if app is not None:
+        _watch_system_theme(app)
+        # 退出固定主题时必须恢复 Qt 的系统跟随，不能将强制配色误当系统状态。
+        if preference_changed or force or getattr(app, "_adofai_theme_preference", None) != preference:
+            app._adofai_scheme_guard = True
+            try:
+                _apply_color_scheme(app, preference)
+                app._adofai_theme_preference = preference
+            finally:
+                app._adofai_scheme_guard = False
+    normalized = resolve_theme(preference, app)
     previous = active_theme()
     set_active_theme(normalized)
     if app is not None:
@@ -1143,12 +1225,31 @@ def apply_theme(theme: str, app: Any = None, force: bool = False) -> str:
         # 白做一次全量 polish。内容一致时直接跳过即可，视觉结果不变。
         qss = build_qss(normalized)
         if force or app.styleSheet() != qss:
-            _apply_color_scheme(app, normalized)
             app.setPalette(build_qpalette(normalized))
             app.setStyleSheet(qss)
     if force or normalized != previous:
         theme_bus().changed.emit(normalized)
     return normalized
+
+
+def apply_appearance(values: Any, app: Any = None) -> str:
+    """应用可访问外观；不保存设置、不读取背景或其他用户文件。"""
+    from ..config import normalize_appearance_values
+    from .interactions import set_reduce_motion
+    appearance = normalize_appearance_values(values)
+    previous_scale = text_scale()
+    set_text_scale(appearance["text_scale"])
+    set_reduce_motion(appearance["reduce_motion"])
+    app = app or _application()
+    motion_changed = False
+    if app is not None:
+        from PySide6.QtGui import QFont
+        font = QFont(app.font())
+        font.setPointSizeF(metrics().font_body)
+        app.setFont(font)
+        motion_changed = getattr(app, "_adofai_reduce_motion", False) != appearance["reduce_motion"]
+        app._adofai_reduce_motion = appearance["reduce_motion"]
+    return apply_theme(appearance["theme"], app, force=previous_scale != text_scale() or motion_changed)
 
 
 _THEME_BUS: Any = None

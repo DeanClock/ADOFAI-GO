@@ -25,6 +25,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QColor,
     QFont,
+    QFontMetrics,
     QImage,
     QIntValidator,
     QPainter,
@@ -80,7 +81,7 @@ from .chart_library import (
 )
 from ..thumbnails import ThumbnailLoader, shared_thumbnail_loader
 from .interactions import animations_enabled, paint_check_mark, repolish, set_tone
-from .theme import active_palette, active_theme, palette
+from .theme import active_palette, active_theme, palette, role_font
 
 
 def _qcolor(value: str) -> QColor:
@@ -278,8 +279,8 @@ class StepBar(QWidget):
         self.current = 0
         self._theme = active_theme()
         self._hover = -1
-        self.setMinimumHeight(66)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._refresh_height()
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -287,12 +288,40 @@ class StepBar(QWidget):
 
     def set_theme(self, theme: str) -> None:
         self._theme = theme
+        self._refresh_height()
         self.update()
 
     def refresh_theme(self) -> None:
         """跟随当前激活主题重绘（页面刷新主题时调用）。"""
         self._theme = active_theme()
+        self._refresh_height()
         self.update()
+
+    def _refresh_height(self) -> None:
+        metrics = QFontMetrics(role_font("caption"))
+        line_height = metrics.height()
+        radius = max(13, line_height // 2 + 4)
+        slot_width = max(1, self.width() // max(1, len(self.steps)) - 8)
+        flags = Qt.AlignmentFlag.AlignHCenter | Qt.TextFlag.TextWordWrap
+        label_height = max(
+            (
+                metrics.boundingRect(
+                    QRect(0, 0, slot_width, 1000), flags, label
+                ).height()
+                for label in self.steps
+            ),
+            default=line_height,
+        )
+        # 按当前槽宽为标签实际换行数留空间：常见宽度由 54px 收到约 48px，
+        # 窄宽度下仍完整容纳两行或更多标签，不裁切文字。
+        height = max(46, 2 * radius + 6 + label_height)
+        if self.minimumHeight() != height or self.maximumHeight() != height:
+            self.setFixedHeight(height)
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        if event.oldSize().width() != event.size().width():
+            self._refresh_height()
 
     def set_current(self, index: int) -> None:
         if not self.steps:
@@ -355,11 +384,14 @@ class StepBar(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         count = len(self.steps)
         slot = self.width() / count
-        y = 22
+        label_font = role_font("caption")
+        label_height = QFontMetrics(label_font).height()
+        active_radius = max(13, label_height // 2 + 4)
+        y = active_radius + 2
 
         for index in range(count - 1):
-            x1 = slot * (index + 0.5) + 16
-            x2 = slot * (index + 1.5) - 16
+            x1 = slot * (index + 0.5) + active_radius + 2
+            x2 = slot * (index + 1.5) - active_radius - 2
             done = index < self.current
             pen = QPen(QColor(colors["accent"] if done else colors["border"]))
             pen.setWidth(2)
@@ -396,12 +428,10 @@ class StepBar(QWidget):
                 label_color = QColor(colors["muted"])
             painter.setBrush(fill)
             painter.setPen(QPen(border, 1.5))
-            radius = 15 if active else 13
+            radius = active_radius if active else active_radius - 2
             painter.drawEllipse(int(cx - radius), int(y - radius), radius * 2, radius * 2)
 
-            font = QFont(self.font())
-            font.setBold(active)
-            font.setPointSizeF(9.5)
+            font = role_font("caption", bold=active)
             painter.setFont(font)
             painter.setPen(text_color)
             painter.drawText(
@@ -413,17 +443,25 @@ class StepBar(QWidget):
                 str(index + 1),
             )
 
-            label_font = QFont(self.font())
-            label_font.setPointSizeF(9)
+            label_font = role_font("caption")
             label_font.setBold(active)
             painter.setFont(label_font)
             painter.setPen(label_color)
             painter.drawText(
-                int(cx - slot // 2),
-                y + 22,
-                int(slot),
-                20,
-                Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
+                int(cx - slot // 2) + 4,
+                y + active_radius + 2,
+                max(1, int(slot) - 8),
+                QFontMetrics(label_font).boundingRect(
+                    QRect(
+                        0,
+                        0,
+                        max(1, int(slot) - 8),
+                        1000,
+                    ),
+                    Qt.AlignmentFlag.AlignHCenter | Qt.TextFlag.TextWordWrap,
+                    label,
+                ).height(),
+                Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
                 label,
             )
 

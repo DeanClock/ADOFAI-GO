@@ -49,7 +49,7 @@ def app():
 def test_sidebar_width_and_nav_texts(app):
     sidebar = SideBar(NAV_SAMPLE)
     try:
-        assert sidebar.width() == metrics().sidebar_width == 232
+        assert sidebar.width() == metrics().sidebar_width == 216
         assert len(sidebar.buttons) == 7
         assert [button.text() for button in sidebar.buttons.values()] == [
             f"{index:02d}   {label}" for index, (_key, label) in enumerate(NAV_SAMPLE)
@@ -62,6 +62,65 @@ def test_sidebar_width_and_nav_texts(app):
         assert home.focusPolicy() == Qt.FocusPolicy.StrongFocus
         assert home.isCheckable()
     finally:
+        sidebar.deleteLater()
+        app.processEvents()
+
+
+def test_sidebar_toggle_compact_brand_and_keyboard_access(app):
+    sidebar = SideBar(NAV_SAMPLE)
+    sidebar.show()
+    app.processEvents()
+    try:
+        toggle = sidebar.toggle_button
+        version = sidebar._brand_version
+        # 字号/平台样式切换时，Qt 可能把实际行高取整少 1px；控件仍保持紧凑尺寸。
+        assert 20 <= toggle.width() <= 24
+        assert 20 <= toggle.height() <= 24
+        assert toggle.parentWidget() is sidebar._brand_text
+        assert sidebar._version_row.indexOf(toggle) >= 0
+        assert abs(toggle.geometry().center().y() - version.geometry().center().y()) <= 2
+        assert version.geometry().right() < toggle.geometry().left()
+        assert toggle.toolTip() == "收起导航"
+        assert toggle.accessibleName() == "收起导航"
+        assert toggle.accessibleDescription() == "切换侧边栏导航宽度"
+        assert toggle.focusPolicy() == Qt.FocusPolicy.StrongFocus
+
+        sidebar.set_current("workspace")
+        toggle.click()
+        app.processEvents()
+        assert sidebar.is_compact()
+        assert sidebar.width() == metrics().sidebar_compact_width == 64
+        assert sidebar._brand_text.isVisible()
+        assert sidebar._brand_name.isHidden()
+        assert version.isHidden()
+        assert toggle.isVisible()
+        assert toggle.toolTip() == toggle.accessibleName() == "展开导航"
+        assert sidebar.buttons["workspace"].isChecked()
+
+        toggle.click()
+        app.processEvents()
+        assert not sidebar.is_compact()
+        assert sidebar.width() == metrics().sidebar_width == 216
+        assert not sidebar._brand_name.isHidden()
+        assert not version.isHidden()
+        assert sidebar.buttons["workspace"].isChecked()
+
+        # Tab 能从导航进入切换按钮；Space 触发收起和展开。
+        home = sidebar.buttons["home"]
+        home.setFocus()
+        QTest.keyClick(home, Qt.Key.Key_Tab, Qt.KeyboardModifier.ShiftModifier)
+        app.processEvents()
+        assert QApplication.focusWidget() is toggle
+        QTest.keyClick(toggle, Qt.Key.Key_Space)
+        app.processEvents()
+        assert sidebar.is_compact()
+        assert sidebar.buttons["workspace"].isChecked()
+        QTest.keyClick(toggle, Qt.Key.Key_Space)
+        app.processEvents()
+        assert not sidebar.is_compact()
+        assert sidebar.buttons["workspace"].isChecked()
+    finally:
+        sidebar.close()
         sidebar.deleteLater()
         app.processEvents()
 
@@ -146,7 +205,8 @@ def test_animated_stack_uses_snapshot_overlay_when_enabled(app, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_status_line_message_timeout_and_spinner(app):
+def test_status_line_message_timeout_and_spinner(app, monkeypatch):
+    monkeypatch.setattr("adofai_publisher.ui.shell.animations_enabled", lambda: True)
     line = StatusLine()
     try:
         line.show_message("正在同步…")
@@ -324,7 +384,7 @@ def test_workspace_splits_step_header_from_scroll_body(tmp_path, monkeypatch):
         assert page.step_header.objectName() == "StepHeader"
         assert page.step_bar.parent() is page.step_header
         margins = page.step_header.layout().contentsMargins()
-        assert margins.top() >= 8 and margins.bottom() >= 8
+        assert margins.top() <= 4 and margins.bottom() <= 4
         assert page.stack_inner.objectName() == "WorkspaceBody"
         assert page.stack_scroll.objectName() == "WorkspaceScroll"
         assert page.stack_layout.contentsMargins().top() >= 8

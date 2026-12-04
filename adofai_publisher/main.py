@@ -58,7 +58,7 @@ def _run_app(guard) -> int:
     from .resources import icon_path
     from .ui.interactions import install_interactions
     from .ui.main_window import MainWindow
-    from .ui.theme import apply_theme
+    from .ui.theme import apply_appearance
 
     _set_windows_app_id()
     app = QApplication(sys.argv)
@@ -74,11 +74,15 @@ def _run_app(guard) -> int:
     )
     app.setFont(QFont(family, 10))
     settings = Settings()
-    apply_theme(settings.get("theme") or "dark", app)
+    apply_appearance(settings, app)
     install_interactions(app)
     window = MainWindow(settings)
     window.show()
-    window.open_page(_page_argument(), _tab_argument())
+    stage = _stage_argument()
+    if stage:
+        window.open_page(_page_argument() or "workspace", _tab_argument(), stage=stage)
+    else:
+        window.open_page(_page_argument(), _tab_argument())
     window.start_hotkey_listener()
 
     guard.set_activation_callback(lambda: _activate_existing_window(app, window))
@@ -206,6 +210,10 @@ def _page_argument() -> str:
 
 def _tab_argument() -> str:
     return _argument_value("--tab")
+
+
+def _stage_argument() -> str:
+    return _argument_value("--stage")
 
 
 def _set_windows_app_id() -> None:

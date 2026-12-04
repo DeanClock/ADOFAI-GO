@@ -7,6 +7,7 @@ from typing import Any
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
+    QBoxLayout,
     QDialog,
     QFileDialog,
     QFrame,
@@ -86,6 +87,8 @@ class UmmPage(QWidget):
         super().__init__(parent)
         self.settings = settings
         self._rows: dict[str, dict[str, Any]] = {}
+        self._adaptive_layouts: list[QBoxLayout] = []
+        self._feedback_target: QLabel | None = None
         self._action_busy = False
         # 在线更新 / 一键安装的自动下载是否正在占用下载通道。
         self._update_running = False
@@ -151,6 +154,8 @@ class UmmPage(QWidget):
         self.dir_input.setPlaceholderText("留空则自动从 Steam 探测")
         # 回填已保存的目录：页面构造后立即可用，不依赖 refresh() 或本机是否装了游戏。
         self.dir_input.setText(str(self.settings.get("umm_game_dir") or ""))
+        self.dir_input.editingFinished.connect(self._save_dir)
+        self.dir_input.editingFinished.connect(self.refresh)
         browse = QPushButton("选择目录")
         browse.clicked.connect(self._browse_dir)
         dir_row.addWidget(self.dir_input, 1)
@@ -247,8 +252,7 @@ class UmmPage(QWidget):
         manager_card.body.addLayout(source_row)
         self.manager_source_label = source_hint
         # 安装原理收进「？」折叠：默认界面只留状态与按钮。
-        manager_card.body.addWidget(
-            Disclosure(
+        install_note = Disclosure(
                 "安装原理",
                 "一键安装 / 卸载 UMM 本体。本地没有安装器时会自动下载安装包再安装，"
                 "不需要先点「在线更新 UMM」。UMM 装进游戏目录，mod 装在游戏根目录的 "
@@ -260,7 +264,24 @@ class UmmPage(QWidget):
                 "Thunderstore 的 ADOFAI 专用 UMM 包，两个源都失败时才提示手动兜底："
                 "把 umm_update.zip 放到数据目录，再点「从本地更新包安装」。",
             )
-        )
+        self.manager_advanced_button = QPushButton("高级安装与更新")
+        self.manager_advanced_button.setObjectName("GhostButton")
+        self.manager_advanced_button.setCheckable(True)
+        manager_card.body.addWidget(self.manager_advanced_button, 0, Qt.AlignmentFlag.AlignLeft)
+        self.manager_advanced = QWidget()
+        advanced_layout = QVBoxLayout(self.manager_advanced)
+        advanced_layout.setContentsMargins(0, 0, 0, 0)
+        for advanced_row in (update_row, local_row, installer_row, source_row):
+            manager_card.body.removeItem(advanced_row)
+            advanced_layout.addLayout(advanced_row)
+        # 进度始终紧邻 UMM 状态，折叠高级选项也不会藏住下载结果。
+        update_row.removeWidget(self.update_status)
+        manager_card.body.insertWidget(1, self.update_status)
+        advanced_layout.addWidget(install_note)
+        self.manager_advanced.hide()
+        self.manager_advanced_button.toggled.connect(self.manager_advanced.setVisible)
+        manager_card.body.addWidget(self.manager_advanced)
+        self.manager_result = self._result_label(manager_card.body)
         outer.addWidget(manager_card)
 
         bridge_card = Card(
@@ -358,6 +379,7 @@ class UmmPage(QWidget):
             "热键由桌面端监听，不依赖 Bridge。",
         )
         bridge_card.body.addWidget(self.hotkey_note)
+        self.bridge_result = self._result_label(bridge_card.body)
         outer.addWidget(bridge_card)
 
         mods_card = Card(
@@ -365,12 +387,13 @@ class UmmPage(QWidget):
             "点击「安装」把压缩包解压到 Mods 目录；已安装的模组可以启用 / 禁用 / 卸载。"
             "启用状态写入 UMM 的 Params.xml，切换后需重启游戏才会生效。",
         )
+        self.mods_result = self._result_label(mods_card.body)
         self.mods_grid = QGridLayout()
         self.mods_grid.setHorizontalSpacing(10)
         self.mods_grid.setVerticalSpacing(10)
         self.mods_grid.setColumnStretch(1, 1)
         mods_card.body.addLayout(self.mods_grid)
-        outer.addWidget(mods_card)
+        outer.insertWidget(2, mods_card)
         outer.addStretch(1)
 
         tools_content = QWidget()
@@ -455,6 +478,35 @@ class UmmPage(QWidget):
         self._tools_detail_dialog: QDialog | None = None
         self._refresh_tools_status()
         self._refresh_hotkey_controls()
+        for adaptive_row in (tab_row, dir_row, detect_row, status_row, update_row,
+                             local_row, installer_row, source_row, bridge_row,
+                             bridge_actions, hotkey_row, tools_head, search_row,
+                             filter_row):
+            self._make_adaptive(adaptive_row)
+
+    def _make_adaptive(self, row: QBoxLayout) -> None:
+        self._adaptive_layouts.append(row)
+        row.setDirection(QBoxLayout.Direction.TopToBottom if self.width() < 900
+                         else QBoxLayout.Direction.LeftToRight)
+
+    @staticmethod
+    def _result_label(layout: QVBoxLayout) -> QLabel:
+        label = QLabel("")
+        label.setObjectName("Muted")
+        label.setWordWrap(True)
+        label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        label.hide()
+        layout.addWidget(label)
+        return label
+
+    def resizeEvent(self, event: Any) -> None:
+        super().resizeEvent(event)
+        direction = (QBoxLayout.Direction.TopToBottom if self.width() < 900
+                     else QBoxLayout.Direction.LeftToRight)
+        for row in self._adaptive_layouts:
+            row.setDirection(direction)
+        for row in self._rows.values():
+            row["layout"].setDirection(direction)
 
     def _read_dir(self) -> str:
         return self.dir_input.text().strip()
@@ -469,10 +521,9 @@ class UmmPage(QWidget):
 
     def _save_dir(self) -> None:
         value = self._read_dir()
-        if value:
-            self.settings.set("umm_game_dir", value)
-        else:
-            self.settings.set("umm_game_dir", "")
+        if value == str(self.settings.get("umm_game_dir") or "").strip():
+            return
+        self.settings.set("umm_game_dir", value)
         self.settings.save()
 
     def _browse_dir(self) -> None:
@@ -829,7 +880,7 @@ class UmmPage(QWidget):
     def _tools_row(self, item: dict[str, Any]) -> QWidget:
         frame = QFrame()
         frame.setObjectName("UmmModRow")
-        row = QHBoxLayout(frame)
+        row = QBoxLayout(QBoxLayout.Direction.LeftToRight, frame)
         row.setContentsMargins(14, 10, 14, 10)
         row.setSpacing(10)
         info_box = QVBoxLayout()
@@ -998,15 +1049,18 @@ class UmmPage(QWidget):
         self._request_action("uninstall_umm")
 
     def refresh_theme(self) -> None:
-        """主题切换后刷新页面（颜色全部走 QSS / tone，这里只需重建状态）。"""
-        self.refresh()
+        """只更新外观，不探测目录、不保存设置或重建模组数据。"""
+        for label in (self.manager_status, self.bridge_status, self.hotkey_status,
+                      self.tools_status):
+            label.style().unpolish(label)
+            label.style().polish(label)
+        self.update()
 
     def refresh(self) -> None:
         if not self._read_dir():
             configured = str(self.settings.get("umm_game_dir") or "").strip()
             if configured:
                 self.dir_input.setText(configured)
-        self._save_dir()
         self._refresh_tools_status()
         status = get_umm_status(self.settings)
         game_dir = status.get("game_dir") or ""
@@ -1302,11 +1356,14 @@ class UmmPage(QWidget):
         info_box.setSpacing(2)
         name_label = QLabel(str(mod.get("display_name") or mod.get("id") or ""))
         name_label.setObjectName("Value")
+        name_label.setWordWrap(True)
         name_label.setToolTip(str(mod.get("description") or ""))
         meta = QLabel(self._mod_meta(mod))
         meta.setObjectName("Muted")
+        meta.setWordWrap(True)
         info_box.addWidget(name_label)
         info_box.addWidget(meta)
+        result_label = self._result_label(info_box)
         row.addLayout(info_box, 1)
         archive_label = QLabel(f"{len(mod.get('archives') or [])} 个版本")
         archive_label.setObjectName("Faint")
@@ -1335,7 +1392,10 @@ class UmmPage(QWidget):
             row.addWidget(install)
             buttons.append(install)
         self.mods_grid.addWidget(frame, index, 0, 1, 4)
-        self._rows[mod["id"]] = {"frame": frame, "buttons": buttons}
+        row.setDirection(QBoxLayout.Direction.TopToBottom if self.width() < 900
+                         else QBoxLayout.Direction.LeftToRight)
+        self._rows[mod["id"]] = {"frame": frame, "buttons": buttons,
+                                "layout": row, "result": result_label}
 
     @staticmethod
     def _mod_meta(mod: dict[str, Any]) -> str:
@@ -1460,6 +1520,10 @@ class UmmPage(QWidget):
         """在 UI 线程展示某个后台动作的结果。"""
         mod_id = str(payload.get("mod_id") or "")
         name = str(payload.get("display_name") or mod_id)
+        self._feedback_target = (
+            (self._rows.get(mod_id, {}).get("result") or self.mods_result) if mod_id else
+            self.bridge_result if "bridge" in action else self.manager_result
+        )
         if action == "install_umm":
             self._show_message(
                 "UMM 已安装",
@@ -1515,7 +1579,10 @@ class UmmPage(QWidget):
 
     def _show_message(self, title: str, text: str, level: str) -> None:
         if level == "ok":
-            QMessageBox.information(self, title, text)
+            target = self._feedback_target or self.manager_result
+            target.setText(f"{title} · {text}")
+            target.show()
+            self._feedback_target = None
         elif level == "warn":
             QMessageBox.warning(self, title, text)
         else:

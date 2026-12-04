@@ -8,6 +8,7 @@ from __future__ import annotations
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
+    QBoxLayout,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -23,7 +24,7 @@ from PySide6.QtWidgets import (
 from ..compliance import Issue
 from .shell import StatusLine
 from .theme import metrics
-from .widgets import Card, ChoiceCombo, IssueList, StepBar, Toast, chip
+from .widgets import Card, ChoiceCombo, FlowLayout, IssueList, StepBar, Toast, chip
 
 
 def _section(title: str, hint: str = "") -> tuple[Card, QVBoxLayout]:
@@ -44,6 +45,7 @@ class StyleGuidePage(QWidget):
         outer.setSpacing(0)
 
         area = QScrollArea()
+        self._scroll_area = area
         area.setWidgetResizable(True)
         area.setFrameShape(QFrame.Shape.NoFrame)
         area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -59,14 +61,46 @@ class StyleGuidePage(QWidget):
         grid.setVerticalSpacing(14)
         layout.addLayout(grid)
 
-        grid.addWidget(self._buttons_card(), 0, 0)
-        grid.addWidget(self._form_card(), 0, 1)
-        grid.addWidget(self._chips_card(), 1, 0)
-        grid.addWidget(self._issues_card(), 1, 1)
-        grid.addWidget(self._step_card(), 2, 0)
-        grid.addWidget(self._toast_card(), 2, 1)
-        grid.addWidget(self._status_card(), 3, 0, 1, 2)
+        self._grid = grid
+        self._cards = [
+            self._buttons_card(), self._form_card(), self._chips_card(),
+            self._issues_card(), self._step_card(), self._toast_card(),
+            self._status_card(),
+        ]
+        self._columns = 0
+        self._adapt_layout()
         layout.addStretch(1)
+
+    def _adapt_layout(self) -> None:
+        # 大字号也按卡片的实际最小宽度判断，避免宽窗仍把右列挤到视口外。
+        margins = self._scroll_area.widget().layout().contentsMargins()
+        available = (self.width() - margins.left() - margins.right() - 14
+                     - self._scroll_area.verticalScrollBar().sizeHint().width())
+        self._form_row.setDirection(QBoxLayout.Direction.LeftToRight)
+        left = max(card.minimumSizeHint().width() for card in self._cards[:6:2])
+        right = max(card.minimumSizeHint().width() for card in self._cards[1:6:2])
+        columns = 1 if self.width() < 900 or available < left + right else 2
+        self._form_row.setDirection(
+            QBoxLayout.Direction.TopToBottom if columns == 1
+            else QBoxLayout.Direction.LeftToRight
+        )
+        if columns == self._columns:
+            return
+        self._columns = columns
+        while self._grid.count():
+            self._grid.takeAt(0)
+        for index, card in enumerate(self._cards):
+            if columns == 2 and index == len(self._cards) - 1:
+                self._grid.addWidget(card, index // 2, 0, 1, 2)
+            else:
+                self._grid.addWidget(card, index // columns, index % columns)
+        self._grid.setColumnStretch(0, 1)
+        self._grid.setColumnStretch(1, 1 if columns == 2 else 0)
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        if hasattr(self, "_grid"):
+            self._adapt_layout()
 
     # -- 各个样张 ---------------------------------------------------------
 
@@ -75,8 +109,7 @@ class StyleGuidePage(QWidget):
             "按钮",
             "主操作 / 次操作 / 危险 / 禁用 / 忙碌态。",
         )
-        row = QHBoxLayout()
-        row.setSpacing(10)
+        row = FlowLayout(h_spacing=10, v_spacing=10)
         primary = QPushButton("主操作")
         primary.setObjectName("PrimaryButton")
         ghost = QPushButton("次操作")
@@ -91,7 +124,6 @@ class StyleGuidePage(QWidget):
         busy.setEnabled(False)
         for button in (primary, ghost, danger, disabled, busy):
             row.addWidget(button)
-        row.addStretch(1)
         body.addLayout(row)
         return card
 
@@ -101,6 +133,7 @@ class StyleGuidePage(QWidget):
             "输入框、下拉框、数值框与复选框。",
         )
         row = QHBoxLayout()
+        self._form_row = row
         row.setSpacing(10)
         line = QLineEdit()
         line.setPlaceholderText("输入一些文字…")
@@ -114,8 +147,7 @@ class StyleGuidePage(QWidget):
         row.addWidget(spin, 0)
         body.addLayout(row)
 
-        checks = QHBoxLayout()
-        checks.setSpacing(16)
+        checks = FlowLayout(h_spacing=16, v_spacing=10)
         checked = QCheckBox("已勾选")
         checked.setChecked(True)
         unchecked = QCheckBox("未勾选")
@@ -124,7 +156,6 @@ class StyleGuidePage(QWidget):
         checks.addWidget(checked)
         checks.addWidget(unchecked)
         checks.addWidget(disabled)
-        checks.addStretch(1)
         body.addLayout(checks)
         return card
 
@@ -133,8 +164,7 @@ class StyleGuidePage(QWidget):
             "卡片与 Chip",
             "语义标签与卡片容器。",
         )
-        row = QHBoxLayout()
-        row.setSpacing(8)
+        row = FlowLayout(h_spacing=8, v_spacing=8)
         for label in (
             chip("默认", "info"),
             chip("成功", "ok"),
@@ -142,7 +172,6 @@ class StyleGuidePage(QWidget):
             chip("失败", "bad"),
         ):
             row.addWidget(label)
-        row.addStretch(1)
         body.addLayout(row)
         note = QLabel(
             "卡片里的正文使用 Muted / Faint 两级文字，标题走微软雅黑 Bold。"
@@ -185,8 +214,7 @@ class StyleGuidePage(QWidget):
             "Toast",
             "四种级别的右下角提示；点击按钮触发。",
         )
-        row = QHBoxLayout()
-        row.setSpacing(8)
+        row = FlowLayout(h_spacing=8, v_spacing=8)
         samples = (
             ("信息", "info", "正在同步谱面库…"),
             ("成功", "ok", "已加入本地谱面库。"),
@@ -200,7 +228,6 @@ class StyleGuidePage(QWidget):
                 lambda _=False, lv=level, text=message: self._show_toast(text, lv)
             )
             row.addWidget(button)
-        row.addStretch(1)
         body.addLayout(row)
         return card
 
@@ -210,6 +237,8 @@ class StyleGuidePage(QWidget):
             "底部状态行示例：左侧任务状态、右侧版本与运行日志入口。",
         )
         self.status_line = StatusLine()
+        self.status_line.text_label.setWordWrap(True)
+        self.status_line.meta_label.setWordWrap(True)
         self.status_line.show_message("示例状态：正在准备谱面数据…")
         body.addWidget(self.status_line)
         row = QHBoxLayout()
@@ -230,6 +259,7 @@ class StyleGuidePage(QWidget):
         self._toast.show_message(text, level, 4000)
 
     def refresh_theme(self) -> None:
+        self._adapt_layout()
         self.step_bar.refresh_theme()
         if self._toast is not None:
             self._toast.update()

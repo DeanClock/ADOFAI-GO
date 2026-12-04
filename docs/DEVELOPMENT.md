@@ -21,7 +21,7 @@ python -m pip install -r requirements-dev.txt
 
 ```text
 adofai_publisher/
-  main.py              # 入口、字体注册、日志、--selftest、--page / --tab 参数
+  main.py              # 入口、字体注册、日志、--selftest、--page / --tab / --stage 参数
   models.py            # Draft / LevelInfo / 判定字段与权重
   accuracy.py          # 精准度计算
   compliance.py        # 标题、简介、标签、物量等合规预检
@@ -60,7 +60,8 @@ adofai_publisher/
   ui/
     main_window.py       # 导航、线程调度、快捷键、草稿保存
     shell.py             # 侧边栏、状态行与外壳
-    theme.py             # 深色/浅色 QSS
+    theme.py             # 深色/浅色/跟随系统主题、字体角色与 QSS
+    appearance.py        # 本地静态背景校验、缓存、保存与绘制
     design_tokens.py     # 配色、字号、间距与圆角度量
     interactions.py      # 光标、Toast、焦点框等全局交互层
     widgets.py           # 步骤条、拖拽区、判定格、Toast 等
@@ -93,7 +94,8 @@ build.ps1 / build.spec   # 打包脚本与 PyInstaller 配置
 
 ```powershell
 .\run.cmd
-.\run.cmd --page workspace --tab 4   # 直接打开工作台第 4 步
+.\run.cmd --page workspace --stage publish # 文案预览与发布
+.\run.cmd --page settings --tab appearance # 外观设置
 .\run.cmd --print-command --page library  # 只打印将执行的命令，不启动界面
 ```
 
@@ -108,15 +110,32 @@ python run.py --page umm           # 05 模组
 python run.py --page styleguide    # 隐藏样张页，集中展示全部控件状态
 ```
 
-`--page workspace --tab N` 可直达工作台指定步骤，`--tab` 也接受「文案」等步骤名。
-界面上的正常步骤门禁不受影响。
+`--stage video|performance|publish` 可直达工作台的三个阶段；省略 `--page` 时默认进入工作台。
+旧 `--page workspace --tab 1..5` 仍兼容，依次定位到发布方式、视频、成绩阶段、文案、发布检查区域；
+`--tab` 也接受「文案」等旧步骤名。界面上的正常步骤门禁不受影响。
+
+设置分组可用 `--page settings --tab appearance|publishing|accounts|game|obs|about` 直达。
+
+### 隔离界面验收
+
+以下入口用新的临时目录和合成草稿打开完整源码窗口，禁用登录、联网任务、投稿、游戏与 OBS 操作，
+适合检查布局、键盘路径、主题与背景，不用于验证实际上传或设备连接：
+
+```powershell
+.\tools\preview_ui.cmd
+.\tools\preview_ui.cmd --page workspace --stage publish
+.\tools\preview_ui.cmd --page settings --tab appearance
+```
+
+每次启动都会新建独立临时资料，保存外观只影响该次验收目录。可通过 `--theme light`、
+`--text-scale 200`、`--size 960x640` 检查不同布局。正常日用启动继续使用根目录 `run.cmd`。
 
 ### Windows 单实例
 
 同一 Windows 用户、同一登录会话只允许一个 GUI 实例，源码入口和不同路径的程序副本
 使用同一个限制。再次启动会立即退出，并通知已运行窗口恢复显示；Windows 若不允许
 切换前台，则通过任务栏闪烁提示。已有模态对话框优先显示，不另外创建窗口或启动任务。
-`--page` / `--tab` 用于首次启动；重复启动不改变已有窗口的页面。`--selftest` 不受 GUI
+`--page` / `--tab` / `--stage` 用于首次启动；重复启动不改变已有窗口的页面。`--selftest` 不受 GUI
 单实例限制。非 Windows 源码运行保留原行为，不提供这一限制。
 
 限制由系统内核对象维护，不依赖 PID 或磁盘锁文件；取消关闭仍保持占用，实际进程退出
@@ -230,7 +249,7 @@ v0.17.25 时全量测试全部通过（含 1–2 项按本机资源自动跳过�
 - 批量绑定的数值匹配与保守兜底
 - Bridge 谱面开打、UMM 安装与 mod 管理、OBS 录制辅助
 - 软件更新检查、应用内下载与 SHA256 校验
-- 工作台五步流程、页面导航、`--page` 参数与 UI 构建
+- 工作台三阶段流程与旧步骤参数兼容、页面导航、`--page` / `--stage` 参数与 UI 构建
 - 交互层光标/Toast/步骤条、页面主题一致性与外壳（侧边栏、切页、状态行、样张页）
 
 想看所有控件的状态，可运行 `python run.py --page styleguide` 打开隐藏的样张页。
