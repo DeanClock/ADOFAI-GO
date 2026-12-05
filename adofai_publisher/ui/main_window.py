@@ -73,7 +73,7 @@ from ..level_library import (
     parse_chart_source,
 )
 from ..level_organizer import (
-    build_organize_plan,
+    OrganizePlan,
     infer_organize_root,
     latest_manifest,
     list_organize_manifests,
@@ -116,6 +116,7 @@ from ..workers import (
     ChartDownloadWorker,
     GameOpenWorker,
     LevelLookupWorker,
+    LevelOrganizePreviewWorker,
     LevelOrganizeWorker,
     LevelScanWorker,
     LoginWorker,
@@ -236,6 +237,13 @@ class MainWindow(QMainWindow):
         self._busy = False
         self._browser_job = ""
         self._active_browser_worker: Any = None
+        self._active_upload_worker: BiliUploadWorker | None = None
+        self._active_upload_thread: QThread | None = None
+        self._batch_worker: BatchLevelLookupWorker | None = None
+        self._batch_thread: QThread | None = None
+        self._batch_dialog: BatchBindDialog | None = None
+        self._batch_token: object | None = None
+        self._organize_previews: dict[DiskOrganizerDialog, tuple[object, LevelOrganizePreviewWorker]] = {}
         self._tuf_list_dialog: Any = None
         # 最近一次浏览器/登录失败原文，设置页「复制诊断信息」会带上（脱敏后）。
         self._last_login_error = ""
@@ -367,6 +375,7 @@ class MainWindow(QMainWindow):
 
     def showEvent(self, event) -> None:  # type: ignore[override]
         super().showEvent(event)
+        self.setWindowIcon(QIcon(str(icon_path())))
         if self._window_state_applied:
             return
         self._window_state_applied = True
@@ -1687,12 +1696,11 @@ class MainWindow(QMainWindow):
 
     def _open_disk_organizer(self) -> None:
         root = self._organize_root()
-        plan = build_organize_plan(self.library_db, root)
-        if not plan.items:
+        if not self.library_db.all():
             self.toast.show_message("谱面库没有可整理的条目", "warn")
             return
         dialog = DiskOrganizerDialog(
-            plan,
+            OrganizePlan(str(root)),
             str(self.settings.get("theme") or "dark"),
             undo_available=latest_manifest(organize_history_dir()) is not None,
             parent=self,
@@ -1713,22 +1721,75 @@ class MainWindow(QMainWindow):
         dialog.historyRequested.connect(
             lambda: self._open_organize_history(dialog)
         )
-        dialog.exec()
+        self._refresh_disk_organizer(dialog)
+        try:
+            dialog.exec()
+        finally:
+            self._cancel_organize_preview(dialog)
 
     def _organize_root(self) -> Path:
         return self._level_root()
 
-    def _refresh_disk_organizer(self, dialog: DiskOrganizerDialog) -> None:
+    def _cancel_organize_preview(self, dialog: DiskOrganizerDialog) -> None:
+        pending = self._organize_previews.pop(dialog, None)
+        if pending is not None:
+            pending[1].cancel()
+
+    def _refresh_disk_organizer(
+        self, dialog: DiskOrganizerDialog, *, status_message: str = "",
+    ) -> None:
         if not self._dialog_alive(dialog):
             return
-        self.library_db.load()
-        plan = build_organize_plan(
-            self.library_db,
-            self._organize_root(),
+        self._cancel_organize_preview(dialog)
+        if not getattr(dialog, "_organize_preview_connected", False):
+            dialog.finished.connect(lambda _result: self._cancel_organize_preview(dialog))
+            dialog.destroyed.connect(lambda: self._cancel_organize_preview(dialog))
+            dialog._organize_preview_connected = True
+        dialog._organize_preview_message = status_message
+        loading = "正在生成整理预览…"
+        dialog.set_busy(True, f"{status_message}\n{loading}" if status_message else loading)
+        dialog.refresh_button.setEnabled(True)
+        worker = LevelOrganizePreviewWorker(str(self.library_db.path), str(self._organize_root()))
+        token = object()
+        self._organize_previews[dialog] = (token, worker)
+        self._start_worker(
+            worker,
+            on_finished=lambda plan: self._finish_organize_preview(dialog, token, plan, status_message),
+            on_failed=lambda message: self._fail_organize_preview(dialog, token, message, status_message),
+            on_cancelled=lambda message: self._fail_organize_preview(
+                dialog, token, message, status_message, cancelled=True
+            ),
         )
+
+    def _finish_organize_preview(
+        self, dialog: DiskOrganizerDialog, token: object, plan: OrganizePlan, status_message: str,
+    ) -> None:
+        pending = self._organize_previews.get(dialog)
+        if pending is None or pending[0] is not token:
+            return
+        self._organize_previews.pop(dialog, None)
+        if not self._dialog_alive(dialog) or not dialog.isVisible():
+            return
         dialog.set_plan(plan)
+        dialog.set_busy(False)
         dialog.set_undo_available(latest_manifest(organize_history_dir()) is not None)
-        dialog.set_status("预览已刷新，尚未移动任何文件。")
+        dialog.set_status(status_message or "预览已刷新，尚未移动任何文件。")
+
+    def _fail_organize_preview(
+        self, dialog: DiskOrganizerDialog, token: object, message: str, status_message: str,
+        *, cancelled: bool = False,
+    ) -> None:
+        pending = self._organize_previews.get(dialog)
+        if pending is None or pending[0] is not token:
+            return
+        self._organize_previews.pop(dialog, None)
+        if not self._dialog_alive(dialog) or not dialog.isVisible():
+            return
+        dialog.set_plan(OrganizePlan(str(self._organize_root())))
+        dialog.set_busy(False)
+        outcome = "预览已取消" if cancelled else "预览失败"
+        note = f"{outcome}：{message}"
+        dialog.set_status(f"{status_message}\n{note}" if status_message else note)
 
     def _start_organize_worker(
         self,
@@ -1737,6 +1798,8 @@ class MainWindow(QMainWindow):
         selected_keys: list[str] | None = None,
     ) -> None:
         if not self._dialog_alive(dialog):
+            return
+        if dialog in self._organize_previews:
             return
         dialog.set_busy(
             True,
@@ -1764,27 +1827,20 @@ class MainWindow(QMainWindow):
         self._refresh_library()
         if not self._dialog_alive(dialog):
             return
-        plan = build_organize_plan(
-            self.library_db,
-            self._organize_root(),
-        )
-        dialog.set_plan(plan)
-        dialog.set_busy(False)
-        dialog.set_undo_available(latest_manifest(organize_history_dir()) is not None)
         mode = str(payload.get("mode") or "organize")
         moved = int(payload.get("moved") or 0)
         failed = int(payload.get("failed") or 0)
         verb = "撤销" if mode == "undo" else "整理"
-        message = f"{verb}完成：移动 {moved} 个文件夹，失败 {failed} 个。"
+        message = f"{verb}完成：移动 {moved} 张谱面，失败 {failed} 张。"
         manifest = str(payload.get("manifest_path") or "")
         if manifest:
             message += f"\n清单：{manifest}"
         errors = payload.get("errors") or []
         if errors:
             message += "\n首个错误：" + str(errors[0])
-        dialog.set_status(message)
+        self._refresh_disk_organizer(dialog, status_message=message)
         self.toast.show_message(
-            f"磁盘{verb}完成：{moved} 个文件夹"
+            f"磁盘{verb}完成：{moved} 张谱面"
             + (f"，失败 {failed}" if failed else ""),
             "ok" if not failed else "warn",
             6000,
@@ -1841,7 +1897,9 @@ class MainWindow(QMainWindow):
         )
         dialog.exec()
         if owner is not None and self._dialog_alive(owner):
-            self._refresh_disk_organizer(owner)
+            self._refresh_disk_organizer(
+                owner, status_message=getattr(owner, "_organize_preview_message", "")
+            )
 
     def _refresh_organize_history(
         self,
@@ -1902,27 +1960,27 @@ class MainWindow(QMainWindow):
         self.library_db.load()
         self._refresh_library()
         manifest_path = str(payload.get("manifest_path") or "")
+        moved = int(payload.get("moved") or 0)
+        failed = int(payload.get("failed") or 0)
+        message = f"撤销完成：移回 {moved} 张谱面，失败 {failed} 张。"
+        errors = payload.get("errors") or []
+        if errors:
+            message += "\n首个错误：" + str(errors[0])
         if self._dialog_alive(dialog):
             dialog.set_records(
                 list_organize_manifests(organize_history_dir()),
                 select_path=manifest_path,
             )
             dialog.set_busy(False)
-            moved = int(payload.get("moved") or 0)
-            failed = int(payload.get("failed") or 0)
-            message = f"撤销完成：移回 {moved} 个文件夹，失败 {failed} 个。"
-            errors = payload.get("errors") or []
-            if errors:
-                message += "\n首个错误：" + str(errors[0])
             dialog.set_status(message)
             self.toast.show_message(
-                f"撤销完成：{moved} 个文件夹"
+                f"撤销完成：{moved} 张谱面"
                 + (f"，失败 {failed}" if failed else ""),
                 "ok" if not failed else "warn",
                 6000,
             )
         if owner is not None and self._dialog_alive(owner):
-            self._refresh_disk_organizer(owner)
+            self._refresh_disk_organizer(owner, status_message=message)
 
     def _fail_organize_history_undo(
         self,
@@ -2014,7 +2072,7 @@ class MainWindow(QMainWindow):
             dialog.reject()
             self.toast.show_message("条目已移动或移除，请从谱面库重新打开详情。", "bad", 8000)
             return
-        ok, merged, message = self._bind_entry_to_level(key, level, dialog)
+        ok, merged, message, new_key = self._bind_entry_to_level(key, level, dialog)
         if not ok:
             dialog.reset_bind_action(message)
             return
@@ -2031,6 +2089,7 @@ class MainWindow(QMainWindow):
                 self.toast.show_message("绑定未保存：条目已移动或移除，请从谱面库重新打开详情。", "bad", 8000)
             return
         self._refresh_library()
+        item.entry = self.library_db.get(new_key)
         note = f"，已合并 {merged} 条重复记录" if merged else ""
         self.toast.show_message(f"已绑定 TUF #{level.tuf_id}{note}", "ok")
         dialog.accept()
@@ -2041,7 +2100,7 @@ class MainWindow(QMainWindow):
         level: LevelInfo,
         parent: Any,
         duplicate_mode: str = "ask",
-    ) -> tuple[bool, int, str]:
+    ) -> tuple[bool, int, str, str]:
         duplicates = self.library_db.find_by_tuf(int(level.tuf_id), exclude_key=key)
         merge = False
         if duplicates:
@@ -2052,16 +2111,16 @@ class MainWindow(QMainWindow):
             else:
                 choice = self._ask_duplicate(parent, level, duplicates)
                 if choice == "cancel":
-                    return False, 0, "已取消绑定"
+                    return False, 0, "已取消绑定", key
                 merge = choice == "merge"
         try:
-            self.library_db.bind_tuf(key, level)
-            if merge:
-                for dup_key, _entry in duplicates:
-                    self.library_db.merge_entries(key, dup_key)
-        except (KeyError, OSError) as exc:
-            return False, 0, f"绑定失败：{exc}"
-        return True, len(duplicates) if merge else 0, ""
+            mode = "merge" if merge else "keep" if duplicates else "error"
+            bound = self.library_db.bind_tuf(
+                key, level, duplicate_mode=mode
+            )
+        except (KeyError, OSError, ValueError) as exc:
+            return False, 0, f"绑定失败：{exc}", key
+        return True, len(duplicates) if merge else 0, "", str(bound["key"])
 
     def _ask_duplicate(
         self,
@@ -2100,7 +2159,11 @@ class MainWindow(QMainWindow):
             f"确定解除「{name}」的 TUF 绑定？\n本地文件不会被修改或删除。",
         ) != QMessageBox.StandardButton.Yes:
             return
-        self.library_db.unbind_tuf(key)
+        try:
+            self.library_db.unbind_tuf(key)
+        except (KeyError, OSError, ValueError) as exc:
+            self.toast.show_message(f"解除绑定失败：{exc}", "bad", 8000)
+            return
         if not self._save_library():
             return
         self._refresh_library()
@@ -2180,22 +2243,33 @@ class MainWindow(QMainWindow):
         if level is None:
             dialog.set_tuf_fill_status("补齐失败：TUF 没有返回这张谱面", error=True)
             return
-        entry = self.library_db.get(key) or item.entry or {}
+        entry = self.library_db.get(key)
+        if entry is None or entry.get("path") != (item.entry or {}).get("path"):
+            item.entry = None
+            dialog.reject()
+            self.toast.show_message("条目已移动或移除，请从谱面库重新打开详情。", "bad", 8000)
+            return
         mismatched: list[str] = []
         for field, label in (("song", "曲名"), ("artist", "曲师"), ("charter", "谱师")):
             local_value = str(entry.get(field) or "").strip()
             remote_value = str(getattr(level, field, "") or "").strip()
             if local_value and remote_value and local_value != remote_value:
                 mismatched.append(label)
-        try:
-            self.library_db.bind_tuf(key, level)
-        except (KeyError, OSError) as exc:
-            dialog.set_tuf_fill_status(f"补齐失败：{exc}", error=True)
+        ok, _merged, message, new_key = self._bind_entry_to_level(key, level, dialog)
+        if not ok:
+            dialog.set_tuf_fill_status(f"补齐失败：{message}", error=True)
             return
         if not self._save_library():
+            current = self.library_db.get(key)
+            if current is not None and current.get("path") == (item.entry or {}).get("path"):
+                dialog.refresh_entry(dict(current))
+                dialog.set_tuf_fill_status("补齐未保存，请刷新后重试。", error=True)
+            else:
+                item.entry = None
+                dialog.reject()
             return
         self._refresh_library()
-        updated = self.library_db.get(key) or {}
+        updated = self.library_db.get(new_key) or {}
         item.entry = updated
         new_level = LevelInfo.from_dict(updated)
         if new_level is not None:
@@ -2211,6 +2285,11 @@ class MainWindow(QMainWindow):
         self.toast.show_message(f"已从 TUF 补齐 #{level.tuf_id}", "ok")
 
     def _open_batch_bind(self) -> None:
+        if self._batch_dialog is not None:
+            self._batch_dialog.show()
+            self._batch_dialog.raise_()
+            self._batch_dialog.activateWindow()
+            return
         entries = [entry for entry in self.library_db.all() if not entry.get("tuf_id")]
         if not entries:
             self.toast.show_message("没有未匹配的谱面", "ok")
@@ -2220,8 +2299,6 @@ class MainWindow(QMainWindow):
             str(self.settings.get("theme") or "dark"),
             self,
         )
-        self._batch_worker = None
-        self._batch_dialog: BatchBindDialog | None = None
         dialog.searchRequested.connect(
             lambda targets: self._start_batch_search(dialog, targets)
         )
@@ -2233,49 +2310,72 @@ class MainWindow(QMainWindow):
         try:
             dialog.exec()
         finally:
-            self._batch_dialog = None
-            self._batch_worker = None
+            if self._batch_dialog is dialog:
+                self._stop_batch_search()
+                if self._batch_thread is None or not self._batch_thread.isRunning():
+                    self._batch_dialog = None
 
     def _start_batch_search(self, dialog: BatchBindDialog, targets: list[dict[str, Any]]) -> None:
         if not self._dialog_alive(dialog) or not targets:
             return
-        self._stop_batch_search()
+        if self._batch_worker is not None:
+            return
         worker = BatchLevelLookupWorker(targets)
+        token = object()
+        self._batch_token = token
         self._batch_worker = worker
         self._batch_dialog = dialog
         worker.progress.connect(
-            self._deliver_batch_results,
-            Qt.ConnectionType.QueuedConnection,
+            lambda key, results: _post_to_ui_thread(
+                self, self._deliver_batch_results, token, dialog, key, results
+            )
         )
-        worker.finished.connect(
-            self._deliver_batch_finished,
-            Qt.ConnectionType.QueuedConnection,
+        worker.finished.connect(worker.deleteLater)
+        worker.cancelled.connect(worker.deleteLater)
+        worker.failed.connect(worker.deleteLater)
+        self._batch_thread = self._start_worker(
+            worker,
+            on_thread_finished=lambda: self._settle_batch_search(token, dialog, worker),
         )
-        worker.failed.connect(
-            self._deliver_batch_error,
-            Qt.ConnectionType.QueuedConnection,
-        )
-        self._start_worker(worker)
 
     def _stop_batch_search(self) -> None:
         worker = getattr(self, "_batch_worker", None)
         if worker is not None:
             worker.cancel()
 
-    def _deliver_batch_results(self, key: str, results: list[dict[str, Any]]) -> None:
-        dialog = self._batch_dialog
-        if dialog is not None and self._dialog_alive(dialog):
+    def _deliver_batch_results(
+        self, token: object, dialog: BatchBindDialog, key: str, results: list[dict[str, Any]]
+    ) -> None:
+        if (
+            token is self._batch_token and dialog is self._batch_dialog
+            and self._dialog_alive(dialog) and not dialog._stopping
+        ):
             dialog.set_row_results(key, results)
 
-    def _deliver_batch_finished(self, count: int) -> None:
-        dialog = self._batch_dialog
-        if dialog is not None and self._dialog_alive(dialog):
-            dialog.set_search_finished(count)
-
-    def _deliver_batch_error(self, message: str) -> None:
-        dialog = self._batch_dialog
-        if dialog is not None and self._dialog_alive(dialog):
-            dialog.set_error(message)
+    def _settle_batch_search(
+        self, token: object, dialog: BatchBindDialog, worker: BatchLevelLookupWorker
+    ) -> None:
+        if token is not self._batch_token or worker is not self._batch_worker:
+            return
+        thread = self._batch_thread
+        if thread is not None and thread.isRunning():
+            return
+        outcome = worker.outcome or {"kind": "failed", "message": "搜索未正常完成"}
+        self._batch_worker = None
+        self._batch_thread = None
+        self._batch_token = None
+        if thread is not None:
+            self._jobs.pop(thread, None)
+        if dialog is self._batch_dialog and self._dialog_alive(dialog):
+            if outcome["kind"] == "finished":
+                dialog.set_search_finished(outcome["count"])
+            elif outcome["kind"] == "cancelled":
+                dialog.set_search_cancelled(outcome["count"])
+            else:
+                dialog.set_error(outcome["message"])
+            dialog.search_thread_finished()
+            if not dialog.isVisible():
+                self._batch_dialog = None
 
     def _bind_batch_entries(
         self,
@@ -2317,7 +2417,7 @@ class MainWindow(QMainWindow):
             if not level.tuf_id:
                 skipped += 1
                 continue
-            ok, _merged, _message = self._bind_entry_to_level(key, level, dialog, mode)
+            ok, _merged, _message, _new_key = self._bind_entry_to_level(key, level, dialog, mode)
             if ok:
                 bound_keys.add(key)
             else:
@@ -2665,6 +2765,8 @@ class MainWindow(QMainWindow):
         self.status_line.show_message(text)
 
     def _on_upload_needs_login(self, text: str) -> None:
+        self.publish_panel.set_login_pending(text)
+        self.status_line.show_message("等待 B 站登录，可取消本次上传")
         self.toast.show_message(text, "warn", 6000)
 
     def _on_check_button(self) -> None:
@@ -2878,12 +2980,42 @@ class MainWindow(QMainWindow):
         worker.needs_manual.connect(self._on_upload_needs_manual)
         worker.manual_resolved.connect(self.publish_panel.clear_manual_pending)
         self._active_browser_worker = worker
-        self._start_worker(
+        self._active_upload_worker = worker
+        self._browser_job = "upload"
+        self._active_upload_thread = self._start_worker(
             worker,
-            on_finished=self._on_upload_finished,
-            on_failed=self._on_upload_failed,
-            on_thread_finished=self._on_browser_job_finished,
+            on_thread_finished=lambda: self._settle_upload_job(worker),
         )
+
+    def _collect_completed_upload(self) -> None:
+        worker = self._active_upload_worker
+        thread = self._active_upload_thread
+        if worker is not None and thread is not None and not thread.isRunning():
+            self._settle_upload_job(worker)
+
+    def _settle_upload_job(self, worker: BiliUploadWorker) -> None:
+        if self._active_upload_worker is not worker:
+            return
+        thread = self._active_upload_thread
+        if thread is not None and thread.isRunning():
+            return
+        outcome = worker.outcome
+        if outcome is None:
+            return
+        self._active_upload_worker = None
+        self._active_upload_thread = None
+        try:
+            if outcome["kind"] == "finished":
+                self._on_upload_finished(outcome["data"])
+            elif outcome["kind"] == "cancelled":
+                self._on_upload_cancelled(outcome["message"])
+            else:
+                self._on_upload_failed(outcome["message"])
+            for warning in outcome.get("warnings", ()):
+                self.publish_panel.append_log("浏览器清理提示：" + warning)
+        finally:
+            self.publish_panel.set_busy(False)
+            self._on_browser_job_finished()
 
     def _on_upload_needs_manual(self, message: str) -> None:
         self.publish_panel.set_manual_pending(message)
@@ -2911,7 +3043,6 @@ class MainWindow(QMainWindow):
         self.status_line.show_message("正在取消上传…")
 
     def _on_upload_finished(self, data: dict[str, Any]) -> None:
-        self.publish_panel.set_busy(False)
         bvid = str(data.get("bvid") or "")
         self.publish_panel.set_progress(100)
         bili_only = self._publish_mode() == "bili_only"
@@ -2943,7 +3074,6 @@ class MainWindow(QMainWindow):
         self._save_upload_record(status)
 
     def _on_upload_failed(self, message: str) -> None:
-        self.publish_panel.set_busy(False)
         detail = clean_browser_error(message)
         self.publish_panel.append_log("× " + detail)
         logging.getLogger("adofai").error(
@@ -2951,12 +3081,21 @@ class MainWindow(QMainWindow):
         )
         if self.draft.video_path or self.draft.title:
             self._save_upload_record("draft", last_error=detail[:500])
-        self._show_error_dialog(
-            "B 站上传失败",
-            friendly_browser_error(message),
-            detail,
-        )
+        if not self._closing and not self._close_decision_active:
+            self._show_error_dialog(
+                "B 站上传失败",
+                friendly_browser_error(message),
+                detail,
+            )
         self.status_line.show_message("B 站上传失败")
+
+    def _on_upload_cancelled(self, message: str) -> None:
+        self.publish_panel.append_log(message)
+        if self.draft.video_path or self.draft.title:
+            self._save_upload_record("draft")
+        self.status_line.show_message(message)
+        if not self._closing and not self._close_decision_active:
+            self.toast.show_message(message, "info")
 
     def _save_upload_record(self, status: str, **extra: Any) -> dict[str, Any]:
         """把本次上传结果落库：已有草稿记录就更新，否则新建一条。"""
@@ -4273,6 +4412,7 @@ class MainWindow(QMainWindow):
 
     def _prepare_close(self) -> bool:
         self._install_update_on_close = False
+        self._collect_completed_upload()
         self._collect_completed_update()
         self._prune_jobs()
         running = [thread for thread in self._jobs if thread.isRunning()]
@@ -4302,6 +4442,7 @@ class MainWindow(QMainWindow):
                 thread.quit()
             for thread in running:
                 thread.wait(6000)
+            self._collect_completed_upload()
             self._collect_completed_update()
             if any(thread.isRunning() for thread in running):
                 QMessageBox.warning(self, "任务仍在收尾", "尚有后台任务未安全停止，应用暂不退出，请稍后重试。")
@@ -4345,6 +4486,7 @@ class MainWindow(QMainWindow):
                 except OSError as exc:
                     QMessageBox.warning(self, "暂未退出", f"保存设置失败，应用未退出，也未启动更新安装。\n{exc}")
                 else:
+                    self._collect_completed_upload()
                     # 后续模态框也可能运行回调；最终接受关闭前再看实际线程。
                     if any(thread.isRunning() for thread in self._jobs):
                         QMessageBox.warning(self, "任务仍在收尾", "后台任务尚未停止，应用暂不退出，请稍后重试。")

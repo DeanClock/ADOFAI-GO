@@ -406,7 +406,7 @@ def test_scan_indexes_zip_package_as_one_chart(tmp_path):
     assert entry["band"] == "P10"
 
 
-def test_scan_skips_zip_when_extracted_copy_exists(tmp_path):
+def test_scan_keeps_zip_when_same_named_directory_has_different_content(tmp_path):
     folder = tmp_path / "Unranked" / "Album"
     folder.mkdir(parents=True)
     with zipfile.ZipFile(folder / "Leaf - Song.zip", "w") as archive:
@@ -422,8 +422,10 @@ def test_scan_skips_zip_when_extracted_copy_exists(tmp_path):
     db.scan(tmp_path)
     entries = db.all()
 
-    assert len(entries) == 1
-    assert entries[0]["path"] == str(extracted / "level.adofai")
+    assert len(entries) == 2
+    assert {entry["path"] for entry in entries} == {
+        str(extracted / "level.adofai"), str(folder / "Leaf - Song.zip")
+    }
 
 
 def test_scan_keeps_multiple_archives_in_same_folder(tmp_path):
@@ -522,7 +524,8 @@ def test_bind_tuf_keeps_local_location(tmp_path):
         ),
     )
 
-    assert bound["key"] == key
+    assert bound["key"] == "tuf:17776"
+    assert db.get(key) is None
     assert bound["tuf_id"] == 17776
     assert bound["path"] == str(chart)
     assert bound["folder"] == str(folder)
@@ -554,7 +557,7 @@ def test_merge_entries_keeps_local_path_and_unions_tags(tmp_path):
         downloaded,
     )
 
-    db.bind_tuf(
+    bound = db.bind_tuf(
         local_entry["key"],
         LevelInfo(
             tuf_id=17776,
@@ -562,12 +565,13 @@ def test_merge_entries_keeps_local_path_and_unions_tags(tmp_path):
             difficulty="P10",
             tags=[{"id": 1, "name": "tech"}],
         ),
+        duplicate_mode="keep",
     )
-    merged = db.merge_entries(local_entry["key"], "tuf:17776")
+    merged = db.merge_entries(bound["key"], "tuf:17776")
 
     entries = db.all()
     assert len(entries) == 1
-    assert merged["key"] == local_entry["key"]
+    assert merged["key"] == "tuf:17776"
     assert merged["path"] == str(local_chart)
     assert merged["folder"] == str(local_folder)
     assert [tag["name"] for tag in merged["tags"]] == ["tech", "vfx"]
@@ -582,12 +586,12 @@ def test_unbind_tuf_clears_metadata_but_keeps_file(tmp_path):
         chart,
         {"source": "scan"},
     )
-    db.bind_tuf(
+    bound = db.bind_tuf(
         entry["key"],
         LevelInfo(tuf_id=17776, song="Bound", dl_link="https://example.test/x.ard"),
     )
 
-    db.unbind_tuf(entry["key"])
+    entry = db.unbind_tuf(bound["key"])
 
     assert entry["tuf_id"] is None
     assert entry["dl_link"] == ""
@@ -604,7 +608,7 @@ def test_rescan_keeps_bound_tuf_metadata(tmp_path):
     db = LevelLibraryDB(tmp_path / "library.json")
     entry = db.upsert(LevelInfo(song="Song", difficulty="P10"), chart, {"folder": str(folder)})
     key = entry["key"]
-    db.bind_tuf(
+    bound = db.bind_tuf(
         key,
         LevelInfo(
             tuf_id=17776,
@@ -619,7 +623,7 @@ def test_rescan_keeps_bound_tuf_metadata(tmp_path):
 
     db.scan(tmp_path)
 
-    rescan = db.get(key)
+    rescan = db.get(bound["key"])
     assert rescan is not None
     assert rescan["tuf_id"] == 17776
     assert rescan["base_score"] == 12.5
@@ -1321,7 +1325,7 @@ def test_rescan_bound_entry_keeps_tuf_metadata_and_refreshes_local_numbers(tmp_p
     db = LevelLibraryDB(tmp_path / "library.json")
     db.scan(tmp_path)
     key = db.all()[0]["key"]
-    db.bind_tuf(
+    bound = db.bind_tuf(
         key,
         LevelInfo(
             tuf_id=15269,
@@ -1344,6 +1348,7 @@ def test_rescan_bound_entry_keeps_tuf_metadata_and_refreshes_local_numbers(tmp_p
             raw={"id": 15269},
         ),
     )
+    key = bound["key"]
     db.assign_collection(key, "手动合集")
     db.get(key)["review_status"] = "pending"
 
@@ -1399,7 +1404,7 @@ def test_rescan_bound_entry_with_broken_file_keeps_numbers_and_metadata(tmp_path
     db = LevelLibraryDB(tmp_path / "library.json")
     db.scan(tmp_path)
     key = db.all()[0]["key"]
-    db.bind_tuf(key, LevelInfo(tuf_id=15269, song="TUF Song", difficulty="P10"))
+    key = db.bind_tuf(key, LevelInfo(tuf_id=15269, song="TUF Song", difficulty="P10"))["key"]
 
     chart.write_text("{broken", encoding="utf-8")
     db.scan(tmp_path)

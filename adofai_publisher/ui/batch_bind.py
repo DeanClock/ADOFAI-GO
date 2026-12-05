@@ -58,6 +58,8 @@ class BatchBindDialog(QDialog):
         self._completed = 0
         self._total = 0
         self._searching = False
+        self._stopping = False
+        self._pending_close_result: int | None = None
         self.setObjectName("BatchBindDialog")
         self.setWindowTitle("批量绑定助手")
         self.resize(1080, 680)
@@ -73,7 +75,8 @@ class BatchBindDialog(QDialog):
         title.setObjectName("PageTitle")
         layout.addWidget(title)
         hint = QLabel(
-            "先自动搜索候选，再复核每行的候选与勾选状态。绑定只更新谱面库，不移动或重命名本地文件。"
+            "先自动搜索候选，再复核每行的候选与勾选状态。多候选或仅名称匹配需点击选择，"
+            "确认 TUF 编号、变体和评级。绑定只更新谱面库，不移动或重命名本地文件。"
         )
         hint.setObjectName("Faint")
         hint.setWordWrap(True)
@@ -216,11 +219,14 @@ class BatchBindDialog(QDialog):
         return targets
 
     def _start_search(self) -> None:
+        if self._searching:
+            return
         targets = self.targets()
         if not targets:
             self.summary.setText("没有可搜索的未匹配谱面")
             return
         self._searching = True
+        self._stopping = False
         self._completed = 0
         self._total = len(targets)
         self.progress.setRange(0, self._total)
@@ -228,6 +234,7 @@ class BatchBindDialog(QDialog):
         self.progress.show()
         self.progress_label.setText(f"0 / {self._total}")
         self.search_button.setEnabled(False)
+        self.bind_button.setEnabled(False)
         self.stop_button.setEnabled(True)
         self._matches.clear()
         self._selected.clear()
@@ -246,7 +253,11 @@ class BatchBindDialog(QDialog):
         self.searchRequested.emit(targets)
 
     def _stop_search(self) -> None:
+        if not self._searching or self._stopping:
+            return
+        self._stopping = True
         self.stop_button.setEnabled(False)
+        self.bind_button.setEnabled(False)
         self.progress_label.setText("正在停止…")
         self.cancelSearchRequested.emit()
 
@@ -272,9 +283,7 @@ class BatchBindDialog(QDialog):
             if match.selected is not None:
                 candidate.setText(self._candidate_label(match.selected))
             elif match.candidates:
-                candidate.setText(
-                    f"点击选择 · 最佳 {self._candidate_label(match.candidates[0].level)}"
-                )
+                candidate.setText("未选择 · 点击核对候选")
             else:
                 candidate.setText("无候选 · 点击查看")
             candidate.setToolTip(self._row_tooltip(match))
@@ -294,7 +303,8 @@ class BatchBindDialog(QDialog):
             if check is not None:
                 check.setCheckState(Qt.CheckState.Checked)
         elif match.kind == "numeric_multi":
-            status.setText(f"数值相同 · {match.equal_count} 张")
+            label = "多评级歧义" if match.rating_ambiguous else "数值相同"
+            status.setText(f"{label} · {match.equal_count} 张 · 需选择")
             tone = "warning"
             if check is not None:
                 check.setCheckState(Qt.CheckState.Unchecked)
@@ -328,6 +338,7 @@ class BatchBindDialog(QDialog):
 
     def set_search_finished(self, count: int) -> None:
         self._searching = False
+        self._stopping = False
         self.search_button.setEnabled(True)
         self.stop_button.setEnabled(False)
         self.progress.hide()
@@ -337,21 +348,46 @@ class BatchBindDialog(QDialog):
         )
         self._update_bind_button()
 
+    def set_search_cancelled(self, _count: int) -> None:
+        self._searching = False
+        self._stopping = False
+        self.search_button.setEnabled(True)
+        self.stop_button.setEnabled(False)
+        self.progress.hide()
+        self.progress_label.setText("")
+        for key, row in self._rows.items():
+            if key not in self._matches:
+                self.table.item(row, 3).setText("未搜索")
+                self.table.item(row, 3).setToolTip("本次搜索已停止")
+                self.table.item(row, 4).setText("已停止 · 未搜索")
+        self.summary.setText(
+            f"搜索已停止：{self._completed} / {self._total} 条 · {self._summary_text()}"
+        )
+        self._update_bind_button()
+
+    def search_thread_finished(self) -> None:
+        if self._pending_close_result is not None:
+            result = self._pending_close_result
+            self._pending_close_result = None
+            self.done(result)
+
     def set_error(self, message: str) -> None:
         self._searching = False
+        self._stopping = False
         self.search_button.setEnabled(True)
         self.stop_button.setEnabled(False)
         self.progress.hide()
         self.progress_label.setText("")
         self.summary.setText(message or "搜索失败")
+        self._update_bind_button()
 
     @staticmethod
-    def _candidate_label(level: LevelInfo) -> str:
+    def _candidate_label(level: LevelInfo, *, compact: bool = True) -> str:
         song = (level.song or "(未命名)").strip()
-        if len(song) > 34:
+        if compact and len(song) > 34:
             song = song[:33] + "…"
         charter = (level.charter or "未知谱师").strip()
-        if len(charter) > 18:
+        if compact and len(charter) > 18:
             charter = charter[:17] + "…"
         return (
             f"#{level.tuf_id} · {song} · "
@@ -361,6 +397,14 @@ class BatchBindDialog(QDialog):
     @staticmethod
     def _row_tooltip(match: RowMatch) -> str:
         lines: list[str] = []
+        if match.kind == "numeric_multi":
+            if match.rating_ambiguous:
+                lines.append("多评级歧义：数值相同的候选含不同评级，当前数值无法区分。")
+            else:
+                lines.append("多个候选数值相同，当前数值无法确定唯一 TUF 记录。")
+            lines.append("请核对 TUF 编号、完整名称中的变体及评级，手动选择后再确认绑定。")
+        elif match.kind == "name_only":
+            lines.append("名称相似度仅供参考，请核对变体与评级后手动选择。")
         if match.local is not None:
             lines.append(
                 f"本地数值：{format_local_quad(match.local)}"
@@ -421,7 +465,7 @@ class BatchBindDialog(QDialog):
             menu.addSeparator()
             for item in candidates:
                 level = item.level
-                label = self._candidate_label(level)
+                label = self._candidate_label(level, compact=False)
                 if item.equal:
                     label = "✓ " + label
                 action = menu.addAction(label)
@@ -481,8 +525,12 @@ class BatchBindDialog(QDialog):
                     level, local_numbers(entry) if isinstance(entry, dict) else None
                 )
             if compare.complete and compare.equal:
-                note = "数值一致"
-                tone = "success"
+                if match is not None and match.kind == "numeric_multi":
+                    note = "请确认变体与评级"
+                    tone = "warning"
+                else:
+                    note = "数值一致"
+                    tone = "success"
             elif compare.complete:
                 note = "数值不同"
                 tone = "warning"
@@ -518,12 +566,41 @@ class BatchBindDialog(QDialog):
         bindings = self.selected_bindings()
         if not bindings:
             return
-        answer = QMessageBox.question(
-            self,
-            "批量绑定",
-            f"将绑定 {len(bindings)} 条谱面到对应的 TUF 编号。\n"
-            "绑定只更新谱面库，不会移动或重命名本地文件。继续？",
+        manual_count = 0
+        for key, level in bindings:
+            match = self._matches.get(key)
+            if (
+                match is None
+                or match.selected is None
+                or str(match.selected.tuf_id) != str(level.tuf_id)
+            ):
+                manual_count += 1
+        manual_note = (
+            f"其中 {manual_count} 条为人工选择，请确认所选 TUF 编号、变体和评级。\n"
+            if manual_count else ""
         )
+        confirmation = QMessageBox(self)
+        confirmation.setWindowTitle("批量绑定")
+        confirmation.setIcon(QMessageBox.Icon.Question)
+        confirmation.setTextFormat(Qt.TextFormat.PlainText)
+        confirmation.setText(
+            f"将绑定 {len(bindings)} 条谱面到对应的 TUF 编号。\n"
+            f"{manual_note}绑定只更新谱面库，不会移动或重命名本地文件。继续？",
+        )
+        confirmation.setInformativeText("可展开详细信息，核对全部绑定的本地谱面及 TUF 候选。")
+        confirmation.setDetailedText(
+            "\n".join(
+                f"{self.table.item(self._rows[key], 1).text()} → "
+                f"{self._candidate_label(level, compact=False)}"
+                for key, level in bindings
+            )
+        )
+        confirmation.setStandardButtons(
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+        confirmation.setDefaultButton(QMessageBox.StandardButton.No)
+        answer = confirmation.exec()
+        confirmation.deleteLater()
         if answer != QMessageBox.StandardButton.Yes:
             self._update_bind_button()
             return
@@ -565,5 +642,21 @@ class BatchBindDialog(QDialog):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._searching:
-            self.cancelSearchRequested.emit()
+            self.done(QDialog.DialogCode.Rejected)
+            event.ignore()
+            return
         super().closeEvent(event)
+
+    def reject(self) -> None:
+        self.done(QDialog.DialogCode.Rejected)
+
+    def accept(self) -> None:
+        self.done(QDialog.DialogCode.Accepted)
+
+    def done(self, result: int) -> None:
+        if self._searching:
+            if self._pending_close_result is None:
+                self._pending_close_result = result
+            self._stop_search()
+            return
+        super().done(result)

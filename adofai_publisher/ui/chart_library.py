@@ -1604,7 +1604,7 @@ class ChartDetailDialog(QDialog):
         if item.source == "local" and item.entry and item.entry.get("key"):
             remove = QPushButton("从谱面库移除")
             remove.setObjectName("DangerButton")
-            remove.clicked.connect(lambda: self.removeRequested.emit(str(item.entry.get("key"))))
+            remove.clicked.connect(lambda: self._emit_entry_key(self.removeRequested))
             actions.addWidget(remove)
         if item.source == "local" and item.entry and (
             item.entry.get("folder") or item.entry.get("path")
@@ -1824,6 +1824,11 @@ class ChartDetailDialog(QDialog):
         else:
             self._note_label.hide()
 
+    def _emit_entry_key(self, signal: Any) -> None:
+        key = str((self.item.entry or {}).get("key") or "")
+        if key:
+            signal.emit(key)
+
     def refresh_entry(self, entry: dict[str, Any], note: str = "") -> None:
         """用谱面库里的最新条目刷新弹窗，不关闭窗口。"""
         self.item.entry = entry
@@ -1997,12 +2002,12 @@ class ChartDetailDialog(QDialog):
             self._tuf_fill_button = QPushButton("从 TUF 补齐信息")
             self._tuf_fill_button.setObjectName("PrimaryButton")
             self._tuf_fill_button.clicked.connect(
-                lambda: self.tufFillRequested.emit(key)
+                lambda: self._emit_entry_key(self.tufFillRequested)
             )
             self._tuf_unbind_button = QPushButton("解除绑定")
             self._tuf_unbind_button.setObjectName("GhostButton")
             self._tuf_unbind_button.clicked.connect(
-                lambda: self.unbindRequested.emit(key)
+                lambda: self._emit_entry_key(self.unbindRequested)
             )
             row = QHBoxLayout()
             row.addWidget(self._tuf_bind_label, 1)
@@ -2757,6 +2762,9 @@ class ChartLibraryPage(QWidget):
         self.local_sort_combo.addItem("最近更新", "recent")
         self.local_sort_combo.addItem("名称排序", "name")
         self.local_sort_combo.addItem("难度排序", "difficulty")
+        self.local_sort_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToContents
+        )
         self.local_sort_combo.currentIndexChanged.connect(self._apply_local_filter)
 
         self.local_order_button = QPushButton("↓ 降序")
@@ -2772,21 +2780,33 @@ class ChartLibraryPage(QWidget):
         self.queue_button.setObjectName("GhostButton")
         self.queue_button.clicked.connect(lambda: self.queueRequested.emit())
 
-        reset_local = QPushButton("重置筛选")
-        reset_local.setObjectName("GhostButton")
-        reset_local.clicked.connect(self._reset_local_filters)
-        self._responsive_grids.append((slider_layout, [self.local_difficulty_slider,
-            self.local_sort_combo, self.local_order_button, self.local_random_button,
-            self.queue_button, reset_local], 6, 3))
+        self.local_reset_button = QPushButton("重置筛选")
+        self.local_reset_button.setObjectName("GhostButton")
+        self.local_reset_button.clicked.connect(self._reset_local_filters)
+        self._local_tool_actions = [
+            self.local_sort_combo,
+            self.local_order_button,
+            self.local_random_button,
+            self.queue_button,
+            self.local_reset_button,
+        ]
+        for control in self._local_tool_actions:
+            control.setSizePolicy(
+                QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed
+            )
+        self._local_tool_controls = [
+            self.local_difficulty_slider,
+            *self._local_tool_actions,
+        ]
         self._local_filter_controls = [self.local_filter_combo, self.local_category_combo,
             self.local_collection_combo, self.local_sort_combo, self.local_order_button,
-            self.local_random_button, self.queue_button, reset_local]
+            self.local_random_button, self.queue_button, self.local_reset_button]
         filters_layout.addWidget(slider_row)
         # 筛选收起后，常用次要操作仍可直接从具名工具菜单执行。
         self.local_tools_menu.addSeparator()
         for text, button in (("随机抽谱", self.local_random_button),
                              ("待投稿队列", self.queue_button),
-                             ("重置筛选", reset_local)):
+                             ("重置筛选", self.local_reset_button)):
             self.local_tools_menu.addAction(text, button.click)
 
         self.local_status = QLabel("下载或导入的谱面会出现在这里，Enter 或双击查看详情；Ctrl / Shift 多选")
@@ -2886,6 +2906,7 @@ class ChartLibraryPage(QWidget):
     def _reflow_local_filters(self) -> None:
         if not hasattr(self, "local_filters_area"):
             return
+        self._reflow_local_tool_row()
         compact = self.height() < 650
         if compact != self._local_filters_compact:
             self._local_filters_compact = compact
@@ -2903,6 +2924,79 @@ class ChartLibraryPage(QWidget):
         natural_height = self.local_filters_content.minimumSizeHint().height()
         height_limit = max(80, min(160, self.height() - 400)) if compact else natural_height
         self.local_filters_area.setFixedHeight(min(natural_height, height_limit))
+
+    def _reflow_local_tool_row(self) -> None:
+        """优先把横向空间留给难度滑块，操作控件保持完整标签宽度。"""
+        if not hasattr(self, "_local_tool_controls"):
+            return
+        layout = self.local_sort_panel.layout()
+        if not isinstance(layout, QGridLayout):
+            return
+        for control in self._local_tool_controls:
+            layout.removeWidget(control)
+        for column in range(10):
+            layout.setColumnStretch(column, 0)
+            layout.setColumnMinimumWidth(column, 0)
+
+        for control in self._local_tool_actions:
+            control.ensurePolished()
+            width = max(
+                control.sizeHint().width(),
+                control.minimumSizeHint().width(),
+            )
+            control.setFixedWidth(width)
+        action_widths = [control.width() for control in self._local_tool_actions]
+
+        margins = layout.contentsMargins()
+        # 父布局可能要到下一次 activate 才更新子项宽度；按页面实际宽度估算，
+        # 避免默认窗口短暂误判为窄屏并多排一行。
+        available = self.width() - 2 * metrics().page_pad_x - 12
+        available = max(1, available - margins.left() - margins.right())
+        spacing = max(0, layout.horizontalSpacing())
+        inline_width = (
+            self.local_difficulty_slider.minimumWidth()
+            + sum(action_widths)
+            + spacing * (len(action_widths) + 1)
+        )
+
+        if inline_width <= available:
+            layout.addWidget(self.local_difficulty_slider, 0, 0)
+            layout.setColumnStretch(0, 1)
+            for column, control in enumerate(self._local_tool_actions, start=1):
+                layout.addWidget(
+                    control,
+                    0,
+                    column,
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                )
+                layout.setColumnMinimumWidth(column, control.width())
+            return
+
+        columns = 1
+        for candidate in range(len(action_widths), 0, -1):
+            column_widths = [0] * candidate
+            for index, width in enumerate(action_widths):
+                column_widths[index % candidate] = max(
+                    column_widths[index % candidate], width
+                )
+            if (
+                sum(column_widths)
+                + spacing * max(0, candidate - 1)
+                <= available
+            ):
+                columns = candidate
+                break
+        layout.addWidget(
+            self.local_difficulty_slider, 0, 0, 1, columns
+        )
+        layout.setColumnStretch(columns - 1, 1)
+        for index, control in enumerate(self._local_tool_actions):
+            layout.addWidget(
+                control,
+                1 + index // columns,
+                index % columns,
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            )
 
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)

@@ -42,10 +42,12 @@ def _tuf(
     midspin=25,
     auto=0,
     drop=(),
+    difficulty="P10",
 ):
     raw = {
         "id": level_id,
         "song": song,
+        "difficulty": difficulty,
         "bpm": bpm,
         "tilecount": tilecount,
         "midspinCount": midspin,
@@ -296,7 +298,7 @@ def test_unique_numeric_match_autochecks_even_with_zero_name_similarity():
     assert match.equal_count == 1
 
 
-def test_multiple_numeric_matches_preselect_best_name_but_do_not_autocheck():
+def test_multiple_numeric_matches_keep_name_order_without_preselection():
     match = classify_candidates(
         _entry(song="Time Leaper"),
         [
@@ -308,9 +310,50 @@ def test_multiple_numeric_matches_preselect_best_name_but_do_not_autocheck():
     assert match.kind == "numeric_multi"
     assert match.auto_check is False
     assert match.equal_count == 2
-    assert match.selected is not None
-    assert match.selected.tuf_id == 1
+    assert match.selected is None
     assert [item.level.tuf_id for item in match.candidates[:2]] == [1, 2]
+
+
+@pytest.mark.parametrize(
+    ("songs", "ratings", "rating_ambiguous"),
+    [
+        (("Synthetic Song", "Synthetic Song"), ("U15", "U14"), True),
+        (("Synthetic Song", "Synthetic Song"), ("U5", "G8"), True),
+        (("Synthetic Song", "Synthetic Song (Nerfed)"), ("G8", "G8"), False),
+    ],
+)
+@pytest.mark.parametrize("reverse", [False, True])
+def test_equal_numbers_do_not_choose_rating_or_variant(songs, ratings, rating_ambiguous, reverse):
+    levels = [
+        _tuf(level_id=number, song=song, difficulty=rating)
+        for number, song, rating in zip((17, 42), songs, ratings)
+    ]
+    if reverse:
+        levels.reverse()
+
+    match = classify_candidates(_entry(song=songs[0]), levels)
+
+    assert match.kind == "numeric_multi"
+    assert match.selected is None
+    assert match.auto_check is False
+    assert match.equal_count == 2
+    assert match.rating_ambiguous is rating_ambiguous
+    assert {item.level.tuf_id for item in match.candidates} == {17, 42}
+
+
+def test_rating_ambiguity_counts_candidates_beyond_menu_limit():
+    levels = [
+        _tuf(level_id=number, difficulty="U15") for number in range(1, 21)
+    ]
+    levels.append(_tuf(level_id=21, difficulty="U14"))
+
+    match = classify_candidates(_entry(), levels)
+
+    assert len(match.candidates) == 20
+    assert match.equal_count == 21
+    assert match.rating_ambiguous is True
+    assert match.selected is None
+    assert not match.auto_check
 
 
 def test_name_only_match_never_autochecks():
@@ -321,8 +364,7 @@ def test_name_only_match_never_autochecks():
 
     assert match.kind == "name_only"
     assert match.auto_check is False
-    assert match.selected is not None
-    assert match.selected.tuf_id == 10808
+    assert match.selected is None
     assert match.best_score == 1.0
 
 
@@ -407,17 +449,17 @@ def test_same_score_candidates_sort_by_id_in_each_numeric_group(numeric_equal):
 
     assert [item.level.tuf_id for item in match.candidates] == [1, 3, 9]
     assert [item.score for item in match.candidates] == [1.0, 1.0, 1.0]
-    assert match.selected is levels[-1]
+    assert match.selected is None
     assert match.kind == ("numeric_multi" if numeric_equal else "name_only")
     assert match.equal_count == (3 if numeric_equal else 0)
     assert match.auto_check is False
 
 
 @pytest.mark.parametrize(
-    ("song", "score", "preselected"),
-    [("abcdefwxyz", 0.6, True), ("abcdefwxyzz", 12 / 21, False)],
+    ("song", "score"),
+    [("abcdefwxyz", 0.6), ("abcdefwxyzz", 12 / 21)],
 )
-def test_name_preselection_at_real_similarity_threshold(song, score, preselected):
+def test_name_similarity_never_replaces_manual_selection(song, score):
     candidate = _tuf(song=song, bpm=300)
 
     match = classify_candidates(_entry(song="abcdefghij"), [candidate])
@@ -425,7 +467,7 @@ def test_name_preselection_at_real_similarity_threshold(song, score, preselected
     assert match.candidates[0].score == score
     assert match.best_score == score
     assert match.kind == "name_only"
-    assert match.selected is (candidate if preselected else None)
+    assert match.selected is None
     assert match.equal_count == 0
     assert match.auto_check is False
 
@@ -451,7 +493,7 @@ def test_small_menu_preserves_full_decision_and_counts_visible_incomplete(
     assert [item.level.tuf_id for item in match.candidates] == visible_ids
     assert match.equal_count == equal_count
     assert match.kind == {0: "name_only", 1: "numeric_unique", 3: "numeric_multi"}[equal_count]
-    assert match.selected is (equal[0] if equal else others[0])
+    assert match.selected is (equal[0] if equal_count == 1 else None)
     assert match.auto_check is (equal_count == 1)
     # 数值全等组优先，因此菜单首项不一定是名称分数最高的候选。
     assert match.best_score == (0.0 if equal else 1.0)
@@ -486,25 +528,24 @@ def test_similarity_preserves_normalization_direction_and_defaults(left, right, 
 
 
 @pytest.mark.parametrize(
-    ("entry", "song", "score", "preselected"),
+    ("entry", "song", "score"),
     [
-        (_entry(song=" TiME - Leaper!"), "time_leaper", 1.0, True),
-        (_entry(song="Straße"), "STRASSE", 1.0, True),
-        (_entry(song="<b>Time Leaper</b>"), "time_leaper", 1.0, True),
+        (_entry(song=" TiME - Leaper!"), "time_leaper", 1.0),
+        (_entry(song="Straße"), "STRASSE", 1.0),
+        (_entry(song="<b>Time Leaper</b>"), "time_leaper", 1.0),
         (
             _entry(song="", path="C:/levels/Time-Leaper.adofai"),
             "time_leaper",
             1.0,
-            True,
         ),
-        (_entry(song=" \t", path=""), "song", 0.0, False),
-        (_entry(song="song"), "", 0.0, False),
-        (_entry(song="", path=""), "", 0.0, False),
-        (_entry(song="tide"), "diet", 0.25, False),
-        (_entry(song="diet"), "tide", 0.5, False),
+        (_entry(song=" \t", path=""), "song", 0.0),
+        (_entry(song="song"), "", 0.0),
+        (_entry(song="", path=""), "", 0.0),
+        (_entry(song="tide"), "diet", 0.25),
+        (_entry(song="diet"), "tide", 0.5),
     ],
 )
-def test_name_scoring_preserves_complete_row_decision(entry, song, score, preselected):
+def test_name_scoring_preserves_complete_row_decision(entry, song, score):
     candidate = _tuf(song=song, bpm=300)
 
     match = classify_candidates(entry, [candidate])
@@ -520,7 +561,7 @@ def test_name_scoring_preserves_complete_row_decision(entry, song, score, presel
                 ),
             )
         ],
-        selected=candidate if preselected else None,
+        selected=None,
         auto_check=False,
         local=LocalNumbers(350.0, 2604, 25, 0, 2629),
         local_missing=(),
@@ -553,7 +594,7 @@ def test_each_row_normalizes_local_name_once_and_only_scores_unique_candidates(m
         assert [item.score for item in match.candidates] == [1.0, 1.0, 1.0]
         assert match.kind == "numeric_multi"
         assert match.equal_count == 3
-        assert match.selected is levels[0]
+        assert match.selected is None
         assert match.auto_check is False
 
     # 每行独立规范化一次本地名；无效项和重复 ID 不触发候选名规范化。

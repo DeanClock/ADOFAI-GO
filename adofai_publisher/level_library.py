@@ -1,16 +1,19 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import re
+import stat
 import uuid
 import threading
+import zipfile
 from copy import deepcopy
 from collections import Counter
 from datetime import datetime
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Iterator
 
 from .ard_parser import (
     ARDProfile,
@@ -35,6 +38,10 @@ LIBRARY_SCHEMA_VERSION = 4
 _REPARSABLE_SOURCES = frozenset({"scan", "analyze"})
 
 ARCHIVE_SUFFIXES = (".zip", ".adozip")
+_COPY_CHUNK_SIZE = 1024 * 1024
+_COPY_MAX_FILES = 10000
+_COPY_MAX_BYTES = 512 * 1024 * 1024
+_COPY_SCAN_BYTES = 2 * 1024 * 1024 * 1024
 CHART_SUFFIXES = (".ard", ".adofai", *ARCHIVE_SUFFIXES)
 BACKUP_RE = re.compile(r"^backup\d*$", re.IGNORECASE)
 AUXILIARY_RE = re.compile(
@@ -390,12 +397,14 @@ class LibraryConflictError(ValueError):
 
 
 class LevelLibraryDB:
-    def __init__(self, path: Path | str | None = None) -> None:
+    def __init__(self, path: Path | str | None = None, *, migrate: bool = True) -> None:
         self.path = Path(path) if path else library_path()
+        self._migrate_on_load = migrate
         self._entries: dict[str, dict[str, Any]] = {}
         self._collection_names: set[str] = set()
         self._baseline_entries: dict[str, dict[str, Any]] = {}
         self._baseline_collections: set[str] = set()
+        self._rekey_sources: set[str] = set()
         with _COMMIT_LOCKS_GUARD:
             self._commit_lock = _COMMIT_LOCKS.setdefault(
                 _normalize_location(self.path), threading.RLock()
@@ -407,6 +416,7 @@ class LevelLibraryDB:
         self._collection_names = set()
         self._baseline_entries = {}
         self._baseline_collections = set()
+        self._rekey_sources = set()
         if not self.path.is_file():
             return self._entries
         try:
@@ -434,8 +444,11 @@ class LevelLibraryDB:
                         self._collection_names.add(collection)
         self._baseline_entries = deepcopy(self._entries)
         self._baseline_collections = set(self._collection_names)
+        for key, entry in self._entries.items():
+            if _tuf_id(entry) and key == self._local_key(entry):
+                logger.warning("谱面库保留旧位置编号，绑定或移动时将规范化：%s", key)
         self.dedupe_locations()
-        if schema_version < LIBRARY_SCHEMA_VERSION:
+        if self._migrate_on_load and schema_version < LIBRARY_SCHEMA_VERSION:
             self._migrate_entries(schema_version)
             try:
                 self.save()
@@ -564,7 +577,8 @@ class LevelLibraryDB:
                 names.discard("")
             conflicts = [
                 key for key in changed
-                if current.get(key) != baseline.get(key) and current.get(key) != local.get(key)
+                if current.get(key) != baseline.get(key)
+                and (key in self._rekey_sources or current.get(key) != local.get(key))
             ]
             if conflicts:
                 raise LibraryConflictError("谱面库并发修改冲突，请刷新后重试：" + ", ".join(sorted(conflicts)))
@@ -592,6 +606,7 @@ class LevelLibraryDB:
             self._collection_names = names
             self._baseline_entries = deepcopy(current)
             self._baseline_collections = set(names)
+            self._rekey_sources = set()
 
     def all(self) -> list[dict[str, Any]]:
         return sorted(
@@ -768,10 +783,13 @@ class LevelLibraryDB:
         path: Path | str,
         folder: str | Path | None = None,
     ) -> str | None:
+        located = self._locate_existing_key(level, path, folder)
+        if located is not None:
+            return located
         key = self._entry_key(level, Path(path), folder)
         if key in self._entries:
             return key
-        return self._locate_existing_key(level, path, folder)
+        return None
 
     def dedupe_locations(self) -> list[tuple[str, str]]:
         """合并落在同一规范化路径上的重复条目，返回 (保留 key, 删除 key)。"""
@@ -829,11 +847,65 @@ class LevelLibraryDB:
         self._entries.pop(drop_key, None)
         return keep
 
+    @staticmethod
+    def _local_key(
+        entry: dict[str, Any], folder: Path | str | None = None,
+        path: Path | str | None = None,
+    ) -> str:
+        chart = Path(path if path is not None else str(entry.get("path") or ""))
+        location = folder if folder is not None else entry.get("folder")
+        return LevelLibraryDB._entry_key({}, chart, location)
+
+    def _replacement_key(
+        self, entry: dict[str, Any], old_key: str, *, duplicate: bool = False,
+        removed_keys: tuple[str, ...] = (),
+    ) -> str:
+        canonical = self._entry_key(
+            entry, Path(str(entry.get("path") or "")), entry.get("folder")
+        )
+        new_key = (
+            f"{canonical}:{self._local_key(entry)}"
+            if duplicate and _tuf_id(entry) else canonical
+        )
+        if new_key not in (old_key, *removed_keys) and new_key in self._entries:
+            raise ValueError(f"目标编号已被条目 {new_key} 占用，未修改谱面库")
+        return new_key
+
+    def _record_rekey(self, old_key: str, new_key: str) -> None:
+        if old_key != new_key and old_key in self._baseline_entries:
+            self._rekey_sources.add(old_key)
+
+    def matches_location_key(
+        self, key: str, expected: str, folder: Path | str, path: Path | str,
+    ) -> bool:
+        entry = self._entries.get(key)
+        if entry is None or entry.get("key") != key:
+            return False
+        local = self._local_key(entry, folder, path)
+        tuf = _tuf_id(entry)
+        allowed = {local}
+        current_local = self._local_key(entry)
+        if not tuf and key != current_local:
+            return False
+        if tuf:
+            if key not in (current_local, f"tuf:{tuf}", f"tuf:{tuf}:{current_local}"):
+                return False
+            allowed.update((f"tuf:{tuf}", f"tuf:{tuf}:{local}"))
+        return expected in allowed
+
     def location_key(self, key: str, folder: Path | str, path: Path | str) -> str:
         entry = self._entries.get(key)
         if entry is None:
             raise KeyError(key)
-        return self._entry_key(entry, Path(path), folder)
+        updated = dict(entry, path=str(path), folder=str(folder))
+        tuf = _tuf_id(entry)
+        duplicate = bool(tuf and key.startswith(f"tuf:{tuf}:"))
+        if key == self._local_key(entry) and key == self._local_key(updated):
+            return key
+        canonical = self._entry_key(updated, Path(path), folder)
+        if canonical != key and canonical in self._entries:
+            duplicate = bool(tuf)
+        return self._replacement_key(updated, key, duplicate=duplicate)
 
     def find_by_folder(self, folder: Path | str) -> tuple[str, dict[str, Any]] | None:
         wanted = str(folder).casefold()
@@ -857,9 +929,10 @@ class LevelLibraryDB:
             raise KeyError(key)
         folder_path = Path(folder)
         chart_path = Path(path)
-        new_key = self._entry_key(entry, chart_path, folder_path)
+        new_key = self.location_key(key, folder_path, chart_path)
         if new_key != key and new_key in self._entries:
             raise ValueError(f"目标位置已被条目 {new_key} 占用")
+        self._record_rekey(key, new_key)
         self._entries.pop(key, None)
         entry["key"] = new_key
         entry["folder"] = str(folder_path)
@@ -939,7 +1012,16 @@ class LevelLibraryDB:
         entry["tuf_bound"] = True
         entry["added_at"] = existing.get("added_at") or _now()
         entry["updated_at"] = _now()
-        self._entries[key] = entry
+        canonical = self._entry_key(entry, path, entry.get("folder"))
+        tuf = _tuf_id(entry)
+        duplicate = bool(tuf and key.startswith(f"tuf:{tuf}:"))
+        if canonical != key and canonical in self._entries:
+            duplicate = bool(tuf)
+        new_key = self._replacement_key(entry, key, duplicate=duplicate)
+        entry["key"] = new_key
+        self._record_rekey(key, new_key)
+        self._entries.pop(key, None)
+        self._entries[new_key] = entry
         return entry
 
     def upsert(self, level: Any, path: Path | str, extra: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1066,18 +1148,25 @@ class LevelLibraryDB:
                 matches.append((key, entry))
         return matches
 
-    def bind_tuf(self, key: str, level: LevelInfo) -> dict[str, Any]:
+    def bind_tuf(
+        self, key: str, level: LevelInfo, *, duplicate_mode: str = "error",
+    ) -> dict[str, Any]:
         entry = self._entries.get(key)
         if entry is None:
             raise KeyError(key)
-        data = level.to_dict()
+        if duplicate_mode not in ("error", "keep", "merge"):
+            raise ValueError("未知的重复条目处理方式")
+        data = dict(entry)
+        data.update(level.to_dict())
         for field in _LOCATION_FIELDS:
             if field == "key":
                 continue
             if entry.get(field) not in (None, "", [], {}):
                 data[field] = entry.get(field)
-        data["key"] = key
         data["tuf_id"] = int(level.tuf_id) if level.tuf_id else None
+        duplicates = self.find_by_tuf(data["tuf_id"], exclude_key=key)
+        if duplicates and duplicate_mode == "error":
+            raise ValueError("该 TUF 编号已存在，请明确选择合并或保留双份")
         # 本地文件本身是否解析失败与 TUF 元数据无关，绑定后仍要保留提示。
         data["parse_error"] = entry.get("parse_error") or ""
         # 本地优先：物量/可击物量/BPM/时长来自本地解析，TUF 只补元数据。
@@ -1087,9 +1176,27 @@ class LevelLibraryDB:
             data.update(local)
         data["tuf_bound"] = True
         data["meta_missing"] = []
+        data["tags"] = _merge_tags(entry.get("tags"), data.get("tags"))
         data["added_at"] = entry.get("added_at") or _now()
         data["updated_at"] = _now()
-        self._entries[key] = data
+        removed = (
+            tuple(dup_key for dup_key, _entry in duplicates)
+            if duplicate_mode == "merge" else ()
+        )
+        if removed:
+            for _dup_key, duplicate_entry in duplicates:
+                data = self._merged_entry(data, duplicate_entry)
+        new_key = self._replacement_key(
+            data, key, duplicate=bool(duplicates and duplicate_mode == "keep"),
+            removed_keys=removed,
+        )
+        data["key"] = new_key
+        self._record_rekey(key, new_key)
+        self._entries.pop(key, None)
+        for removed_key in removed:
+            self._record_rekey(removed_key, new_key)
+            self._entries.pop(removed_key, None)
+        self._entries[new_key] = data
         return data
 
     def set_variant(self, key: str, member: str) -> dict[str, Any]:
@@ -1130,19 +1237,15 @@ class LevelLibraryDB:
         _apply_name_fallbacks(entry, path, folder, member)
         return entry
 
-    def merge_entries(self, keep_key: str, drop_key: str) -> dict[str, Any]:
-        keep = self._entries.get(keep_key)
-        drop = self._entries.get(drop_key)
-        if keep is None or drop is None:
-            raise KeyError(keep_key if keep is None else drop_key)
+    @staticmethod
+    def _merged_entry(keep: dict[str, Any], drop: dict[str, Any]) -> dict[str, Any]:
         merged = dict(keep)
         for field, value in drop.items():
-            if field in ("key", "added_at", "updated_at", "tags", "parse_error"):
+            if field in _LOCATION_FIELDS or field in ("updated_at", "tags", "parse_error"):
                 continue
             current = merged.get(field)
             if current is None or current == "" or current == 0 or current == [] or current == {}:
                 merged[field] = value
-        merged["key"] = keep_key
         merged["tuf_id"] = keep.get("tuf_id") or drop.get("tuf_id")
         merged["tags"] = _merge_tags(keep.get("tags"), drop.get("tags"))
         added = sorted(
@@ -1152,14 +1255,38 @@ class LevelLibraryDB:
         )
         merged["added_at"] = added[0] if added else _now()
         merged["updated_at"] = _now()
-        self._entries[keep_key] = merged
+        return merged
+
+    def merge_entries(self, keep_key: str, drop_key: str) -> dict[str, Any]:
+        keep = self._entries.get(keep_key)
+        drop = self._entries.get(drop_key)
+        if keep is None or drop is None:
+            raise KeyError(keep_key if keep is None else drop_key)
+        if keep_key == drop_key:
+            raise ValueError("不能将条目与自身合并")
+        if not _tuf_compatible(_tuf_id(keep), _tuf_id(drop)):
+            raise ValueError("不同 TUF 编号的条目不能合并")
+        merged = self._merged_entry(keep, drop)
+        canonical = self._entry_key(
+            merged, Path(str(merged.get("path") or "")), merged.get("folder")
+        )
+        duplicate = canonical not in (keep_key, drop_key) and canonical in self._entries
+        new_key = self._replacement_key(
+            merged, keep_key, duplicate=duplicate, removed_keys=(drop_key,)
+        )
+        merged["key"] = new_key
+        self._record_rekey(keep_key, new_key)
+        self._record_rekey(drop_key, new_key)
+        self._entries.pop(keep_key, None)
         self._entries.pop(drop_key, None)
+        self._entries[new_key] = merged
         return merged
 
     def unbind_tuf(self, key: str) -> dict[str, Any]:
-        entry = self._entries.get(key)
-        if entry is None:
+        original = self._entries.get(key)
+        if original is None:
             raise KeyError(key)
+        entry = dict(original)
         entry["tuf_id"] = None
         entry["tuf_bound"] = False
         entry["meta_missing"] = []
@@ -1171,6 +1298,11 @@ class LevelLibraryDB:
         elif str(entry.get("category") or "") in ("Unranked", "Censored", "Impossible"):
             entry["difficulty"] = str(entry["category"])
         entry["updated_at"] = _now()
+        new_key = self._replacement_key(entry, key)
+        entry["key"] = new_key
+        self._record_rekey(key, new_key)
+        self._entries.pop(key, None)
+        self._entries[new_key] = entry
         return entry
 
     def scan(self, directory: Path | str) -> ScanResult:
@@ -1204,10 +1336,11 @@ class LevelLibraryDB:
                 root=root,
                 result=result,
             )
+        copy_budget = _CopyReadBudget(_COPY_SCAN_BYTES)
         for archive in sorted(
             path for path in files if path.suffix.lower() in ARCHIVE_SUFFIXES
         ):
-            if _archive_has_extracted_copy(archive, folders):
+            if _archive_has_extracted_copy(archive, folders, copy_budget):
                 continue
             self._scan_chart(
                 path=archive,
@@ -1385,17 +1518,208 @@ def _pick_main_chart(files: list[Path]) -> Path:
     return min(files, key=lambda item: (_chart_rank(item), -_safe_size(item)))
 
 
-def _archive_has_extracted_copy(archive: Path, chart_folders: set[Path]) -> bool:
-    """压缩包旁边已经有解压后的谱面时，不再重复入库。"""
-    if archive.parent in chart_folders:
-        return True
-    extracted = archive.with_name(archive.stem)
-    if not extracted.is_dir():
+class _UnconfirmedCopy(ValueError):
+    pass
+
+
+class _CopyReadBudget:
+    def __init__(self, remaining: int) -> None:
+        self.remaining = remaining
+
+
+def _copy_path_key(name: str) -> str:
+    parts = name.replace("\\", "/").split("/")
+    reserved = {"con", "prn", "aux", "nul", "conin$", "conout$"}
+    reserved.update(f"{prefix}{number}" for prefix in ("com", "lpt") for number in "123456789¹²³")
+    for part in parts:
+        if (
+            not part
+            or part in (".", "..")
+            or part.endswith((" ", "."))
+            or part.split(".")[0].rstrip(" ").casefold() in reserved
+            or any(character in '<>:"|?*' or ord(character) < 32 for character in part)
+        ):
+            raise _UnconfirmedCopy("压缩包路径无法唯一映射")
+    return "/".join(parts).casefold()
+
+
+def _copy_snapshot(path: Path, directory: bool = False) -> tuple[int, ...]:
+    info = path.lstat()
+    expected_type = stat.S_ISDIR if directory else stat.S_ISREG
+    if not expected_type(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+        raise _UnconfirmedCopy("无法确认普通文件或目录")
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _copy_check_ancestors(path: Path) -> None:
+    for parent in path.parents:
+        _copy_snapshot(parent, directory=True)
+
+
+def _copy_archive_manifest(package: zipfile.ZipFile) -> dict[str, zipfile.ZipInfo]:
+    manifest: dict[str, zipfile.ZipInfo] = {}
+    seen: set[str] = set()
+    file_count = 0
+    total_size = 0
+    members = package.infolist()
+    if len(members) > _COPY_MAX_FILES:
+        raise _UnconfirmedCopy("压缩包成员过多")
+    for member in members:
+        key = _copy_path_key(member.filename[:-1] if member.is_dir() else member.filename)
+        member_type = stat.S_IFMT(member.external_attr >> 16)
+        if (
+            key in seen
+            or member.orig_filename != member.filename
+            or member.external_attr & 0x400
+            or member_type not in (0, stat.S_IFREG, stat.S_IFDIR)
+        ):
+            raise _UnconfirmedCopy("压缩包成员重复或类型不明")
+        seen.add(key)
+        if member.is_dir():
+            if member_type == stat.S_IFREG:
+                raise _UnconfirmedCopy("目录类型不一致")
+            continue
+        if member_type == stat.S_IFDIR or member.external_attr & 0x10:
+            raise _UnconfirmedCopy("文件类型不一致")
+        file_count += 1
+        total_size += member.file_size
+        if member.file_size < 0 or file_count > _COPY_MAX_FILES or total_size > _COPY_MAX_BYTES:
+            raise _UnconfirmedCopy("压缩包超出比对限制")
+        if "__macosx" not in key.split("/"):
+            manifest[key] = member
+    if not any(key.endswith(".adofai") for key in manifest):
+        raise _UnconfirmedCopy("没有可确认的谱面成员")
+    return manifest
+
+
+def _copy_directory_manifest(
+    folder: Path,
+) -> tuple[dict[str, tuple[Path, int]], dict[Path, tuple[bool, tuple[int, ...]]]]:
+    manifest: dict[str, tuple[Path, int]] = {}
+    snapshots: dict[Path, tuple[bool, tuple[int, ...]]] = {}
+    seen: set[str] = set()
+    pending = [folder]
+    snapshots[folder] = (True, _copy_snapshot(folder, directory=True))
+    total_size = 0
+    entry_count = 0
+    while pending:
+        current = pending.pop()
+        with os.scandir(current) as children:
+            for child in children:
+                entry_count += 1
+                if entry_count > _COPY_MAX_FILES:
+                    raise _UnconfirmedCopy("目录成员过多")
+                path = Path(child.path)
+                key = _copy_path_key(path.relative_to(folder).as_posix())
+                if key in seen:
+                    raise _UnconfirmedCopy("目录路径冲突")
+                seen.add(key)
+                directory = child.is_dir(follow_symlinks=False)
+                snapshot = _copy_snapshot(path, directory=directory)
+                snapshots[path] = (directory, snapshot)
+                if directory:
+                    pending.append(path)
+                elif (
+                    "__macosx" not in key.split("/")
+                    and path.suffix.lower() not in ARCHIVE_SUFFIXES
+                ):
+                    total_size += snapshot[2]
+                    if total_size > _COPY_MAX_BYTES:
+                        raise _UnconfirmedCopy("目录超出比对限制")
+                    manifest[key] = (path, snapshot[2])
+    return manifest, snapshots
+
+
+def _copy_archive_views(
+    manifest: dict[str, zipfile.ZipInfo],
+) -> Iterator[dict[str, zipfile.ZipInfo]]:
+    yield manifest
+    current = manifest
+    while current:
+        first_parts = {key.split("/", 1)[0] for key in current}
+        if len(first_parts) != 1 or any("/" not in key for key in current):
+            return
+        current = {key.split("/", 1)[1]: member for key, member in current.items()}
+        yield current
+
+
+def _copy_stream_digest(stream: Any, expected_size: int, budget: _CopyReadBudget) -> bytes:
+    digest = hashlib.sha256()
+    size = 0
+    while True:
+        if budget.remaining <= 0:
+            raise _UnconfirmedCopy("本轮比对读取预算已用完")
+        payload = stream.read(min(_COPY_CHUNK_SIZE, budget.remaining, expected_size - size + 1))
+        if not payload:
+            break
+        budget.remaining -= len(payload)
+        size += len(payload)
+        if size > expected_size:
+            raise _UnconfirmedCopy("文件大小发生变化")
+        digest.update(payload)
+    if size != expected_size:
+        raise _UnconfirmedCopy("文件大小不符")
+    return digest.digest()
+
+
+def _archive_has_extracted_copy(
+    archive: Path,
+    chart_folders: set[Path],
+    budget: _CopyReadBudget | None = None,
+) -> bool:
+    """只在成员和资源内容均可确认为同一解压副本时跳过压缩包。"""
+    budget = budget if budget is not None else _CopyReadBudget(_COPY_SCAN_BYTES)
+    if budget.remaining <= 0:
         return False
-    return any(
-        folder == extracted or extracted in folder.parents
-        for folder in chart_folders
-    )
+    extracted = archive.with_name(archive.stem)
+    candidates = []
+    if any(folder == extracted or extracted in folder.parents for folder in chart_folders):
+        candidates.append(extracted)
+    if archive.parent in chart_folders and archive.parent not in candidates:
+        candidates.append(archive.parent)
+    if not candidates:
+        return False
+    try:
+        _copy_check_ancestors(archive)
+        archive_snapshot = _copy_snapshot(archive)
+        with zipfile.ZipFile(archive) as package:
+            manifest = _copy_archive_manifest(package)
+            for folder in candidates:
+                try:
+                    _copy_check_ancestors(folder)
+                    local, snapshots = _copy_directory_manifest(folder)
+                    for view in _copy_archive_views(manifest):
+                        if view.keys() != local.keys():
+                            continue
+                        if any(member.file_size != local[key][1] for key, member in view.items()):
+                            continue
+                        if 2 * sum(member.file_size for member in view.values()) >= budget.remaining:
+                            return False
+                        matched = True
+                        for key, member in sorted(view.items()):
+                            with package.open(member) as source:
+                                source_digest = _copy_stream_digest(source, member.file_size, budget)
+                            with local[key][0].open("rb") as target:
+                                target_digest = _copy_stream_digest(target, member.file_size, budget)
+                            if source_digest != target_digest:
+                                matched = False
+                                break
+                        if matched:
+                            _copy_check_ancestors(archive)
+                            _copy_check_ancestors(folder)
+                            if _copy_snapshot(archive) != archive_snapshot:
+                                return False
+                            if any(
+                                _copy_snapshot(path, directory) != snapshot
+                                for path, (directory, snapshot) in snapshots.items()
+                            ):
+                                return False
+                            return True
+                except Exception:
+                    continue
+    except Exception:
+        return False
+    return False
 
 
 def _chart_rank(path: Path) -> int:

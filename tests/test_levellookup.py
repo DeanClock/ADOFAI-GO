@@ -658,7 +658,7 @@ class _BatchLookup:
         self.error_queries = set(error_queries)
         self.calls = []
 
-    def search(self, query, limit=100):
+    def search(self, query, limit=100, *, cancel_event=None):
         self.calls.append((query, limit))
         if query in self.error_queries:
             raise RuntimeError("网络请求失败")
@@ -787,12 +787,15 @@ def test_batch_worker_cancel_before_run_skips_all_queries(monkeypatch):
     worker = workers.BatchLevelLookupWorker([_batch_target()])
     payloads = []
     finished = []
+    cancelled = []
     worker.progress.connect(lambda key, payload: payloads.append(key))
     worker.finished.connect(finished.append)
+    worker.cancelled.connect(cancelled.append)
 
     worker.cancel()
     worker.run()
 
     assert lookup.calls == []
     assert payloads == []
-    assert finished == [0]
+    assert finished == []
+    assert cancelled == [0]

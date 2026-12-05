@@ -159,15 +159,21 @@ def test_publish_mode_group_stays_centered_when_layout_wraps(
         QRect(widget.mapTo(page, QPoint()), widget.size())
         for widget in widgets
     ]
-    rows = {}
+    rows = []
     for widget, rect in zip(widgets, rects):
-        rows.setdefault(rect.top(), []).append((widget, rect))
+        center_y = rect.center().y()
+        for row in rows:
+            if abs(center_y - row[0][1].center().y()) <= 1:
+                row.append((widget, rect))
+                break
+        else:
+            rows.append([(widget, rect)])
     assert len(rows) > 1 if wraps else len(rows) == 1
 
     content_center = page.step_two.mapTo(
         page, QPoint(page.step_two.width() // 2, 0)
     ).x()
-    for row in rows.values():
+    for row in rows:
         left = min(rect.left() for _widget, rect in row)
         right = max(rect.right() for _widget, rect in row)
         assert abs((left + right) // 2 - content_center) <= 2
@@ -279,8 +285,9 @@ def test_main_window_workspace_controls_share_size_and_status_spacing(app, tmp_p
         app.processEvents()
 
 
-def test_default_publish_stage_starts_at_editor_and_preview_then_jump_is_explicit(workspace, app):
+def test_default_publish_stage_starts_at_editor_and_snippets_then_jump_is_explicit(workspace, app):
     from PySide6.QtCore import QPoint, QRect
+    from PySide6.QtWidgets import QLabel
 
     page = workspace
     page.resize(1080, 820)
@@ -290,9 +297,27 @@ def test_default_publish_stage_starts_at_editor_and_preview_then_jump_is_explici
     assert page.stack_scroll.verticalScrollBar().value() == 0
     assert page.step_four.isVisible()
     assert page.publish_review.isVisible()
-    for widget in (page.title_input, page.copy_preview.preview_title):
+    snippet_title = next(
+        label for label in page.snippet_card.findChildren(QLabel)
+        if label.objectName() == "CardTitle"
+    )
+    for widget in (page.title_input, snippet_title):
         rect = QRect(widget.mapTo(viewport, QPoint()), widget.size())
         assert rect.intersects(viewport.rect())
+    copy_card = page.title_input.parentWidget()
+    copy_rect = QRect(copy_card.mapTo(page.step_four, QPoint()), copy_card.size())
+    preview_rect = QRect(page.preview_card.mapTo(page.step_four, QPoint()), page.preview_card.size())
+    assert page.preview_card.parentWidget() is page.step_four
+    assert preview_rect.top() > copy_rect.bottom()
+    page.stack_scroll.ensureWidgetVisible(page.copy_preview.preview_title)
+    app.processEvents()
+    assert page.stack_scroll.verticalScrollBar().value() > 0
+    preview_title_rect = QRect(
+        page.copy_preview.preview_title.mapTo(viewport, QPoint()),
+        page.copy_preview.preview_title.size(),
+    )
+    assert preview_title_rect.intersects(viewport.rect())
+    page.stack_scroll.verticalScrollBar().setValue(0)
     assert page.step_five.parentWidget() is page.publish_stage
     assert not page.publish_review.isAncestorOf(page.publish_panel)
     assert page.publish_check_summary.isVisible()

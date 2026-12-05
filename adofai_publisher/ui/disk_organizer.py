@@ -193,7 +193,8 @@ class DiskOrganizerDialog(QDialog):
         layout.addWidget(title)
         hint = QLabel(
             "这里只展示计划，不会立即移动文件。勾选要整理的谱面后再应用；"
-            "默认不选择任何项，确认后按整张谱面文件夹移动，并保存数据库备份和可撤销清单。"
+            "默认不选择任何项。已解压谱面按文件夹移动，ZIP / adozip 只移动压缩包，"
+            "不夹带同目录文件，并保存数据库备份和可撤销清单。"
             "来自其他目录的谱面也可以移入当前根目录。"
         )
         hint.setObjectName("Faint")
@@ -350,12 +351,15 @@ class DiskOrganizerDialog(QDialog):
                 song.setToolTip(item.message or item.song)
                 self.table.setItem(row, 2, song)
 
-                source = QTableWidgetItem(_short_path(item.source_folder))
-                source.setToolTip(item.source_folder)
+                is_archive = getattr(item, "unit_type", "directory") == "archive"
+                source_value = item.source_path if is_archive else item.source_folder
+                target_value = item.target_path if is_archive else item.target_folder
+                source = QTableWidgetItem(_short_path(source_value))
+                source.setToolTip(source_value)
                 self.table.setItem(row, 3, source)
 
-                target = QTableWidgetItem(_short_path(item.target_folder))
-                target.setToolTip(item.target_folder)
+                target = QTableWidgetItem(_short_path(target_value))
+                target.setToolTip(target_value)
                 self.table.setItem(row, 4, target)
         finally:
             self._loading = False
@@ -495,7 +499,8 @@ class DiskOrganizerDialog(QDialog):
         if QMessageBox.question(
             self,
             "确认整理磁盘",
-            f"将移动选中的 {len(selected)} 个谱面文件夹到目标目录。\n"
+            f"将整理选中的 {len(selected)} 张谱面到目标目录。\n"
+            "已解压谱面移动文件夹，ZIP / adozip 仅移动压缩包。\n"
             "冲突、跳过和已就位的条目不会移动。\n"
             "整理前会备份谱面库，并生成可撤销清单。继续？",
         ) != QMessageBox.StandardButton.Yes:
@@ -506,7 +511,7 @@ class DiskOrganizerDialog(QDialog):
         if QMessageBox.question(
             self,
             "撤销上次整理",
-            "将按最近一份整理清单把已移动的谱面文件夹移回原位置。继续？",
+            "将按最近一份整理清单把已移动的谱面文件夹或压缩包移回原位置。继续？",
         ) != QMessageBox.StandardButton.Yes:
             return
         self.undoRequested.emit()

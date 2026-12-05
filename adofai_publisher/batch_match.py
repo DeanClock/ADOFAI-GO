@@ -31,8 +31,6 @@ TUF_NUMERIC_FIELDS: tuple[tuple[str, str], ...] = (
     ("autoTileCount", "自动砖"),
 )
 
-# 名称相似度 ≥ 0.6 才预选候选；不再单独触发自动勾选。
-PRESELECT_THRESHOLD = 0.6
 # 名称兜底最多保留的候选数（与旧版一致）。
 NAME_LIMIT = 5
 # 候选菜单最多显示多少条（数值全等优先）。
@@ -291,6 +289,7 @@ class RowMatch:
     best_score: float = 0.0
     equal_count: int = 0
     incomplete_count: int = 0
+    rating_ambiguous: bool = False
 
     @property
     def incomplete_only(self) -> bool:
@@ -328,8 +327,8 @@ def classify_candidates(
     """去重、打分、按四元组筛选并给出预选与自动勾选结论。
 
     - 数值全等且仅 1 张 → ``numeric_unique``，自动勾选；
-    - 数值全等多于 1 张 → ``numeric_multi``，按名称相似度预选、不勾选；
-    - 没有全等但有候选 → ``name_only``，最佳候选 ≥0.6 才预选、不勾选；
+    - 数值全等多于 1 张 → ``numeric_multi``，不预选、不勾选；
+    - 没有全等但有候选 → ``name_only``，不预选、不勾选；
     - 没有候选 → ``none``。
     """
     local, missing = _validate_local_numbers(entry)
@@ -361,13 +360,12 @@ def classify_candidates(
 
     if equal:
         ordered = equal + others[: max(0, name_limit)]
-        selected = equal[0].level
         kind = "numeric_unique" if len(equal) == 1 else "numeric_multi"
         auto_check = len(equal) == 1
+        selected = equal[0].level if auto_check else None
     elif others:
         ordered = others[: max(0, name_limit)]
-        best = ordered[0]
-        selected = best.level if best.score >= PRESELECT_THRESHOLD else None
+        selected = None
         kind = "name_only"
         auto_check = False
     else:
@@ -387,4 +385,5 @@ def classify_candidates(
         best_score=ordered[0].score if ordered else 0.0,
         equal_count=len(equal),
         incomplete_count=sum(1 for item in ordered if not item.check.complete),
+        rating_ambiguous=len({item.level.difficulty for item in equal}) > 1,
     )

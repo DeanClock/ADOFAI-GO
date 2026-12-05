@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QFontMetrics, QResizeEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QBoxLayout,
@@ -19,6 +20,8 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
+    QSpacerItem,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -67,6 +70,31 @@ ACTION_ERROR_TITLES = {
     "repair_bridge": "修复失败",
     "uninstall_bridge": "卸载失败",
 }
+
+
+class _BridgeDetailLabel(QLabel):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._full_text = ""
+        self.setWordWrap(False)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+
+    def setText(self, text: str) -> None:
+        self._full_text = str(text)
+        self.setToolTip(self._full_text)
+        self._update_elided_text()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._update_elided_text()
+
+    def _update_elided_text(self) -> None:
+        visible = self.fontMetrics().elidedText(
+            self._full_text,
+            Qt.TextElideMode.ElideRight,
+            max(0, self.contentsRect().width()),
+        )
+        super().setText(visible)
 
 
 class UmmPage(QWidget):
@@ -178,6 +206,10 @@ class UmmPage(QWidget):
         self.manager_status = QLabel("未检测")
         self.manager_status.setObjectName("Muted")
         status_row.addWidget(self.manager_status, 1)
+        self.manager_advanced_button = QPushButton("高级安装与更新")
+        self.manager_advanced_button.setObjectName("GhostButton")
+        self.manager_advanced_button.setCheckable(True)
+        status_row.addWidget(self.manager_advanced_button)
         self.install_umm_button = QPushButton("一键安装 UMM")
         self.install_umm_button.setObjectName("PrimaryButton")
         self.install_umm_button.clicked.connect(self._do_install_umm)
@@ -187,6 +219,7 @@ class UmmPage(QWidget):
         self.uninstall_umm_button.clicked.connect(self._do_uninstall_umm)
         status_row.addWidget(self.uninstall_umm_button)
         manager_card.body.addLayout(status_row)
+        self.manager_result = self._result_label(manager_card.body)
         update_row = QHBoxLayout()
         # 没有更新动作时不占位；状态行只在更新开始后出现。
         self.update_status = QLabel("")
@@ -264,10 +297,6 @@ class UmmPage(QWidget):
                 "Thunderstore 的 ADOFAI 专用 UMM 包，两个源都失败时才提示手动兜底："
                 "把 umm_update.zip 放到数据目录，再点「从本地更新包安装」。",
             )
-        self.manager_advanced_button = QPushButton("高级安装与更新")
-        self.manager_advanced_button.setObjectName("GhostButton")
-        self.manager_advanced_button.setCheckable(True)
-        manager_card.body.addWidget(self.manager_advanced_button, 0, Qt.AlignmentFlag.AlignLeft)
         self.manager_advanced = QWidget()
         advanced_layout = QVBoxLayout(self.manager_advanced)
         advanced_layout.setContentsMargins(0, 0, 0, 0)
@@ -281,32 +310,38 @@ class UmmPage(QWidget):
         self.manager_advanced.hide()
         self.manager_advanced_button.toggled.connect(self.manager_advanced.setVisible)
         manager_card.body.addWidget(self.manager_advanced)
-        self.manager_result = self._result_label(manager_card.body)
         outer.addWidget(manager_card)
 
         bridge_card = Card(
             "ADOFAI GO Bridge",
             "桌面端专属桥接。",
         )
+        self.bridge_card = bridge_card
+        bridge_card.layout().setSpacing(6)
+        bridge_card.body.setSpacing(6)
         bridge_row = QHBoxLayout()
+        bridge_row.setSpacing(8)
         self.bridge_status = QLabel("未检测")
         self.bridge_status.setObjectName("Muted")
         bridge_row.addWidget(self.bridge_status)
         self.bridge_version = QLabel("")
         self.bridge_version.setObjectName("Muted")
         bridge_row.addWidget(self.bridge_version)
-        bridge_row.addStretch(1)
         self.bridge_refresh_button = QPushButton("刷新状态")
         self.bridge_refresh_button.setObjectName("TaskAction")
         self.bridge_refresh_button.clicked.connect(self._refresh_bridge_status)
         bridge_row.addWidget(self.bridge_refresh_button)
+        bridge_row.addItem(
+            QSpacerItem(0, 0, QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        )
         self.bridge_log_button = QPushButton("打开日志")
         self.bridge_log_button.setObjectName("TaskAction")
         self.bridge_log_button.clicked.connect(self._open_bridge_log)
-        bridge_row.addWidget(self.bridge_log_button)
-        bridge_card.body.addLayout(bridge_row)
-
         bridge_actions = QHBoxLayout()
+        bridge_actions.setSpacing(8)
+        bridge_card.body.addLayout(bridge_row)
+        self.bridge_row = bridge_row
+
         self.bridge_install_button = QPushButton("一键安装")
         self.bridge_install_button.setObjectName("PrimaryButton")
         self.bridge_install_button.clicked.connect(self._install_bridge)
@@ -321,14 +356,18 @@ class UmmPage(QWidget):
         self.bridge_uninstall_button.clicked.connect(self._uninstall_bridge)
         self.bridge_uninstall_button.setVisible(False)
         bridge_actions.addWidget(self.bridge_uninstall_button)
-        bridge_actions.addStretch(1)
+        bridge_actions.addWidget(self.bridge_log_button)
         self.bridge_auto_install = QCheckBox("需要时自动安装 Bridge")
         self.bridge_auto_install.setToolTip(
             "关闭时会先询问；选择暂不安装不影响谱面库、下载、整理、投稿等桌面功能。"
         )
         self.bridge_auto_install.toggled.connect(self._on_bridge_auto_install)
         bridge_actions.addWidget(self.bridge_auto_install)
+        bridge_actions.addItem(
+            QSpacerItem(0, 0, QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        )
         bridge_card.body.addLayout(bridge_actions)
+        self.bridge_actions = bridge_actions
 
         # 长说明收进「？」折叠，默认只留状态与按钮。
         self.bridge_note = Disclosure(
@@ -339,12 +378,12 @@ class UmmPage(QWidget):
         )
         bridge_card.body.addWidget(self.bridge_note)
 
-        self.bridge_detail = QLabel("")
+        self.bridge_detail = _BridgeDetailLabel()
         self.bridge_detail.setObjectName("Faint")
-        self.bridge_detail.setWordWrap(True)
         bridge_card.body.addWidget(self.bridge_detail)
 
         hotkey_row = QHBoxLayout()
+        hotkey_row.setSpacing(8)
         hotkey_title = QLabel("游戏内唤起热键")
         hotkey_title.setObjectName("Value")
         hotkey_row.addWidget(hotkey_title)
@@ -383,17 +422,18 @@ class UmmPage(QWidget):
         outer.addWidget(bridge_card)
 
         mods_card = Card(
-            "相关模组",
+            "已安装模组",
             "点击「安装」把压缩包解压到 Mods 目录；已安装的模组可以启用 / 禁用 / 卸载。"
             "启用状态写入 UMM 的 Params.xml，切换后需重启游戏才会生效。",
         )
+        self.mods_card = mods_card
         self.mods_result = self._result_label(mods_card.body)
         self.mods_grid = QGridLayout()
         self.mods_grid.setHorizontalSpacing(10)
         self.mods_grid.setVerticalSpacing(10)
         self.mods_grid.setColumnStretch(1, 1)
         mods_card.body.addLayout(self.mods_grid)
-        outer.insertWidget(2, mods_card)
+        outer.addWidget(mods_card)
         outer.addStretch(1)
 
         tools_content = QWidget()
@@ -1121,6 +1161,7 @@ class UmmPage(QWidget):
             self.bridge_status.setObjectName("ChipWarn")
             self.bridge_version.setText("")
             self.bridge_detail.setText(str(exc))
+            self.bridge_detail.setToolTip(str(exc))
             return
         self.bridge_status.setText(str(status.get("status_text") or "未检测"))
         level = str(status.get("status_level") or "muted")
@@ -1142,9 +1183,11 @@ class UmmPage(QWidget):
         self.bridge_repair_button.setVisible(installed)
         self.bridge_uninstall_button.setVisible(installed)
         if mod_dir:
-            self.bridge_detail.setText(f"安装目录：{mod_dir}\n日志：{log_path}")
+            detail = f"安装目录：{mod_dir} · 日志：{log_path}"
         else:
-            self.bridge_detail.setText("请先在「游戏目录」里选择 ADOFAI 安装位置。")
+            detail = "请先在「游戏目录」里选择 ADOFAI 安装位置。"
+        self.bridge_detail.setText(detail)
+        self.bridge_detail.setToolTip(detail)
 
     def _open_bridge_log(self) -> None:
         status = get_bridge_status(self.settings)

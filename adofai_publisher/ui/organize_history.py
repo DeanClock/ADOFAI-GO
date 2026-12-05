@@ -278,9 +278,12 @@ class OrganizeHistoryDialog(QDialog):
                     str(item.get("song") or ""),
                     str(item.get("source_folder") or ""),
                     str(item.get("target_folder") or ""),
+                    str(item.get("source_path") or ""),
+                    str(item.get("target_path") or ""),
                     str(item.get("message") or ""),
                     str(item.get("error") or ""),
                     str(item.get("undo_error") or ""),
+                    str(item.get("recovery_note") or ""),
                 ]
             )
         return query in "\n".join(fields).casefold()
@@ -377,9 +380,12 @@ class OrganizeHistoryDialog(QDialog):
                 str(item.get("status") or ""),
                 str(item.get("source_folder") or ""),
                 str(item.get("target_folder") or ""),
+                str(item.get("source_path") or ""),
+                str(item.get("target_path") or ""),
                 str(item.get("message") or ""),
                 str(item.get("error") or ""),
                 str(item.get("undo_error") or ""),
+                str(item.get("recovery_note") or ""),
             ]
             if query in "\n".join(fields).casefold():
                 filtered.append(item)
@@ -446,16 +452,15 @@ class OrganizeHistoryDialog(QDialog):
                 song.setToolTip(str(item.get("message") or item.get("song") or ""))
                 self.detail_table.setItem(row, 2, song)
 
-                source = QTableWidgetItem(
-                    _short_path(str(item.get("source_folder") or ""))
-                )
-                source.setToolTip(str(item.get("source_folder") or ""))
+                is_archive = item.get("unit_type", "directory") == "archive"
+                source_value = str(item.get("source_path" if is_archive else "source_folder") or "")
+                target_value = str(item.get("target_path" if is_archive else "target_folder") or "")
+                source = QTableWidgetItem(_short_path(source_value))
+                source.setToolTip(source_value)
                 self.detail_table.setItem(row, 3, source)
 
-                target = QTableWidgetItem(
-                    _short_path(str(item.get("target_folder") or ""))
-                )
-                target.setToolTip(str(item.get("target_folder") or ""))
+                target = QTableWidgetItem(_short_path(target_value))
+                target.setToolTip(target_value)
                 self.detail_table.setItem(row, 4, target)
 
                 message = str(
@@ -464,6 +469,9 @@ class OrganizeHistoryDialog(QDialog):
                     or item.get("message")
                     or ""
                 )
+                recovery_note = str(item.get("recovery_note") or "")
+                if recovery_note:
+                    message = "\n".join(filter(None, (message, recovery_note)))
                 note = QTableWidgetItem(message)
                 note.setToolTip(message)
                 self.detail_table.setItem(row, 5, note)
@@ -562,7 +570,8 @@ class OrganizeHistoryDialog(QDialog):
         if QMessageBox.question(
             self,
             "撤销整条整理记录",
-            f"将按这条记录把 {moved} 个仍处于已移动状态的谱面文件夹移回原位置。\n"
+            f"将按这条记录把 {moved} 张仍处于已移动状态的谱面移回原位置。\n"
+            "已解压谱面移动文件夹，ZIP / adozip 仅移动压缩包。\n"
             "已经撤销、失败或已失效的条目会安全跳过。继续？",
         ) != QMessageBox.StandardButton.Yes:
             return

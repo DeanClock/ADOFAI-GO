@@ -19,6 +19,12 @@ def main() -> int:
     parser.add_argument("--theme", choices=("dark", "light"), default="dark")
     parser.add_argument("--text-scale", type=int, choices=(100, 125, 150, 200), default=100)
     parser.add_argument("--size", default="1280x860")
+    parser.add_argument(
+        "--scenario",
+        choices=("upload-login-cancel", "archive-import", "batch-stop", "disk-organize", "binding-ambiguity"),
+        default="",
+        help="离线合成反馈验收场景",
+    )
     parser.add_argument("--capture-dir", type=Path, help="离屏采集页面截图后退出")
     args = parser.parse_args()
     profile = Path(tempfile.mkdtemp(prefix="adofai-ui-preview-"))
@@ -32,11 +38,12 @@ def main() -> int:
         os.environ.pop("QT_QPA_PLATFORM", None)
 
     from PySide6.QtCore import QTimer
-    from PySide6.QtGui import QDesktopServices
+    from PySide6.QtGui import QDesktopServices, QIcon
     from PySide6.QtWidgets import QApplication
     from adofai_publisher.config import Settings
-    from adofai_publisher.main import _load_fonts
+    from adofai_publisher.main import _load_fonts, _set_windows_app_id
     from adofai_publisher.models import Draft, LevelInfo
+    from adofai_publisher.resources import icon_path
     from adofai_publisher.ui.interactions import install_interactions
     from adofai_publisher.ui.main_window import MainWindow
     from adofai_publisher.ui.theme import apply_appearance
@@ -62,12 +69,26 @@ def main() -> int:
         _obs_start_recording = _preview_notice
         _obs_stop_recording = _preview_notice
         _open_folder = _preview_notice
-        _start_upload = _preview_notice
+        _open_level_dir = _preview_notice
         _start_tuf = _preview_notice
         _check_login = _preview_notice
         _login = _preview_notice
         _check_sav = _preview_notice
         _open_chart_in_game = _preview_notice
+
+        def _start_upload(self):
+            feedback = getattr(self, "_feedback", None)
+            if feedback is not None:
+                feedback.start_upload()
+            else:
+                self._preview_notice()
+
+        def _import_level_dir(self):
+            feedback = getattr(self, "_feedback", None)
+            if feedback is not None:
+                feedback.import_directory()
+            else:
+                self._preview_notice()
 
         def _ensure_bridge_ready_for_open(self, *args, **kwargs):
             self._preview_notice()
@@ -78,6 +99,12 @@ def main() -> int:
 
         def _start_worker(self, worker, on_finished=None, on_failed=None,
                           on_cancelled=None, on_thread_finished=None):
+            feedback = getattr(self, "_feedback", None)
+            if feedback is not None and feedback.allows(worker):
+                return super()._start_worker(
+                    worker, on_finished=on_finished, on_failed=on_failed,
+                    on_cancelled=on_cancelled, on_thread_finished=on_thread_finished,
+                )
             self._preview_notice()
             if on_failed:
                 QTimer.singleShot(0, lambda: on_failed("离线预览不会执行此操作。"))
@@ -90,8 +117,12 @@ def main() -> int:
             if not args.capture_dir:
                 super()._enforce_window_visible()
 
+    _set_windows_app_id()
     app = QApplication(sys.argv[:1])
     app.setStyle("Fusion")
+    app.setApplicationName("ADOFAI GO")
+    app.setOrganizationName("AdofaiTufBridge")
+    app.setWindowIcon(QIcon(str(icon_path())))
     _load_fonts()
     settings = Settings(profile / "settings.json")
     (profile / "synthetic-game").mkdir()
@@ -117,10 +148,11 @@ def main() -> int:
                        "difficulty": "P10", "accuracy": "99.50%",
                        "last_error": "示例失败原因：离线验收未执行上传。" if status == "failed" else ""})
     window._refresh_history()
-    for index in range(8):
-        item = LevelInfo(tuf_id=900001 + index, song=f"示例谱面 {index + 1} · Warm Orbit",
-                         artist="示例曲师", charter="示例谱师", difficulty="P10", bpm=180)
-        window.library_db.upsert(item, profile / f"synthetic-level-{index}.adofai")
+    if not args.scenario:
+        for index in range(8):
+            item = LevelInfo(tuf_id=900001 + index, song=f"示例谱面 {index + 1} · Warm Orbit",
+                             artist="示例曲师", charter="示例谱师", difficulty="P10", bpm=180)
+            window.library_db.upsert(item, profile / f"synthetic-level-{index}.adofai")
     window._refresh_library()
     window.setMinimumSize(960, 640)
     width, height = map(int, args.size.lower().split("x", 1))
@@ -128,25 +160,38 @@ def main() -> int:
     window.show()
     window.open_page(args.page, args.tab, stage=args.stage)
     window.status_line.show_message("隔离源码验收 · 合成资料 · 联网与投稿已禁用")
+    if args.scenario:
+        from tools.preview_feedback import FeedbackPreview
+
+        controller = FeedbackPreview
+        if args.scenario in ("disk-organize", "binding-ambiguity"):
+            from tools.preview_organizer import OrganizerPreview
+
+            controller = OrganizerPreview
+        window._feedback = controller(window, profile, args.scenario)
+        app.aboutToQuit.connect(window._feedback.close)
     print(f"临时验收目录：{profile}", flush=True)
-    if args.capture_dir:
-        args.capture_dir.mkdir(parents=True, exist_ok=True)
-        for page, tab, stage in (("home", "", ""), ("workspace", "", "video"),
-                                 ("workspace", "", "performance"), ("workspace", "", "publish"),
-                                 ("preview", "", ""), ("history", "", ""),
-                                 ("library", "local", ""), ("umm", "", ""),
-                                 ("settings", "appearance", ""), ("styleguide", "", "")):
-            window.open_page(page, tab, stage=stage)
-            for _ in range(5):
-                app.processEvents()
-            name = "-".join(filter(None, (page, tab, stage)))
-            output = args.capture_dir / f"{name}.png"
-            if not window.grab().save(str(output)):
-                raise OSError(f"无法保存截图：{output}")
-        window.deleteLater()
-        app.processEvents()
-        return 0
-    return app.exec()
+    try:
+        if args.capture_dir:
+            args.capture_dir.mkdir(parents=True, exist_ok=True)
+            for page, tab, stage in (("home", "", ""), ("workspace", "", "video"),
+                                     ("workspace", "", "performance"), ("workspace", "", "publish"),
+                                     ("preview", "", ""), ("history", "", ""),
+                                     ("library", "local", ""), ("umm", "", ""),
+                                     ("settings", "appearance", ""), ("styleguide", "", "")):
+                window.open_page(page, tab, stage=stage)
+                for _ in range(5):
+                    app.processEvents()
+                name = "-".join(filter(None, (page, tab, stage)))
+                output = args.capture_dir / f"{name}.png"
+                if not window.grab().save(str(output)):
+                    raise OSError(f"无法保存截图：{output}")
+            return 0
+        return app.exec()
+    finally:
+        feedback = getattr(window, "_feedback", None)
+        if feedback is not None:
+            feedback.close()
 
 
 if __name__ == "__main__":

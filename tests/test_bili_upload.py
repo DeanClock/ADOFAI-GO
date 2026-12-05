@@ -1029,7 +1029,7 @@ def _run_worker(monkeypatch, tmp_path, page, caplog, cover="", context_hook=None
     monkeypatch.setattr(
         "adofai_publisher.workers.launch_context", lambda *_a, **_k: context
     )
-    monkeypatch.setattr("adofai_publisher.workers.has_bili_login", lambda *_a, **_k: True)
+    monkeypatch.setattr(context, "cookies", lambda *_args: [{"name": "SESSDATA"}])
     video = tmp_path / "clear.mp4"
     video.write_bytes(b"video")
 

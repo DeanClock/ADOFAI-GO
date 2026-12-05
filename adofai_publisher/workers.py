@@ -6,6 +6,7 @@ import re
 import threading
 import time
 import traceback
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -57,6 +58,7 @@ from .level_library import (
     parse_chart_source,
 )
 from .level_organizer import (
+    OrganizeCancelled,
     apply_organize_plan,
     build_organize_plan,
     undo_last_organize,
@@ -66,6 +68,8 @@ from .levellookup import (
     DEFAULT_SEARCH_LIMIT,
     DownloadCancelled,
     LevelLookup,
+    LookupCancelled,
+    LookupConfigurationError,
     search_candidates,
 )
 from .models import JUDGEMENT_KEYS, JUDGEMENT_LABELS, LevelInfo
@@ -297,6 +301,7 @@ class BatchLevelLookupWorker(QObject):
 
     progress = Signal(str, list)
     finished = Signal(int)
+    cancelled = Signal(int)
     failed = Signal(str)
 
     NUMERIC_LIMIT = 100
@@ -306,6 +311,7 @@ class BatchLevelLookupWorker(QObject):
         super().__init__()
         self.targets = [dict(target) for target in targets]
         self._cancelled = threading.Event()
+        self.outcome: dict[str, Any] | None = None
 
     def cancel(self) -> None:
         self._cancelled.set()
@@ -326,7 +332,12 @@ class BatchLevelLookupWorker(QObject):
 
     def _search(self, lookup: Any, query: str, limit: int) -> list[Any]:
         try:
-            return lookup.search(query, limit=limit) or []
+            self._check_cancelled()
+            results = lookup.search(query, limit=limit, cancel_event=self._cancelled) or []
+            self._check_cancelled()
+            return results
+        except (LookupCancelled, LookupConfigurationError):
+            raise
         except Exception as exc:
             # 单条查询失败当空结果继续，不打断整批。
             _logger.debug(
@@ -334,13 +345,19 @@ class BatchLevelLookupWorker(QObject):
             )
             return []
 
+    def _check_cancelled(self) -> None:
+        if self._cancelled.is_set():
+            raise LookupCancelled("搜索已停止")
+
     def run(self) -> None:
         count = 0
+        lookup = None
+        outcome = {"kind": "finished", "count": 0}
         try:
+            self._check_cancelled()
             lookup = LevelLookup()
             for target in self.targets:
-                if self._cancelled.is_set():
-                    break
+                self._check_cancelled()
                 key = str(target.get("key") or "")
                 name = str(target.get("name") or "")
                 local = self._local_from_target(target)
@@ -348,8 +365,7 @@ class BatchLevelLookupWorker(QObject):
                 strategy = "name"
                 if local is not None:
                     for query in numeric_queries(local):
-                        if self._cancelled.is_set():
-                            break
+                        self._check_cancelled()
                         results = self._search(lookup, query, self.NUMERIC_LIMIT)
                         _logger.debug(
                             "批量绑定 %s：数值查询 %r → %d 条",
@@ -362,8 +378,7 @@ class BatchLevelLookupWorker(QObject):
                             break
                 if not results and not self._cancelled.is_set():
                     for candidate in _lookup_queries(name):
-                        if self._cancelled.is_set():
-                            break
+                        self._check_cancelled()
                         results = self._search(lookup, candidate, self.NAME_LIMIT)
                         _logger.debug(
                             "批量绑定 %s：名称查询 %r → %d 条",
@@ -376,11 +391,30 @@ class BatchLevelLookupWorker(QObject):
                 _logger.debug(
                     "批量绑定 %s：策略=%s，候选=%d 条", key, strategy, len(results)
                 )
+                self._check_cancelled()
                 self.progress.emit(key, [item.to_dict() for item in results])
                 count += 1
-            self.finished.emit(count)
+            self._check_cancelled()
+        except LookupCancelled:
+            outcome = {"kind": "cancelled", "count": count}
         except Exception as exc:
-            self.failed.emit(str(exc))
+            outcome = {"kind": "failed", "message": str(exc), "count": count}
+        finally:
+            try:
+                close = getattr(lookup, "close", None)
+                if callable(close):
+                    close()
+            except Exception:
+                outcome = {"kind": "failed", "message": "搜索资源收尾失败", "count": count}
+        if outcome["kind"] == "finished":
+            outcome = {"kind": "cancelled" if self._cancelled.is_set() else "finished", "count": count}
+        self.outcome = outcome
+        if outcome["kind"] == "cancelled":
+            self.cancelled.emit(count)
+        elif outcome["kind"] == "failed":
+            self.failed.emit(outcome["message"])
+        else:
+            self.finished.emit(count)
 
 
 class UmmUpdateWorker(QObject):
@@ -963,6 +997,41 @@ class LevelScanWorker(QObject):
             self.failed.emit(str(exc))
 
 
+class LevelOrganizePreviewWorker(QObject):
+    finished = Signal(object)
+    failed = Signal(str)
+    cancelled = Signal(str)
+
+    def __init__(
+        self, library_path: str, root: str, *, cancel_event: threading.Event | None = None,
+    ) -> None:
+        super().__init__()
+        self.library_path = library_path
+        self.root = root
+        self._cancel_event = cancel_event or threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        try:
+            if self._cancel_event.is_set():
+                raise OrganizeCancelled("已取消生成整理预览")
+            db = LevelLibraryDB(self.library_path, migrate=False)
+            plan = build_organize_plan(db, self.root, cancel_event=self._cancel_event)
+            if self._cancel_event.is_set():
+                raise OrganizeCancelled("已取消生成整理预览")
+        except OrganizeCancelled as exc:
+            self.cancelled.emit(str(exc))
+        except Exception as exc:
+            if self._cancel_event.is_set():
+                self.cancelled.emit("已取消生成整理预览")
+            else:
+                self.failed.emit(str(exc))
+        else:
+            self.finished.emit(plan)
+
+
 class LevelOrganizeWorker(QObject):
     finished = Signal(dict)
     failed = Signal(str)
@@ -1208,6 +1277,7 @@ class BiliUploadWorker(QObject):
     stage = Signal(str)
     finished = Signal(dict)
     failed = Signal(str)
+    cancelled = Signal(str)
     needs_login = Signal(str)
     # 需要用户到浏览器里手动完成：界面据此显示「我已完成 / 取消」入口
     needs_manual = Signal(str)
@@ -1238,6 +1308,10 @@ class BiliUploadWorker(QObject):
         self.creative_declaration = creative_declaration
         self._cancelled = threading.Event()
         self._manual_done = threading.Event()
+        self.outcome: dict[str, Any] | None = None
+        self._pending_outcome: dict[str, Any] | None = None
+        self._submitted_result: dict[str, Any] | None = None
+        self._cleanup_warnings: list[str] = []
 
     def cancel(self) -> None:
         self._cancelled.set()
@@ -1298,11 +1372,15 @@ class BiliUploadWorker(QObject):
     def _lookup_manager_bvid(self, page: Any) -> str:
         """到稿件管理页按标题找本次投稿的 BV。"""
 
+        if self._cancelled.is_set():
+            return ""
         try:
             page.goto(BILI_MANAGER_URL, wait_until="domcontentloaded", timeout=60000)
         except Exception:
             return ""
         for _ in range(5):
+            if self._cancelled.is_set():
+                return ""
             try:
                 page.wait_for_timeout(3000)
                 bvid = find_manager_bvid(page, self.title)
@@ -1313,46 +1391,127 @@ class BiliUploadWorker(QObject):
         return ""
 
     def _fail_cancelled(self) -> None:
-        self.failed.emit("上传已取消")
+        self._pending_outcome = {"kind": "cancelled", "message": "上传已取消"}
 
     def _fail_closed(self) -> None:
-        self.failed.emit("浏览器窗口已被关闭，上传已取消")
+        self._pending_outcome = {
+            "kind": "cancelled", "message": "浏览器窗口已被关闭，上传已取消"
+        }
+
+    def _record_failed(self, message: str) -> None:
+        self._pending_outcome = {"kind": "failed", "message": message}
+
+    def _record_submitted(self, data: dict[str, Any]) -> None:
+        self._submitted_result = dict(data)
+
+    @contextmanager
+    def _browser_context(self):
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as playwright:
+            context = launch_context(playwright, self.settings, headless=False)
+            try:
+                yield context
+            finally:
+                try:
+                    context.close()
+                except Exception as exc:
+                    self._cleanup_warnings.append(redact_secrets(str(exc)))
+
+    def _wait_for_bili_login(
+        self, context: Any, page: Any, timeout: float = 600, poll_ms: float = 250
+    ) -> str:
+        from playwright._impl._errors import TargetClosedError
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self._cancelled.is_set():
+                return "cancelled"
+            if page_closed(page) or is_context_closed(context):
+                return "closed"
+            try:
+                cookies = context.cookies(BILI_HOME_URL)
+                if self._cancelled.is_set():
+                    return "cancelled"
+                if page_closed(page) or is_context_closed(context):
+                    return "closed"
+                if any(cookie.get("name") == "SESSDATA" for cookie in cookies):
+                    return "logged_in"
+                remaining = max(0, (deadline - time.monotonic()) * 1000)
+                page.wait_for_timeout(min(poll_ms, remaining))
+            except Exception as exc:
+                if self._cancelled.is_set():
+                    return "cancelled"
+                if isinstance(exc, TargetClosedError) or page_closed(page) or is_context_closed(context):
+                    return "closed"
+                raise
+        return "cancelled" if self._cancelled.is_set() else "timeout"
 
     def run(self) -> None:
-        context = None
-        try:
-            from playwright.sync_api import sync_playwright
+        if self.outcome is not None:
+            return
+        if self._cancelled.is_set():
+            self._fail_cancelled()
+        else:
+            self._run_upload()
+        if self._submitted_result is not None:
+            outcome = {"kind": "finished", "data": dict(self._submitted_result)}
+        else:
+            outcome = self._pending_outcome or {
+                "kind": "failed", "message": "B 站上传未返回结果"
+            }
+        self.outcome = {**outcome, "warnings": tuple(self._cleanup_warnings)}
+        for warning in self._cleanup_warnings:
+            self._warn("浏览器清理提示：" + warning)
+        if outcome["kind"] == "finished":
+            self.finished.emit(outcome["data"])
+        elif outcome["kind"] == "cancelled":
+            self.cancelled.emit(outcome["message"])
+        else:
+            self.failed.emit(outcome["message"])
 
-            with sync_playwright() as pw:
+    def _run_upload(self) -> None:
+        try:
+            self.stage.emit("启动浏览器")
+            self.log.emit("正在启动已登录的浏览器…")
+            with self._browser_context() as context:
                 if self._cancelled.is_set():
-                    self.failed.emit("上传已取消")
+                    self._fail_cancelled()
                     return
-                self.stage.emit("启动浏览器")
-                self.log.emit("正在启动已登录的浏览器…")
-                context = launch_context(pw, self.settings, headless=False)
                 page = context.pages[0] if context.pages else context.new_page()
                 page.goto(BILI_UPLOAD_URL, wait_until="domcontentloaded", timeout=90000)
                 page.wait_for_timeout(3000)
+                if self._cancelled.is_set():
+                    self._fail_cancelled()
+                    return
+                if page_closed(page) or is_context_closed(context):
+                    self._fail_closed()
+                    return
 
-                if "passport" in page.url or not has_bili_login(context):
+                if "passport" in page.url or not any(
+                    cookie.get("name") == "SESSDATA"
+                    for cookie in context.cookies(BILI_HOME_URL)
+                ):
                     self.needs_login.emit("B 站未登录，请在打开的浏览器中完成登录")
                     self.log.emit("等待 B 站登录…")
-                    deadline = time.time() + 600
-                    while time.time() < deadline:
-                        if self._cancelled.is_set():
-                            self.failed.emit("上传已取消")
-                            return
-                        if has_bili_login(context):
-                            break
-                        if self._cancelled.wait(3):
-                            self.failed.emit("上传已取消")
-                            return
-                    if not has_bili_login(context):
-                        self.failed.emit("B 站登录超时")
+                    self.stage.emit("等待 B 站登录")
+                    login_state = self._wait_for_bili_login(context, page)
+                    if login_state == "cancelled":
+                        self._fail_cancelled()
                         return
+                    if login_state == "closed":
+                        self._fail_closed()
+                        return
+                    if login_state == "timeout":
+                        self._record_failed("B 站登录超时")
+                        return
+                    self.manual_resolved.emit()
                     page.goto(BILI_UPLOAD_URL, wait_until="domcontentloaded", timeout=90000)
                     page.wait_for_timeout(3000)
 
+                if self._cancelled.is_set():
+                    self._fail_cancelled()
+                    return
                 self.stage.emit("选择视频")
                 self.log.emit("正在准备投稿页…")
                 file_input = None
@@ -1388,7 +1547,7 @@ class BiliUploadWorker(QObject):
                         self._fail_closed()
                         return
                     if state == "timeout":
-                        self.failed.emit(
+                        self._record_failed(
                             "等了 5 分钟，视频还没有在浏览器里选上，也没有收到「我已完成」。\n"
                             "请重新点「上传到 B 站」，或直接在浏览器里手动投稿后把 BV 号填到「保存 BV」。"
                         )
@@ -1418,13 +1577,13 @@ class BiliUploadWorker(QObject):
                             self.progress.emit(100)
                             break
                         if "重新上传" in text or "上传失败" in text:
-                            self.failed.emit("B 站上传失败，请查看浏览器提示")
+                            self._record_failed("B 站上传失败，请查看浏览器提示")
                             return
                         if not _sleep(page, 2000):
                             self._fail_closed()
                             return
                     else:
-                        self.failed.emit("上传超时（1 小时）")
+                        self._record_failed("上传超时（1 小时）")
                         return
 
                 if not wait_for_editor(page, self._cancelled, timeout=90):
@@ -1448,7 +1607,7 @@ class BiliUploadWorker(QObject):
                         self._fail_closed()
                         return
                     if state == "timeout":
-                        self.failed.emit(
+                        self._record_failed(
                             "等了 5 分钟，投稿编辑器仍没有加载出来，已停止自动投稿。\n"
                             "请在浏览器里手动完成投稿后，把 BV 号填到发布页的「保存 BV」。"
                         )
@@ -1495,7 +1654,7 @@ class BiliUploadWorker(QObject):
                                 self._fail_closed()
                                 return
                             if state == "timeout":
-                                self.failed.emit(
+                                self._record_failed(
                                     "封面一直没有确认（等了 5 分钟）。\n"
                                     "请重新点「上传到 B 站」，或在浏览器里确认封面并手动投稿后，"
                                     "把 BV 号填到发布页的「保存 BV」。"
@@ -1524,7 +1683,7 @@ class BiliUploadWorker(QObject):
                         self._fail_closed()
                         return
                     if state == "timeout":
-                        self.failed.emit(
+                        self._record_failed(
                             f"创作声明仍未选择（目标：{declaration}）。\n"
                             "B 站要求先选创作声明才能投稿，已停止自动投稿。\n"
                             "请在浏览器里手动选好创作声明并投稿后，"
@@ -1565,7 +1724,7 @@ class BiliUploadWorker(QObject):
                         self._fail_closed()
                         return
                     if state == "timeout":
-                        self.failed.emit(
+                        self._record_failed(
                             f"分区仍未选择（目标：{target_partition}）。\n"
                             "B 站要求选好分区才能投稿，已停止自动投稿。\n"
                             "请在浏览器里手动选好分区并投稿后，"
@@ -1574,6 +1733,9 @@ class BiliUploadWorker(QObject):
                         return
                     self.log.emit(f"分区已选择：{target_partition}（人工补选）")
 
+                if self._cancelled.is_set():
+                    self._fail_cancelled()
+                    return
                 self.stage.emit("提交投稿")
                 bvid = ""
                 if click_submit(page, self._warn):
@@ -1596,6 +1758,7 @@ class BiliUploadWorker(QObject):
 
                 if state == "submitted":
                     bvid = detail
+                    self._record_submitted({"bvid": bvid, "submitted": True})
                     if not bvid:
                         # 页面只说成功、没露 BV：去稿件管理页按标题补抓一次
                         self.log.emit("页面已确认投稿成功，正在稿件管理页补抓 BV 号…")
@@ -1635,17 +1798,18 @@ class BiliUploadWorker(QObject):
                         return
                     if state == "submitted":
                         bvid = detail
+                        self._record_submitted({"bvid": bvid, "submitted": True})
                     else:
                         bvid = self._lookup_manager_bvid(page)
                         if not bvid:
                             if state == "done":
-                                self.failed.emit(
+                                self._record_failed(
                                     "你点了「我已完成」，但稿件管理页里没有找到这次投稿的 BV 号。\n"
                                     "请到 B 站稿件管理页确认投稿状态，拿到 BV 后"
                                     "填到发布页的「保存 BV」。"
                                 )
                             else:
-                                self.failed.emit(
+                                self._record_failed(
                                     "等了 10 分钟，浏览器里没有检测到投稿成功"
                                     "（没有 BV 号或成功提示），也没有收到「我已完成」。\n"
                                     "如果在 B 站页面里已经投出去了，请到稿件管理页复制 BV，"
@@ -1656,20 +1820,27 @@ class BiliUploadWorker(QObject):
 
                 if bvid:
                     self.log.emit(f"已获取 BV 号：{bvid}")
-                    self.finished.emit(
+                    self._record_submitted(
                         {"bvid": bvid, "url": f"https://www.bilibili.com/video/{bvid}", "submitted": True}
                     )
                 else:
                     self.log.emit("页面已确认投稿成功，但没有抓到 BV 号，记录会保存为待补 BV")
-                    self.finished.emit({"bvid": "", "submitted": True})
-        except Exception:
-            self.failed.emit("B 站上传异常：\n" + traceback.format_exc(limit=3))
-        finally:
-            if context is not None:
-                try:
-                    context.close()
-                except Exception:
-                    pass
+                    self._record_submitted({"bvid": "", "submitted": True})
+        except Exception as exc:
+            from playwright._impl._errors import TargetClosedError
+            from playwright.sync_api import Error
+
+            if self._submitted_result is not None or self._pending_outcome is not None:
+                self._cleanup_warnings.append(redact_secrets(str(exc)))
+            elif self._cancelled.is_set():
+                self._fail_cancelled()
+            elif isinstance(exc, TargetClosedError) or (
+                isinstance(exc, Error)
+                and "target page, context or browser has been closed" in str(exc).lower()
+            ):
+                self._fail_closed()
+            else:
+                self._record_failed("B 站上传异常：\n" + traceback.format_exc(limit=3))
 
 
 class TufSubmitWorker(QObject):

@@ -176,7 +176,7 @@ def test_scan_keeps_bound_tuf_when_folder_name_has_another_id(tmp_path):
         {"folder": str(folder), "source": "scan"},
     )
     key = db.all()[0]["key"]
-    db.bind_tuf(key, LevelInfo(tuf_id=999, song="Bound", dl_link="https://x"))
+    key = db.bind_tuf(key, LevelInfo(tuf_id=999, song="Bound", dl_link="https://x"))["key"]
 
     db.scan(tmp_path)
 

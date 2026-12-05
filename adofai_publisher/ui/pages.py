@@ -174,18 +174,23 @@ class _CenteredFlowLayout(FlowLayout):
         if current:
             lines.append((current, current_width, current_height))
 
-        y = area.y()
+        content_height = sum(line[2] for line in lines)
+        if lines:
+            content_height += self._v_spacing * (len(lines) - 1)
+        extra_height = max(0, area.height() - content_height)
+        y = area.y() + extra_height // 2
         for line_index, (items, line_width, line_height) in enumerate(lines):
             if line_index:
                 y += self._v_spacing
             x = self._center_x(area, line_width)
             for item in items:
                 hint = item.sizeHint()
+                item_y = y + (line_height - hint.height()) // 2
                 if not test_only:
-                    item.setGeometry(QRect(QPoint(x, y), hint))
+                    item.setGeometry(QRect(QPoint(x, item_y), hint))
                 x += hint.width() + self._h_spacing
             y += line_height
-        return y - rect.y() + margins.bottom()
+        return content_height + margins.top() + margins.bottom()
 
 
 def _scroll_container(inner: QWidget) -> QScrollArea:
@@ -398,7 +403,7 @@ class WorkspacePage(QWidget):
         self.step_one = QWidget()
         layout = _CenteredFlowLayout(self.step_one, h_spacing=10, v_spacing=6)
         self._publish_mode_layout = layout
-        layout.setContentsMargins(28, 8, 28, 4)
+        layout.setContentsMargins(28, 6, 28, 6)
         layout.addWidget(_label("发布方式", "Muted"))
         self.mode_group = QButtonGroup(self)
         self.mode_group.setExclusive(True)
@@ -639,6 +644,7 @@ class WorkspacePage(QWidget):
         hint_row.addWidget(self.snippet_add_button)
         snippet_card.body.addLayout(hint_row)
         layout.addWidget(snippet_card)
+        self.snippet_card = snippet_card
         self.refresh_snippets()
 
         copy_card = Card("B 站文案", "只填一次，预览页会同时展示 B 站与 TUF 的最终字段。")
@@ -939,12 +945,12 @@ class WorkspacePage(QWidget):
             if scrolling_header:
                 self.stack_layout.insertWidget(0, self.step_one)
                 self.stack_layout.insertWidget(1, self.step_header)
-                self.step_one.layout().setContentsMargins(0, 8, 0, 4)
+                self.step_one.layout().setContentsMargins(0, 6, 0, 6)
                 self.step_header.layout().setContentsMargins(0, 4, 0, 4)
             else:
                 self._root_layout.insertWidget(0, self.step_one)
                 self._root_layout.insertWidget(1, self.step_header)
-                self.step_one.layout().setContentsMargins(28, 8, 28, 4)
+                self.step_one.layout().setContentsMargins(28, 6, 28, 6)
                 self.step_header.layout().setContentsMargins(28, 4, 28, 4)
             self.step_one.show()
             self.step_header.show()
@@ -956,6 +962,17 @@ class WorkspacePage(QWidget):
         for row in self._responsive_rows:
             row.setDirection(QBoxLayout.Direction.TopToBottom if compact else QBoxLayout.Direction.LeftToRight)
         self.publish_columns.setDirection(QBoxLayout.Direction.TopToBottom if compact else QBoxLayout.Direction.LeftToRight)
+        copy_layout = self.step_four.layout()
+        review_layout = self.publish_review.layout()
+        edit_card = self.snippet_card if compact else self.preview_card
+        review_card = self.preview_card if compact else self.snippet_card
+        if copy_layout.indexOf(edit_card) < 0:
+            review_layout.removeWidget(edit_card)
+            copy_layout.removeWidget(review_card)
+            copy_layout.insertWidget(1, edit_card)
+            review_layout.insertWidget(0, review_card)
+            edit_card.show()
+            review_card.show()
         self.publish_view_buttons.setVisible(compact)
         self.step_four.setVisible(not compact or self._publish_view == "edit")
         self.publish_review.setVisible(not compact or self._publish_view == "preview")
@@ -1934,10 +1951,18 @@ class PublishPanel(QWidget):
         """后台把某一步交给浏览器里的用户：显示提示与「我已完成 / 取消」。"""
 
         self.manual_label.setText(message)
+        self.manual_done_button.setVisible(True)
         self.manual_done_button.setEnabled(True)
         self.manual_cancel_button.setEnabled(True)
         self.manual_box.setVisible(True)
         self.stage_label.setText("等待你在浏览器里完成（完成后点「我已完成」）")
+
+    def set_login_pending(self, message: str) -> None:
+        self.manual_label.setText(message)
+        self.manual_done_button.setVisible(False)
+        self.manual_cancel_button.setEnabled(True)
+        self.manual_box.setVisible(True)
+        self.stage_label.setText("等待 B 站登录")
 
     def set_manual_accepted(self) -> None:
         self.manual_done_button.setEnabled(False)
@@ -3608,7 +3633,7 @@ class SettingsPage(QWidget):
             self.login_status.setText("B 站与 TUF 均已登录")
             set_tone(self.login_status, "ok")
         elif bili or tuf:
-            self.login_status.setText(f"{'B 站' if bili else 'TUF'} 已登录，另一个未登录")
+            self.login_status.setText("B 站已登录，TUF 未登录" if bili else "TUF 已登录，B 站未登录")
             set_tone(self.login_status, "warn")
         else:
             self.login_status.setText("双站均未登录")

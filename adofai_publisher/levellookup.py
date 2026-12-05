@@ -51,6 +51,14 @@ class LookupError(RuntimeError):
     pass
 
 
+class LookupCancelled(LookupError):
+    pass
+
+
+class LookupConfigurationError(LookupError):
+    pass
+
+
 def is_advanced_query(query: str) -> bool:
     """判断输入是否用了 TUF 的字段语法；用了就不再本地拆词回退重搜。
 
@@ -95,6 +103,7 @@ class DownloadCancelled(LookupError):
 class LevelLookup:
     def __init__(self, timeout: float = 20.0) -> None:
         self.timeout = timeout
+        self._cancelable_transport = None
         self.session = requests.Session()
         self.session.headers.update(
             {
@@ -105,20 +114,65 @@ class LevelLookup:
             }
         )
 
-    def search(self, query: str, limit: int = DEFAULT_SEARCH_LIMIT) -> list[LevelInfo]:
+    def _search_response(self, url: str, params=None, cancel_event=None):
+        if cancel_event is None:
+            options = {"timeout": self.timeout}
+            if params is not None:
+                options["params"] = params
+            return self.session.get(url, **options)
+        from .lookup_transport import (
+            CancelableLookupTransport,
+            TransportCancelled,
+            TransportConfigurationError,
+            TransportError,
+        )
+
+        try:
+            if cancel_event.is_set():
+                raise LookupCancelled("搜索已停止")
+            if self._cancelable_transport is None:
+                self._cancelable_transport = CancelableLookupTransport(self.session, self.timeout)
+            response = self._cancelable_transport.get(url, params, cancel_event)
+            if cancel_event.is_set():
+                raise LookupCancelled("搜索已停止")
+            return response
+        except TransportCancelled:
+            raise LookupCancelled("搜索已停止") from None
+        except TransportConfigurationError as exc:
+            raise LookupConfigurationError(str(exc)) from None
+        except TransportError as exc:
+            raise LookupError(str(exc)) from None
+
+    def close(self) -> None:
+        if self._cancelable_transport is not None:
+            self._cancelable_transport.close()
+            self._cancelable_transport = None
+        self.session.close()
+
+    def search(
+        self, query: str, limit: int = DEFAULT_SEARCH_LIMIT, *, cancel_event=None
+    ) -> list[LevelInfo]:
+        if cancel_event is not None and cancel_event.is_set():
+            raise LookupCancelled("搜索已停止")
         query = (query or "").strip()
         if not query:
             return []
         if query.isdigit():
             try:
-                return [self.get(int(query))]
+                level = (
+                    self.get(int(query)) if cancel_event is None
+                    else self.get(int(query), cancel_event=cancel_event)
+                )
+                return [level]
+            except (LookupCancelled, LookupConfigurationError):
+                raise
             except LookupError:
                 pass
         try:
-            response = self.session.get(
+            response = self._search_response(
                 f"{BASE_URL}/v2/database/levels",
                 params={"query": query, "limit": max(1, min(limit, MAX_SEARCH_LIMIT))},
-                timeout=self.timeout,
+                cancel_event=cancel_event,
             )
         except requests.RequestException as exc:
             raise LookupError(f"网络请求失败：{exc}") from exc
@@ -152,11 +206,11 @@ class LevelLookup:
                 best = results
         return best
 
-    def get(self, level_id: int) -> LevelInfo:
+    def get(self, level_id: int, *, cancel_event=None) -> LevelInfo:
         try:
-            response = self.session.get(
+            response = self._search_response(
                 f"{BASE_URL}/v2/database/levels/{int(level_id)}",
-                timeout=self.timeout,
+                cancel_event=cancel_event,
             )
         except requests.RequestException as exc:
             raise LookupError(f"网络请求失败：{exc}") from exc

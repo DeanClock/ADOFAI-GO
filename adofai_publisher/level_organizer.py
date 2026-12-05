@@ -3,6 +3,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import os
 import re
 import shutil
 import uuid
@@ -39,6 +40,15 @@ _LAYOUT_FOLDER_NAMES = {
 _BAND_FOLDER_RE = re.compile(r"^[pgu]\d{1,2}$", re.IGNORECASE)
 
 
+class OrganizeCancelled(RuntimeError):
+    pass
+
+
+def _check_cancel(cancel_event=None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise OrganizeCancelled("磁盘整理预览已取消")
+
+
 @dataclass
 class OrganizeItem:
     key: str
@@ -53,6 +63,8 @@ class OrganizeItem:
     status: str
     message: str = ""
     new_key: str = ""
+    unit_type: str = "directory"
+    source_identity: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -68,6 +80,8 @@ class OrganizeItem:
             "status": self.status,
             "message": self.message,
             "new_key": self.new_key,
+            "unit_type": self.unit_type,
+            "source_identity": self.source_identity,
         }
 
 
@@ -182,10 +196,82 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
     temp.replace(path)
 
 
-def build_organize_plan(db: LevelLibraryDB, root: Path | str) -> OrganizePlan:
-    root_path = Path(root)
+def _safe_chain(path: Path) -> None:
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError("整理路径必须为不含上级跳转的绝对路径")
+    for current in reversed((path, *path.parents)):
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            continue
+        if current.is_symlink() or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise ValueError("整理路径不支持符号链接或目录联接")
+        if current != path and not current.is_dir():
+            raise ValueError("整理路径的父级不是普通目录")
+
+
+def _entry_unit(entry: dict[str, Any]) -> tuple[str, Path]:
+    path = Path(str(entry.get("path") or ""))
+    if path.suffix.lower() in ARCHIVE_SUFFIXES:
+        return "archive", path
+    return "directory", Path(str(entry.get("folder") or path.parent))
+
+
+def _overlap(first: Path, second: Path) -> bool:
+    return _resolved_overlap(first.resolve(), second.resolve())
+
+
+def _resolved_overlap(first: Path, second: Path) -> bool:
+    return first.is_relative_to(second) or second.is_relative_to(first)
+
+
+def _location_entries(db: LevelLibraryDB, cancel_event=None) -> list[tuple[str, Path]]:
+    entries = db.all()
+    if db.path.is_file():
+        payload = json.loads(db.path.read_text(encoding="utf-8"))
+        disk_entries = payload.get("entries") if isinstance(payload, dict) else None
+        if not isinstance(disk_entries, dict):
+            raise ValueError("谱面库磁盘记录无法验证，请刷新后重试")
+        entries.extend(dict(entry, key=str(other_key)) for other_key, entry in disk_entries.items()
+                       if isinstance(entry, dict))
+    locations: dict[tuple[str, str], Path] = {}
+    for entry in entries:
+        _check_cancel(cancel_event)
+        if not entry.get("path") and not entry.get("folder"):
+            continue
+        if not entry.get("folder") and not Path(str(entry.get("path") or "")).exists():
+            continue
+        _, unit = _entry_unit(entry)
+        token = (str(entry.get("key") or ""), str(unit).casefold())
+        if token not in locations:
+            locations[token] = unit.resolve()
+    return [(key, value) for (key, _path), value in locations.items()]
+
+
+def _guard_locations(db: LevelLibraryDB, key: str, unit_type: str,
+                     source: Path, target: Path, target_folder: Path,
+                     include_wrapper: bool = True,
+                     locations: list[tuple[str, Path]] | None = None,
+                     cancel_event=None) -> None:
+    source = source.resolve()
+    destination = (target_folder if unit_type == "archive" and include_wrapper else target).resolve()
+    for other_key, other_source in _location_entries(db) if locations is None else locations:
+        _check_cancel(cancel_event)
+        if other_key == key:
+            continue
+        if _resolved_overlap(source, other_source):
+            raise ValueError("源位置与其他条目重叠，不能夹带谱面")
+        if _resolved_overlap(destination, other_source):
+            raise ValueError("目标位置与其他条目重叠")
+
+
+def build_organize_plan(db: LevelLibraryDB, root: Path | str, *,
+                        _verify_sources: bool = True, cancel_event=None) -> OrganizePlan:
+    _check_cancel(cancel_event)
+    root_path = Path(root).absolute()
     items: list[OrganizeItem] = []
     for entry in db.all():
+        _check_cancel(cancel_event)
         key = str(entry.get("key") or "")
         category = entry_category(entry)
         band = entry_band(entry)
@@ -199,6 +285,8 @@ def build_organize_plan(db: LevelLibraryDB, root: Path | str) -> OrganizePlan:
             song = source_folder.name or "(未命名)"
 
         source_path = Path(path_text) if path_text else source_folder / "(未知谱面)"
+        unit_type, _source_unit = _entry_unit(entry)
+        source_identity: dict[str, Any] = {}
         target_folder = source_folder
         target_path = source_path
         status = "move"
@@ -213,10 +301,10 @@ def build_organize_plan(db: LevelLibraryDB, root: Path | str) -> OrganizePlan:
         elif not str(source_folder):
             status = "skip"
             message = "条目缺少所在目录"
-        elif source_folder.resolve() == root_path.resolve():
+        elif unit_type == "directory" and source_folder.resolve() == root_path.resolve():
             status = "skip"
             message = "不能移动谱面根目录"
-        elif _within(root_path, source_folder):
+        elif unit_type == "directory" and _within(root_path, source_folder):
             status = "skip"
             message = "源目录包含谱面根目录，不能移动"
         elif not source_folder.is_dir():
@@ -237,13 +325,20 @@ def build_organize_plan(db: LevelLibraryDB, root: Path | str) -> OrganizePlan:
                         band,
                         collection,
                     )
-                    try:
-                        relative = source_path.resolve().relative_to(
-                            source_folder.resolve()
-                        )
-                    except ValueError:
-                        relative = Path(source_path.name)
+                    _safe_chain(root_path)
+                    _safe_chain(source_folder)
+                    _safe_chain(source_path)
+                    _safe_chain(target_folder)
+                    relative = source_path.resolve().relative_to(source_folder.resolve())
+                    if unit_type == "archive" and source_path.parent.resolve() != source_folder.resolve():
+                        raise ValueError("压缩包路径与所在目录不符")
                     target_path = target_folder / relative
+                    if _verify_sources:
+                        if unit_type == "archive":
+                            source_identity = _archive_identity(source_path, cancel_event=cancel_event)
+                        else:
+                            source_identity = _folder_identity(source_folder, source_path, cancel_event=cancel_event)
+                            _tree_paths(source_folder, cancel_event=cancel_event)
                     if target_folder.resolve() == source_folder.resolve():
                         status = "same"
                         message = "已在目标目录"
@@ -267,26 +362,43 @@ def build_organize_plan(db: LevelLibraryDB, root: Path | str) -> OrganizePlan:
                 old_collection=collection,
                 status=status,
                 message=message,
+                unit_type=unit_type,
+                source_identity=source_identity,
             )
         )
 
-    source_groups: dict[str, list[OrganizeItem]] = {}
-    target_groups: dict[str, list[OrganizeItem]] = {}
-    for item in items:
-        if item.source_folder:
-            source_groups.setdefault(item.source_folder.casefold(), []).append(item)
-        if item.status == "move" and item.target_folder:
-            target_groups.setdefault(item.target_folder.casefold(), []).append(item)
-    for group in source_groups.values():
-        if len(group) > 1:
-            for item in group:
-                item.status = "conflict"
-                item.message = "多个条目共用同一源目录"
-    for group in target_groups.values():
-        if len(group) > 1:
-            for item in group:
-                item.status = "conflict"
-                item.message = "多个条目会落到同一目标目录"
+    eligible = [item for item in items if item.status in {"move", "same"}]
+    try:
+        locations = _location_entries(db, cancel_event=cancel_event)
+        targets = {}
+        for item in eligible:
+            _check_cancel(cancel_event)
+            targets[id(item)] = Path(item.target_folder).resolve()
+    except (OSError, ValueError) as exc:
+        for item in eligible:
+            item.status, item.message = "conflict", str(exc)
+        return OrganizePlan(root=str(root_path), items=items)
+    for item in eligible:
+        _check_cancel(cancel_event)
+        if item.status not in {"move", "same"}:
+            continue
+        source = Path(item.source_path if item.unit_type == "archive" else item.source_folder)
+        target = Path(item.target_path if item.unit_type == "archive" else item.target_folder)
+        try:
+            if item.status == "move":
+                _row_paths(item.to_dict(), root_path)
+            _guard_locations(db, item.key, item.unit_type, source, target,
+                             Path(item.target_folder), locations=locations,
+                             cancel_event=cancel_event)
+            for other in eligible:
+                _check_cancel(cancel_event)
+                if other is item:
+                    continue
+                if _resolved_overlap(targets[id(item)], targets[id(other)]):
+                    raise ValueError("多个条目的目标目录重叠")
+        except (OSError, ValueError) as exc:
+            item.status = "conflict"
+            item.message = str(exc)
 
     return OrganizePlan(root=str(root_path), items=items)
 
@@ -313,12 +425,28 @@ def _row_paths(row: dict[str, Any], root: Path) -> tuple[Path, Path, Path, Path]
             raise ValueError("整理记录路径不合法")
         paths.append(path)
     source, target, source_path, target_path = paths
-    if source.resolve() == target.resolve() or _within(source, target) or _within(target, source):
-        raise ValueError("源目录与目标目录不能互相包含")
+    unit_type = str(row.get("unit_type") or "directory")
+    if unit_type not in {"archive", "directory"}:
+        raise ValueError("整理记录的移动单元类型不合法")
+    for path in (root, *paths):
+        _safe_chain(path)
     if target.resolve() == root.resolve() or not _within(target, root):
         raise ValueError("目标目录超出谱面根目录")
-    if source.resolve() == root.resolve() or _within(root, source):
-        raise ValueError("源目录包含谱面根目录")
+    if unit_type == "archive":
+        if (source_path.suffix.lower() not in ARCHIVE_SUFFIXES
+                or source_path.parent.resolve() != source.resolve()
+                or target_path.parent.resolve() != target.resolve()
+                or source_path.name != target_path.name):
+            raise ValueError("压缩包移动单元路径不合法")
+        if _overlap(source_path, target):
+            raise ValueError("压缩包源位置与目标目录重叠")
+    else:
+        if row.get("unit_type") and source_path.suffix.lower() in ARCHIVE_SUFFIXES:
+            raise ValueError("压缩包不能按目录移动")
+        if _overlap(source, target):
+            raise ValueError("源目录与目标目录不能互相包含")
+        if source.resolve() == root.resolve() or _within(root, source):
+            raise ValueError("源目录包含谱面根目录")
     if not _within(source_path, source) or not _within(target_path, target):
         raise ValueError("主谱面路径超出对应目录")
     if source_path.resolve().relative_to(source.resolve()) != target_path.resolve().relative_to(target.resolve()):
@@ -326,15 +454,17 @@ def _row_paths(row: dict[str, Any], root: Path) -> tuple[Path, Path, Path, Path]
     return source, target, source_path, target_path
 
 
-def _folder_identity(folder: Path, chart: Path) -> dict[str, Any]:
+def _folder_identity(folder: Path, chart: Path, cancel_event=None) -> dict[str, Any]:
     """原子同卷改名保持目录文件号；加主谱面摘要防止目录内容被替换。"""
+    _safe_chain(folder)
+    _safe_chain(chart)
     stat = folder.stat()
     # Windows 目录联接也是 reparse point，不能只用 is_symlink 判断。
     reparse = getattr(folder.lstat(), "st_file_attributes", 0) & 0x400
     if not stat.st_ino or reparse or folder.is_symlink() or chart.is_symlink() or not chart.is_file():
         raise ValueError("无法确认谱面目录身份")
     return {"device": stat.st_dev, "inode": stat.st_ino,
-            "chart_sha256": hashlib.sha256(chart.read_bytes()).hexdigest()}
+            "chart_sha256": _file_digest(chart, cancel_event=cancel_event)}
 
 
 def _matching_entry(db: LevelLibraryDB, row: dict[str, Any], source: Path,
@@ -377,27 +507,209 @@ def _matching_entry(db: LevelLibraryDB, row: dict[str, Any], source: Path,
                 raise ValueError("无法验证旧谱面身份") from exc
             if profile.error or (profile.song and profile.song != str(prior.get("song") or "")):
                 raise ValueError("旧谱面内容与谱面库备份身份不符")
-        if db.location_key(key, source, source_path) != str(row.get("key") or ""):
+        if not db.matches_location_key(key, str(row.get("key") or ""), source, source_path):
             raise ValueError("源条目编号与整理记录不符")
         candidates.append((key, entry))
     if len(candidates) != 1:
         raise ValueError("谱面库中找不到唯一对应条目")
     key, entry = candidates[0]
-    for other in db.all():
-        if other.get("key") == key:
-            continue
-        if (Path(str(other.get("folder") or "")).resolve() in (source.resolve(), target.resolve())
-                or Path(str(other.get("path") or "")).resolve() in (source_path.resolve(), target_path.resolve())):
-            raise ValueError("源或目标位置已被其他谱面库条目占用")
+    unit_type = str(row.get("unit_type") or "directory")
+    _guard_locations(db, key, unit_type,
+                     source_path if unit_type == "archive" else source,
+                     target_path if unit_type == "archive" else target, target,
+                     include_wrapper=False)
     return key, entry
 
 
 def _directory_id(folder: Path) -> dict[str, int]:
+    _safe_chain(folder)
     info = folder.lstat()
     if (not folder.is_dir() or folder.is_symlink()
             or getattr(info, "st_file_attributes", 0) & 0x400 or not info.st_ino):
         raise ValueError("暂存目录身份无法验证")
     return {"device": info.st_dev, "inode": info.st_ino}
+
+
+def _file_id(path: Path) -> dict[str, int]:
+    _safe_chain(path)
+    info = path.lstat()
+    if not path.is_file() or not info.st_ino:
+        raise ValueError("压缩包不是可验证的普通文件")
+    return {"device": info.st_dev, "inode": info.st_ino}
+
+
+def _file_digest(path: Path, cancel_event=None) -> str:
+    _check_cancel(cancel_event)
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            _check_cancel(cancel_event)
+            digest.update(chunk)
+    _check_cancel(cancel_event)
+    return digest.hexdigest()
+
+
+def _archive_identity(path: Path, cancel_event=None) -> dict[str, Any]:
+    _check_cancel(cancel_event)
+    identity = _file_id(path)
+    before = path.stat()
+    digest = _file_digest(path, cancel_event=cancel_event)
+    after = path.stat()
+    if (_file_id(path) != identity
+            or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns)):
+        raise ValueError("压缩包在校验期间发生变化")
+    return {**identity, "size": after.st_size, "sha256": digest}
+
+
+def _verify_archive(path: Path, identity: dict[str, Any]) -> None:
+    if _archive_identity(path) != identity:
+        raise ValueError("压缩包身份或内容与整理记录不符")
+
+
+def _remove_archive(path: Path, identity: dict[str, Any]) -> None:
+    if path.exists():
+        _verify_archive(path, identity)
+        path.unlink()
+
+
+def _archive_wrapper(target: Path, row: dict[str, Any], persist) -> None:
+    _safe_chain(target)
+    if target.exists():
+        raise ValueError("目标目录已存在")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _safe_chain(target.parent)
+    target.mkdir()
+    row["wrapper_identity"] = _directory_id(target)
+    persist()
+
+
+def _clean_archive_wrapper(target: Path, row: dict[str, Any], persist) -> None:
+    if not target.exists():
+        return
+    identity = row.get("wrapper_identity")
+    if not isinstance(identity, dict) or _directory_id(target) != identity:
+        row["recovery_note"] = "身份未确认的目标目录已保留：" + str(target)
+        persist()
+        return
+    if any(target.iterdir()):
+        row["recovery_note"] = "含其他文件的目标目录已保留：" + str(target)
+        persist()
+        return
+    target.rmdir()
+
+
+def _retain_archive_stage(row: dict[str, Any], stage: Path, persist) -> None:
+    retained = row.setdefault("retained_stages", [])
+    if str(stage) not in retained:
+        retained.append(str(stage))
+    row["recovery_note"] = "未完整确认的压缩包暂存文件已保留：" + str(stage)
+    persist()
+
+
+def _relocate_archive(source: Path, target: Path, row: dict[str, Any], persist,
+                      mode: str) -> None:
+    _safe_chain(source)
+    _safe_chain(target)
+    transfer = row.get("transfer")
+    resuming = (isinstance(transfer, dict) and transfer.get("mode") == mode
+                and transfer.get("phase") != "complete")
+    if not resuming:
+        if target.exists():
+            raise ValueError("目标压缩包已存在")
+        _verify_archive(source, row["archive_identity"])
+        try:
+            source.rename(target)
+            _verify_archive(target, row["archive_identity"])
+            return
+        except OSError as exc:
+            if exc.errno != errno.EXDEV and getattr(exc, "winerror", None) != 17:
+                raise
+        transfer = {"mode": mode, "phase": "copying", "token": uuid.uuid4().hex,
+                    "source_identity": deepcopy(row["archive_identity"])}
+        row["transfer"] = transfer
+        persist()
+    stage, _retired = _copy_paths(transfer, source, target)
+    identity = transfer.get("copy_identity")
+    if target.exists():
+        if not isinstance(identity, dict):
+            raise ValueError("目标压缩包已存在，无法确认其副本身份")
+        _verify_archive(target, identity)
+    else:
+        _verify_archive(source, transfer["source_identity"])
+        ready = stage.exists() and isinstance(identity, dict)
+        if ready:
+            _verify_archive(stage, identity)
+        else:
+            if stage.exists():
+                _retain_archive_stage(row, stage, persist)
+                transfer["token"] = uuid.uuid4().hex
+                stage, _retired = _copy_paths(transfer, source, target)
+            transfer.pop("copy_identity", None)
+            transfer.pop("stage_id", None)
+            transfer["phase"] = "copying"
+            persist()
+            with stage.open("xb") as destination:
+                transfer["stage_id"] = _file_id(stage)
+                persist()
+                with source.open("rb") as stream:
+                    shutil.copyfileobj(stream, destination, 1024 * 1024)
+                destination.flush()
+                os.fsync(destination.fileno())
+            copied = _archive_identity(stage)
+            if ({name: copied[name] for name in ("device", "inode")} != transfer["stage_id"]
+                    or any(copied[name] != transfer["source_identity"][name]
+                           for name in ("size", "sha256"))):
+                raise ValueError("跨卷压缩包复制校验失败，源文件已保留")
+            _verify_archive(source, transfer["source_identity"])
+            transfer["copy_identity"] = copied
+            transfer["phase"] = "ready"
+            persist()
+        _safe_chain(target)
+        if target.exists():
+            raise ValueError("目标压缩包已存在")
+        stage.rename(target)
+    row["archive_identity"] = transfer["copy_identity"]
+    transfer["phase"] = "published"
+    persist()
+
+
+def _finish_archive_copy(source: Path, target: Path, row: dict[str, Any], persist,
+                         mode: str) -> None:
+    transfer = row.get("transfer")
+    if (not isinstance(transfer, dict) or transfer.get("mode") != mode
+            or transfer.get("phase") == "complete"):
+        return
+    stage, retired = _copy_paths(transfer, source, target)
+    _verify_archive(target, transfer["copy_identity"])
+    if stage.exists():
+        raise ValueError("发布后的压缩包暂存位置被重新占用，已保留")
+    if source.exists():
+        _verify_archive(source, transfer["source_identity"])
+        if retired.exists():
+            raise ValueError("压缩包清理暂存位置已被占用")
+        source.rename(retired)
+    _remove_archive(retired, transfer["source_identity"])
+    transfer["phase"] = "complete"
+    persist()
+
+
+def _rollback_archive_copy(source: Path, target: Path, row: dict[str, Any], persist) -> bool:
+    transfer = row.get("transfer")
+    if (not isinstance(transfer, dict) or transfer.get("mode") != "apply"
+            or transfer.get("phase") == "complete" or not source.is_file()):
+        return False
+    _verify_archive(source, transfer["source_identity"])
+    if target.exists():
+        if not isinstance(transfer.get("copy_identity"), dict):
+            raise ValueError("目标压缩包无法确认为跨卷副本")
+        _verify_archive(target, transfer["copy_identity"])
+    stage, _retired = _copy_paths(transfer, source, target)
+    if stage.exists():
+        if isinstance(transfer.get("copy_identity"), dict):
+            _verify_archive(stage, transfer["copy_identity"])
+        else:
+            _retain_archive_stage(row, stage, persist)
+    return True
 
 
 def _tree_inventory(folder: Path) -> dict[str, list[Any]]:
@@ -423,6 +735,18 @@ def _tree_inventory(folder: Path) -> dict[str, list[Any]]:
     return inventory
 
 
+def _tree_paths(folder: Path, cancel_event=None) -> None:
+    _check_cancel(cancel_event)
+    _directory_id(folder)
+    for item in folder.rglob("*"):
+        _check_cancel(cancel_event)
+        info = item.lstat()
+        if (item.is_symlink() or getattr(info, "st_file_attributes", 0) & 0x400
+                or not (item.is_file() or item.is_dir())):
+            raise ValueError("整理目录只支持普通文件和目录")
+    _check_cancel(cancel_event)
+
+
 def _tree_digest(folder: Path) -> str:
     digest = hashlib.sha256()
     for relative, value in _tree_inventory(folder).items():
@@ -437,6 +761,8 @@ def _copy_paths(transfer: dict[str, Any], source: Path, target: Path) -> tuple[P
     # Never trust arbitrary cleanup paths read from a manifest.
     stage = target.with_name(f".{target.name}.adofai-copy-{token}")
     retired = source.with_name(f".{source.name}.adofai-retired-{token}")
+    for path in (source, target, stage, retired):
+        _safe_chain(path)
     return stage, retired
 
 
@@ -487,11 +813,16 @@ def _relocate_folder(source: Path, target: Path, relative: Path,
     The source remains intact until the caller commits the index. Every directory
     created/retired by a copy has a journaled file ID; retries never guess ownership.
     """
+    _safe_chain(source)
+    _safe_chain(target)
     transfer = row.get("transfer")
     resuming = isinstance(transfer, dict) and transfer.get("mode") == mode and transfer.get("phase") != "complete"
     if not resuming:
         if target.exists():
             raise ValueError("目标目录已存在")
+        _tree_paths(source)
+        if _folder_identity(source, source / relative) != row["folder_identity"]:
+            raise ValueError("谱面目录身份或主谱面内容已改变")
         try:
             source.rename(target)
             return
@@ -619,7 +950,7 @@ def apply_organize_plan(
     if selected_keys is not None:
         moves = [item for item in moves if item.key in selected_keys]
     manifest: dict[str, Any] = {
-        "version": 2,
+        "version": 3,
         "mode": "organize",
         "created_at": datetime.now().isoformat(timespec="seconds"),
         "root": str(root),
@@ -643,32 +974,56 @@ def apply_organize_plan(
     result.skipped = counts.get("skip", 0)
     result.manifest_path = str(manifest_path)
     result.backup_path = manifest["backup_path"]
+    current_items = {candidate.key: candidate for candidate in
+                     build_organize_plan(db, root, _verify_sources=False).items}
 
     for index, item in enumerate(moves):
         row = manifest["items"][index]
         try:
+            current = current_items.get(item.key)
+            fields = ("source_folder", "target_folder", "source_path", "target_path",
+                      "old_category", "old_band", "old_collection", "song", "unit_type")
+            if (current is None or current.status != "move"
+                    or any(getattr(current, name) != getattr(item, name) for name in fields)):
+                raise ValueError("整理预览已过期或与当前谱面库不符，请重新预览")
             source, target, source_path, target_path = _row_paths(row, root)
-            if not source.is_dir():
+            archive = item.unit_type == "archive"
+            if not (source_path.is_file() if archive else source.is_dir()):
                 raise ValueError("源目录已不存在")
             if target.exists():
                 raise ValueError("目标目录已存在")
             row["new_key"] = db.location_key(item.key, target, target_path)
             row["entry_before"] = deepcopy(db.get(item.key))
             _matching_entry(db, row, source, target, source_path, target_path)
-            row["folder_identity"] = _folder_identity(source, source_path)
+            if archive:
+                row["archive_identity"] = _archive_identity(source_path)
+                identity = row["archive_identity"]
+            else:
+                row["folder_identity"] = _folder_identity(source, source_path)
+                identity = row["folder_identity"]
+            if identity != item.source_identity:
+                raise ValueError("源文件身份或内容已变化，请重新预览")
             row["status"] = "moving"
             _write_json(manifest_path, manifest)
             target.parent.mkdir(parents=True, exist_ok=True)
+            _safe_chain(target.parent)
             persist = lambda: _write_json(manifest_path, manifest)
             relative = source_path.relative_to(source)
-            _relocate_folder(source, target, relative, row, persist, "apply")
+            if archive:
+                _archive_wrapper(target, row, persist)
+                _relocate_archive(source_path, target_path, row, persist, "apply")
+            else:
+                _relocate_folder(source, target, relative, row, persist, "apply")
             db.move_entry(
                 item.key, target, target_path,
                 category=item.old_category, band=item.old_band,
                 collection=item.old_collection,
             )
             db.save()
-            _finish_copy(source, target, relative, row, persist, "apply")
+            if archive:
+                _finish_archive_copy(source_path, target_path, row, persist, "apply")
+            else:
+                _finish_copy(source, target, relative, row, persist, "apply")
             row["status"] = "moved"
             result.moved += 1
         except Exception as exc:
@@ -755,6 +1110,68 @@ def list_organize_manifests(history_dir: Path | str) -> list[dict[str, Any]]:
     return records
 
 
+def _undo_archive(db: LevelLibraryDB, row: dict[str, Any], root: Path, persist) -> None:
+    original, current, original_path, current_path = _row_paths(row, root)
+    current_key, _entry = _matching_entry(db, row, original, current,
+                                         original_path, current_path)
+    if current_path.exists() and not isinstance(row.get("wrapper_identity"), dict):
+        raise ValueError("压缩包整理记录缺少目标目录身份")
+    if current.exists() and isinstance(row.get("wrapper_identity"), dict):
+        if _directory_id(current) != row["wrapper_identity"]:
+            raise ValueError("压缩包目标目录身份与整理记录不符")
+    rollback = _rollback_archive_copy(original_path, current_path, row, persist)
+    transfer = row.get("transfer") or {}
+    resuming = transfer.get("mode") == "undo" and transfer.get("phase") != "complete"
+    at_original = original_path.is_file() and not current_path.exists()
+    if not rollback and not resuming:
+        if original_path.exists() and current_path.exists():
+            raise ValueError("原压缩包位置已被占用")
+        if at_original and row["status"] not in {"moving", "undoing"}:
+            raise ValueError("原压缩包位置已被占用")
+        actual = original_path if at_original else current_path
+        identity = row.get("archive_identity")
+        if not isinstance(identity, dict):
+            raise ValueError("压缩包整理记录缺少文件身份")
+        _verify_archive(actual, identity)
+        if transfer.get("mode") == "apply" and transfer.get("phase") != "complete":
+            _finish_archive_copy(original_path, current_path, row, persist, "apply")
+    row["status"] = "undoing"
+    persist()
+    if resuming or (not at_original and not rollback):
+        _safe_chain(original)
+        original.mkdir(parents=True, exist_ok=True)
+        _safe_chain(original)
+        _relocate_archive(current_path, original_path, row, persist, "undo")
+    db.move_entry(current_key, original, original_path,
+                  category=str(row.get("old_category") or ""),
+                  band=str(row.get("old_band") or ""),
+                  collection=str(row.get("old_collection") or ""))
+    db.save()
+    if rollback:
+        _verify_archive(original_path, transfer["source_identity"])
+        stage, _retired = _copy_paths(transfer, original_path, current_path)
+        rollback_retired = current_path.with_name(
+            f".{current_path.name}.adofai-rollback-{transfer['token']}"
+        )
+        if current_path.exists():
+            _verify_archive(current_path, transfer["copy_identity"])
+            if rollback_retired.exists():
+                raise ValueError("压缩包回滚清理位置已被占用")
+            current_path.rename(rollback_retired)
+        if rollback_retired.exists():
+            _remove_archive(rollback_retired, transfer["copy_identity"])
+        if stage.exists() and isinstance(transfer.get("copy_identity"), dict):
+            _remove_archive(stage, transfer["copy_identity"])
+        row["archive_identity"] = transfer["source_identity"]
+        transfer["phase"] = "complete"
+        persist()
+    else:
+        _finish_archive_copy(current_path, original_path, row, persist, "undo")
+    _clean_archive_wrapper(current, row, persist)
+    row["status"] = "undone"
+    row["undo_error"] = ""
+
+
 def undo_manifest(
     db: LevelLibraryDB,
     manifest_path: Path | str,
@@ -817,6 +1234,16 @@ def undo_manifest(
         ):
             continue
         try:
+            if (manifest.get("version") == 3
+                    and row.get("unit_type") not in {"archive", "directory"}):
+                raise ValueError("整理记录缺少移动单元类型")
+            if (row.get("archive_identity") or row.get("wrapper_identity")) and row.get("unit_type") != "archive":
+                raise ValueError("压缩包整理记录的移动单元类型不符")
+            if row.get("unit_type") == "archive":
+                _undo_archive(db, row, root, lambda: _write_json(path, manifest))
+                result.moved += 1
+                _write_json(path, manifest)
+                continue
             original, current, original_path, current_path = _row_paths(row, root)
             current_key, entry = _matching_entry(
                 db, row, original, current, original_path, current_path
@@ -852,6 +1279,7 @@ def undo_manifest(
             persist()
             if resume_undo_copy or (not at_original and not rollback_copy):
                 original.parent.mkdir(parents=True, exist_ok=True)
+                _safe_chain(original.parent)
                 _relocate_folder(current, original, relative, row, persist, "undo")
             db.move_entry(
                 current_key, original, original_path,
