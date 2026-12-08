@@ -187,6 +187,8 @@ class DownloadQueue:
         self.max_active = max(1, int(max_active))
         self._tasks: dict[str, DownloadTask] = {}
         self._order: list[str] = []
+        self._terminal_sequence = 0
+        self._terminal_recency: dict[str, int] = {}
 
     def add(
         self,
@@ -194,11 +196,14 @@ class DownloadQueue:
         refresh_metadata: bool = False,
         task_id: str = "",
     ) -> DownloadTask:
+        self.prune_terminal()
         task = DownloadTask(
             level=level,
             refresh_metadata=refresh_metadata,
             task_id=task_id,
         )
+        if task.task_id in self._tasks:
+            raise ValueError(f"下载任务 ID 已存在：{task.task_id}")
         self._tasks[task.task_id] = task
         self._order.append(task.task_id)
         return task
@@ -307,6 +312,7 @@ class DownloadQueue:
                 task.received = task.total
             except OSError:
                 pass
+        self._retain_terminal(task_id)
 
     def mark_failed(self, task_id: str, message: str) -> None:
         task = self._tasks.get(task_id)
@@ -315,6 +321,7 @@ class DownloadQueue:
         task.status = STATUS_FAILED
         task.error = str(message or "下载失败")
         task.finished_at = _now()
+        self._retain_terminal(task_id)
 
     def request_cancel(self, task_id: str) -> str:
         """返回 pending（已取消）、active（已请求取消）或空字符串。"""
@@ -325,6 +332,7 @@ class DownloadQueue:
             task.status = STATUS_CANCELLED
             task.error = ""
             task.finished_at = _now()
+            self._retain_terminal(task_id)
             return "pending"
         if task.status in ACTIVE_STATUSES and task.status != STATUS_CANCELLING:
             task.status = STATUS_CANCELLING
@@ -338,6 +346,23 @@ class DownloadQueue:
         task.status = STATUS_CANCELLED
         task.error = str(message or "已取消")
         task.finished_at = _now()
+        self._retain_terminal(task_id)
+
+    def _retain_terminal(self, task_id: str) -> None:
+        # 同秒完成的任务按实际终态次序留存，不用随机 UUID 或创建先后代替。
+        self._terminal_sequence = max(self._terminal_sequence, len(self._order)) + 1
+        self._terminal_recency[task_id] = self._terminal_sequence
+        self.prune_terminal()
+
+    def prune_terminal(self) -> None:
+        """内存与落盘共用终态留存策略；等待和活动任务始终保留。"""
+        retained = _retained_tasks(self.tasks(), recency=self._terminal_recency)
+        if len(retained) == len(self._order):
+            return
+        self._order = [task.task_id for task in retained]
+        self._tasks = {task.task_id: task for task in retained}
+        self._terminal_recency = {key: value for key, value in self._terminal_recency.items()
+                                  if key in self._tasks}
 
     def retry(self, task_id: str) -> DownloadTask | None:
         task = self._tasks.get(task_id)
@@ -356,7 +381,7 @@ class DownloadQueue:
         return task
 
     def to_dict(self) -> dict[str, Any]:
-        tasks = _retained_tasks(self.tasks())
+        tasks = _retained_tasks(self.tasks(), recency=self._terminal_recency)
         return {
             "version": QUEUE_VERSION,
             "order": [task.task_id for task in tasks],
@@ -406,6 +431,7 @@ class DownloadQueue:
 def _retained_tasks(
     tasks: Iterable[DownloadTask],
     limit: int = TERMINAL_RETENTION_LIMIT,
+    *, recency: dict[str, int] | None = None,
 ) -> list[DownloadTask]:
     """终态任务只留最新 limit 条；未完成任务原样保留并保持原顺序。"""
     tasks = list(tasks)
@@ -413,15 +439,15 @@ def _retained_tasks(
     if limit < 0 or len(terminal) <= limit:
         return tasks
     newest = sorted(
-        terminal,
-        key=lambda task: (
-            task.finished_at or task.created_at or "",
-            task.created_at or "",
-            task.task_id,
+        enumerate(terminal),
+        key=lambda pair: (
+            pair[1].finished_at or pair[1].created_at or "",
+            pair[1].created_at or "",
+            (recency or {}).get(pair[1].task_id, pair[0]),
         ),
         reverse=True,
     )
-    keep = {task.task_id for task in newest[:limit]}
+    keep = {task.task_id for _index, task in newest[:limit]}
     return [
         task
         for task in tasks

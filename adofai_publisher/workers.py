@@ -7,6 +7,7 @@ import threading
 import time
 import traceback
 from contextlib import contextmanager
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -54,11 +55,13 @@ from .game_bridge import (
 )
 from .level_library import (
     LevelLibraryDB,
+    ScanCancelled,
     local_fields_from_profile,
     parse_chart_source,
 )
 from .level_organizer import (
     OrganizeCancelled,
+    OrganizePlan,
     apply_organize_plan,
     build_organize_plan,
     undo_last_organize,
@@ -550,7 +553,91 @@ def _extract_access_token(payload: Any) -> str:
     return ""
 
 
-class AdofaiToolsLoginWorker(QObject):
+class _LoginCancelled(RuntimeError):
+    pass
+
+
+def _check_login_cancelled(event: threading.Event) -> None:
+    if event.is_set():
+        raise _LoginCancelled("登录已取消")
+
+
+@contextmanager
+def _login_context(settings: Settings, event: threading.Event, *, headless: bool):
+    """所有者线程先关闭 context，再退出 Playwright；启动阶段同样可取消。"""
+    _check_login_cancelled(event)
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as pw:
+        context = None
+        try:
+            _check_login_cancelled(event)
+            context = launch_context(pw, settings, headless=headless, cancel_event=event)
+            _check_login_cancelled(event)
+            yield context
+        finally:
+            if context is not None:
+                try:
+                    context.close()
+                except Exception:
+                    pass
+
+
+def _login_navigate(page: Any, url: str, event: threading.Event,
+                    timeout: float = 60.0) -> None:
+    """短片推进同线程 Playwright 事件；超时不重新发起导航。"""
+    from playwright.sync_api import TimeoutError as PlaywrightTimeout
+
+    _check_login_cancelled(event)
+    loaded = threading.Event()
+    on_loaded = lambda *_args: loaded.set()
+    if hasattr(page, "on"):
+        page.on("domcontentloaded", on_loaded)
+    deadline = time.monotonic() + timeout
+    try:
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=min(250, timeout * 1000))
+        except PlaywrightTimeout:
+            # goto 超时仅停止等待，导航仍在进行；不可再次 goto 造成重复请求。
+            while not loaded.is_set():
+                _check_login_cancelled(event)
+                if time.monotonic() >= deadline:
+                    raise
+                page.wait_for_timeout(min(100, max(1, (deadline - time.monotonic()) * 1000)))
+        _check_login_cancelled(event)
+    finally:
+        if hasattr(page, "remove_listener"):
+            page.remove_listener("domcontentloaded", on_loaded)
+
+
+class _CancellableLoginWorker(QObject):
+    """取消与终态共用锁；成功提交后到达的取消不能改写结果。"""
+    def __init__(self) -> None:
+        super().__init__()
+        self._cancelled = threading.Event()
+        self._cancel = self._cancelled
+        self._terminal_lock = threading.RLock()
+        self._terminal = False
+
+    def cancel(self) -> None:
+        with self._terminal_lock:
+            if not self._terminal:
+                self._cancelled.set()
+
+    def _finish_login(self, payload: Any = None, *, error: str = "") -> None:
+        with self._terminal_lock:
+            if self._terminal:
+                return
+            if self._cancelled.is_set():
+                error = "登录已取消"
+            self._terminal = True
+        if error:
+            self.failed.emit(error)
+        else:
+            self.finished.emit(payload)
+
+
+class AdofaiToolsLoginWorker(_CancellableLoginWorker):
     log = Signal(str)
     finished = Signal(str)
     failed = Signal(str)
@@ -558,19 +645,11 @@ class AdofaiToolsLoginWorker(QObject):
     def __init__(self, settings: Settings) -> None:
         super().__init__()
         self.settings = settings
-        self._cancel = threading.Event()
         self._token = ""
 
-    def cancel(self) -> None:
-        self._cancel.set()
-
     def run(self) -> None:
-        context = None
         try:
-            from playwright.sync_api import sync_playwright
-
-            with sync_playwright() as pw:
-                context = launch_context(pw, self.settings, headless=False)
+            with _login_context(self.settings, self._cancel, headless=False) as context:
                 page = context.pages[0] if context.pages else context.new_page()
 
                 origin = urlsplit(ADOFAI_TOOLS_BASE)
@@ -615,7 +694,7 @@ class AdofaiToolsLoginWorker(QObject):
                 page.on("request", on_request)
                 page.on("response", on_response)
                 self.log.emit("正在打开 ADOFAI Tools 检查登录态…")
-                page.goto(ADOFAI_TOOLS_MODS_URL, wait_until="domcontentloaded", timeout=60000)
+                _login_navigate(page, ADOFAI_TOOLS_MODS_URL, self._cancel)
                 self.log.emit("登录态验证通过后才会完成；请在窗口里登录，最多等待 10 分钟。")
                 deadline = time.monotonic() + 600
                 nudged = 0.0
@@ -624,10 +703,10 @@ class AdofaiToolsLoginWorker(QObject):
                 last_wait_notice = 0.0
                 while time.monotonic() < deadline:
                     if self._cancel.is_set():
-                        self.failed.emit("登录已取消")
+                        self._finish_login(error="登录已取消")
                         return
                     if is_context_closed(context):
-                        self.failed.emit("登录窗口已关闭，已取消登录")
+                        self._finish_login(error="登录窗口已关闭，已取消登录")
                         return
                     candidate = self._token
                     if candidate and not token_expired(candidate) and (
@@ -640,19 +719,22 @@ class AdofaiToolsLoginWorker(QObject):
                             # Even unexpected verifier errors must not leak headers or
                             # close a window in which the user is still signing in.
                             verified = False
+                        _check_login_cancelled(self._cancel)
                         next_verification = time.monotonic() + 10
                         if verified and not token_expired(candidate):
                             if self._cancel.is_set():
-                                self.failed.emit("登录已取消")
+                                self._finish_login(error="登录已取消")
                                 return
                             if is_context_closed(context):
-                                self.failed.emit("登录窗口已关闭，已取消登录")
+                                self._finish_login(error="登录窗口已关闭，已取消登录")
                                 return
-                            save_token(candidate)
-                            self.settings.set("adofaitools_token", candidate)
-                            self.settings.save()
-                            self.log.emit("ADOFAI Tools 登录态已验证")
-                            self.finished.emit(candidate)
+                            with self._terminal_lock:
+                                _check_login_cancelled(self._cancel)
+                                save_token(candidate)
+                                self.settings.set("adofaitools_token", candidate)
+                                self.settings.save()
+                                self.log.emit("ADOFAI Tools 登录态已验证")
+                                self._finish_login(candidate)
                             return
                         self.log.emit("候选登录态未通过验证；浏览器保持打开，请继续登录，系统会自动重试。")
                     # 同步 Playwright 只有在其 API 调用期间才会派发事件，
@@ -660,8 +742,9 @@ class AdofaiToolsLoginWorker(QObject):
                     try:
                         page.wait_for_timeout(700)
                     except Exception:
-                        self.failed.emit("登录窗口已关闭，已取消登录")
+                        self._finish_login(error="登录窗口已关闭，已取消登录")
                         return
+                    _check_login_cancelled(self._cancel)
                     now = time.monotonic()
                     if now - nudged > 6:
                         nudged = now
@@ -676,17 +759,12 @@ class AdofaiToolsLoginWorker(QObject):
                     if now - last_wait_notice > 8:
                         last_wait_notice = now
                         self.log.emit("仍在等待 ADOFAI Tools 登录验证；请在独立浏览器窗口完成登录。")
-                self.failed.emit("等待登录超时，请重试")
+                self._finish_login(error="等待登录超时，请重试")
         except Exception:
             # Playwright/transport errors can include complete request headers.
-            self.failed.emit("ADOFAI Tools 登录未完成，请检查浏览器或网络后重试")
+            self._finish_login(error="ADOFAI Tools 登录未完成，请检查浏览器或网络后重试")
         finally:
             self._token = ""
-            if context is not None:
-                try:
-                    context.close()
-                except Exception:
-                    pass
 
 
 class AdofaiToolsListWorker(QObject):
@@ -853,6 +931,7 @@ class ChartDownloadWorker(QObject):
         self._cancel_event.set()
 
     def run(self) -> None:
+        lookup = None
         try:
             if self._cancel_event.is_set():
                 raise DownloadCancelled("下载已取消")
@@ -861,7 +940,7 @@ class ChartDownloadWorker(QObject):
             level = self.level
             if self.refresh_metadata or not level.dl_link:
                 try:
-                    level = lookup.get(int(level.tuf_id or 0))
+                    level = lookup.get(int(level.tuf_id or 0), cancel_event=self._cancel_event)
                 except Exception:
                     level = self.level
             if self._cancel_event.is_set():
@@ -900,7 +979,16 @@ class ChartDownloadWorker(QObject):
         except DownloadCancelled as exc:
             self.cancelled.emit(str(exc) or "下载已取消")
         except Exception as exc:
-            self.failed.emit(str(exc))
+            if self._cancel_event.is_set():
+                self.cancelled.emit("下载已取消")
+            else:
+                self.failed.emit(str(exc))
+        finally:
+            if lookup is not None:
+                try:
+                    lookup.close()
+                except Exception:
+                    logging.getLogger("adofai").warning("下载会话清理失败", exc_info=True)
 
     def _progress(self, received: int, total: int) -> None:
         self.progress.emit({"received": int(received), "total": int(total)})
@@ -972,29 +1060,69 @@ class TufChartAnalyzeWorker(QObject):
 class LevelScanWorker(QObject):
     finished = Signal(dict)
     failed = Signal(str)
+    cancelled = Signal(str)
 
-    def __init__(self, library_path: str, directory: str) -> None:
+    def __init__(
+        self, library_path: str, directory: str, *,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
         super().__init__()
         self.library_path = library_path
         self.directory = directory
+        self._cancel_event = cancel_event or threading.Event()
+        self._terminal_lock = threading.Lock()
+        self._committing = False
+        self._terminal = False
+
+    def cancel(self) -> None:
+        with self._terminal_lock:
+            if not self._terminal and not self._committing:
+                self._cancel_event.set()
+
+    def _check_cancelled(self) -> None:
+        if self._cancel_event.is_set():
+            raise ScanCancelled("谱面扫描已取消")
 
     def run(self) -> None:
         try:
-            db = LevelLibraryDB(self.library_path)
-            result = db.scan(self.directory)
-            db.save()
-            self.finished.emit(
-                {
-                    "count": len(result),
-                    "created": getattr(result, "created_count", len(result)),
-                    "updated": getattr(result, "updated_count", 0),
-                    "failed": getattr(result, "failed_count", 0),
-                    "skipped": getattr(result, "skipped_count", 0),
-                    "directory": self.directory,
-                }
+            self._check_cancelled()
+            db = LevelLibraryDB(
+                self.library_path, save_migration=False, cancel_event=self._cancel_event,
             )
+            self._check_cancelled()
+            result = db.scan(self.directory, cancel_event=self._cancel_event)
+            payload = {
+                "count": len(result),
+                "created": getattr(result, "created_count", len(result)),
+                "updated": getattr(result, "updated_count", 0),
+                "failed": getattr(result, "failed_count", 0),
+                "skipped": getattr(result, "skipped_count", 0),
+                "scan_errors": list(getattr(result, "scan_errors", ())),
+                "directory": self.directory,
+            }
+            # 最终提交开始后不再接收取消；锁不跨文件 I/O，避免阻塞界面。
+            with self._terminal_lock:
+                self._check_cancelled()
+                self._committing = True
+            db.save()
         except Exception as exc:
-            self.failed.emit(str(exc))
+            with self._terminal_lock:
+                if self._terminal:
+                    return
+                self._terminal = True
+                cancelled = not self._committing and (
+                    isinstance(exc, ScanCancelled) or self._cancel_event.is_set()
+                )
+            if cancelled:
+                self.cancelled.emit("谱面扫描已取消")
+            else:
+                self.failed.emit(str(exc))
+        else:
+            with self._terminal_lock:
+                if self._terminal:
+                    return
+                self._terminal = True
+            self.finished.emit(payload)
 
 
 class LevelOrganizePreviewWorker(QObject):
@@ -1044,14 +1172,17 @@ class LevelOrganizeWorker(QObject):
         action: str = "apply",
         selected_keys: list[str] | None = None,
         manifest_path: str = "",
+        preview_plan: OrganizePlan | None = None,
     ) -> None:
         super().__init__()
         self.library_path = library_path
         self.root = root
         self.history_dir = history_dir
         self.action = action
-        self.selected_keys = selected_keys
+        self.selected_keys = list(selected_keys) if selected_keys is not None else None
         self.manifest_path = manifest_path
+        # 展示中的路径与源身份独立保存，后续界面刷新不得改变已确认计划。
+        self._preview_plan = deepcopy(preview_plan)
 
     def run(self) -> None:
         try:
@@ -1070,10 +1201,11 @@ class LevelOrganizeWorker(QObject):
             elif self.action == "undo":
                 result = undo_last_organize(db, self.history_dir)
             else:
-                plan = build_organize_plan(db, self.root)
+                if self._preview_plan is None:
+                    raise ValueError("缺少已确认的整理预览，请重新预览后重试")
                 result = apply_organize_plan(
                     db,
-                    plan,
+                    self._preview_plan,
                     self.history_dir,
                     selected_keys=(
                         set(self.selected_keys)
@@ -1103,7 +1235,7 @@ class ARDProfileWorker(QObject):
             self.failed.emit(str(exc))
 
 
-class SessionCheckWorker(QObject):
+class SessionCheckWorker(_CancellableLoginWorker):
     finished = Signal(dict)
     failed = Signal(str)
     log = Signal(str)
@@ -1111,47 +1243,35 @@ class SessionCheckWorker(QObject):
     def __init__(self, settings: Settings) -> None:
         super().__init__()
         self.settings = settings
-        self._cancelled = threading.Event()
-
-    def cancel(self) -> None:
-        self._cancelled.set()
 
     def run(self) -> None:
         try:
-            from playwright.sync_api import sync_playwright
-
+            _check_login_cancelled(self._cancelled)
             self.log.emit("正在启动浏览器读取登录态…")
-            with sync_playwright() as pw:
-                context = launch_context(pw, self.settings, headless=True)
-                try:
-                    bili = has_bili_login(context)
-                    self.log.emit("正在检查 TUF 会话…")
-                    client = TufClient(timeout=12.0, request_context=context.request)
-                    session = client.refresh_session()
-                    user = session.get("user") or {}
-                    self.log.emit("登录态检查完成")
-                    tuf_error = ""
-                    if not user and session.get("retryable"):
-                        # 503/502/504 是服务端临时故障，不能当成登录态失效。
-                        tuf_error = "TUF 服务暂不可用，请稍后重试"
-                    self.finished.emit(
-                        {
-                            "bili": bili,
-                            "tuf": bool(user),
-                            "tuf_name": user.get("username") or user.get("name") or "",
-                            "tuf_error": tuf_error,
-                        }
-                    )
-                finally:
-                    try:
-                        context.close()
-                    except Exception:
-                        pass
+            with _login_context(self.settings, self._cancelled, headless=True) as context:
+                bili = has_bili_login(context)
+                _check_login_cancelled(self._cancelled)
+                self.log.emit("正在检查 TUF 会话…")
+                client = TufClient(timeout=12.0, request_context=context.request)
+                client.cancel_event = self._cancelled
+                session = client.refresh_session()
+                _check_login_cancelled(self._cancelled)
+                user = session.get("user") or {}
+                tuf_error = ""
+                if not user and session.get("retryable"):
+                    tuf_error = "TUF 服务暂不可用，请稍后重试"
+                self.log.emit("登录态检查完成")
+                self._finish_login({
+                    "bili": bili,
+                    "tuf": bool(user),
+                    "tuf_name": user.get("username") or user.get("name") or "",
+                    "tuf_error": tuf_error,
+                })
         except Exception as exc:
-            self.failed.emit(str(exc))
+            self._finish_login(error=str(exc))
 
 
-class LoginWorker(QObject):
+class LoginWorker(_CancellableLoginWorker):
     log = Signal(str)
     finished = Signal(dict)
     failed = Signal(str)
@@ -1159,106 +1279,71 @@ class LoginWorker(QObject):
     def __init__(self, settings: Settings) -> None:
         super().__init__()
         self.settings = settings
-        self._cancelled = threading.Event()
-        # 会话检查临时失败时沿用上一次确定的 TUF 登录态，不据此判定「未登录」。
+        # 临时故障沿用最近一次确定的 TUF 状态。
         self._tuf_known_ok = False
-
-    def cancel(self) -> None:
-        self._cancelled.set()
 
     LOGIN_TIMEOUT = 600
     POLL_INTERVAL = 4
 
     def run(self) -> None:
-        context = None
         try:
-            from playwright.sync_api import sync_playwright
-
-            with sync_playwright() as pw:
-                try:
-                    context = launch_context(pw, self.settings, headless=False)
-                except Exception as exc:
-                    # 候选顺序和每个候选的失败原因一起落日志，事后能定位是哪一层没起来。
-                    _log_failure(f"登录窗口启动失败：{exc}；{describe_launch()}")
-                    detail = redact_secrets(str(exc))[:600]
-                    self.failed.emit(
-                        f"{login_failure_text(LOGIN_FAILURE_LAUNCH)}\n\n（错误详情：{detail}）"
-                    )
-                    return
+            with _login_context(self.settings, self._cancelled, headless=False) as context:
                 _log_info(f"登录窗口已启动：{describe_launch()}")
                 page = context.pages[0] if context.pages else context.new_page()
                 self.log.emit("已打开登录窗口，请在浏览器中登录 B 站和 TUF。")
-                page.goto(BILI_HOME_URL, wait_until="domcontentloaded", timeout=60000)
+                _login_navigate(page, BILI_HOME_URL, self._cancelled)
+                _check_login_cancelled(self._cancelled)
                 login_page = context.new_page()
-                login_page.goto(TUF_LOGIN_URL, wait_until="domcontentloaded", timeout=60000)
+                _login_navigate(login_page, TUF_LOGIN_URL, self._cancelled)
                 self.log.emit("登录完成后工具会自动继续，最多等待 10 分钟。")
-
-                bili = False
-                tuf_ok = False
-                deadline = time.time() + self.LOGIN_TIMEOUT
-                while time.time() < deadline:
-                    if self._cancelled.is_set():
-                        _log_info("登录轮询：用户取消")
-                        self.failed.emit("登录已取消")
-                        return
+                bili = tuf_ok = False
+                deadline = time.monotonic() + self.LOGIN_TIMEOUT
+                while time.monotonic() < deadline:
+                    _check_login_cancelled(self._cancelled)
                     if is_context_closed(context):
                         _log_failure(f"登录失败（窗口被关闭）：{self._snapshot_text(bili, tuf_ok)}")
-                        self.failed.emit(login_failure_text(LOGIN_FAILURE_CLOSED))
+                        self._finish_login(error=login_failure_text(LOGIN_FAILURE_CLOSED))
                         return
                     bili, tuf_ok = self._poll(context)
-                    # 每轮都落 app.log：两个站点的登录态 + 浏览器候选与失败原因。
+                    _check_login_cancelled(self._cancelled)
                     _log_info(self._snapshot_text(bili, tuf_ok))
                     self.log.emit(
                         f"检测中：B 站{'已登录' if bili else '未登录'} / "
                         f"TUF{'已登录' if tuf_ok else '未登录'}"
                     )
                     if bili and tuf_ok:
-                        self.finished.emit({"bili": True, "tuf": True})
+                        self._finish_login({"bili": True, "tuf": True})
                         return
                     if self._cancelled.wait(self.POLL_INTERVAL):
-                        self.failed.emit("登录已取消")
-                        return
-                # 超时后再分两类：至少一个站点登录过 → 等超时；两个都没登录 → 窗口开着没操作。
-                kind = (
-                    LOGIN_FAILURE_TIMEOUT
-                    if (bili or tuf_ok)
-                    else LOGIN_FAILURE_NOT_LOGGED_IN
-                )
+                        raise _LoginCancelled("登录已取消")
+                kind = LOGIN_FAILURE_TIMEOUT if (bili or tuf_ok) else LOGIN_FAILURE_NOT_LOGGED_IN
                 _log_failure(f"登录失败（{kind}）：{self._snapshot_text(bili, tuf_ok)}")
-                self.failed.emit(login_failure_text(kind))
+                self._finish_login(error=login_failure_text(kind))
+        except _LoginCancelled:
+            self._finish_login(error="登录已取消")
         except Exception as exc:
-            _log_failure(f"登录流程异常：{type(exc).__name__}: {exc}")
-            self.failed.emit(
-                login_failure_text(LOGIN_FAILURE_LAUNCH)
-                + f"\n\n（错误详情：{redact_secrets(str(exc))[:300]}）"
-            )
-        finally:
-            if context is not None:
-                try:
-                    context.close()
-                except Exception:
-                    pass
+            _log_failure(f"登录流程异常：{type(exc).__name__}: {redact_secrets(str(exc))}")
+            self._finish_login(error=login_failure_text(LOGIN_FAILURE_LAUNCH)
+                               + f"\n\n（错误详情：{redact_secrets(str(exc))[:300]}）")
 
     def _poll(self, context: Any) -> tuple[bool, bool]:
+        _check_login_cancelled(self._cancelled)
         bili = has_bili_login(context)
+        _check_login_cancelled(self._cancelled)
         try:
-            session = TufClient(
-                timeout=12.0,
-                request_context=context.request,
-            ).refresh_session()
+            client = TufClient(timeout=12.0, request_context=context.request)
+            client.cancel_event = self._cancelled
+            session = client.refresh_session()
+            _check_login_cancelled(self._cancelled)
         except Exception as exc:
-            # 检查本身失败不是「未登录」的证据：写日志后继续轮询。
-            _log_info(f"TUF 会话检查失败：{type(exc).__name__}: {exc}")
+            _check_login_cancelled(self._cancelled)
+            _log_info(f"TUF 会话检查失败：{type(exc).__name__}: {redact_secrets(str(exc))}")
             return bili, self._tuf_known_ok
         if session.get("user"):
             self._tuf_known_ok = True
             return bili, True
         if session.get("retryable"):
-            # 503/502/504：服务暂时不可用，只记日志继续等，不翻成未登录。
-            _log_info(
-                "TUF 会话检查暂时失败"
-                f"（HTTP {session.get('status')}），继续轮询"
-            )
+            _log_info(f"TUF 会话检查暂时失败（HTTP {session.get('status')}），继续轮询")
             return bili, self._tuf_known_ok
         self._tuf_known_ok = False
         return bili, False

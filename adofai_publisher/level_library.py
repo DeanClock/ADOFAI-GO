@@ -396,8 +396,21 @@ class LibraryConflictError(ValueError):
     """快照中的同一条目已被其他提交更新/删除，整次提交拒绝。"""
 
 
+def _validate_library_payload(raw: Any) -> None:
+    if not isinstance(raw, dict) or not isinstance(raw.get("entries"), dict):
+        raise ValueError("谱面库格式不正确，已保护原文件")
+    if any(not isinstance(entry, dict) for entry in raw["entries"].values()):
+        raise ValueError("谱面库条目格式不正确，已保护原文件")
+    names = raw.get("collections", [])
+    if not isinstance(names, list) or any(not isinstance(name, str) for name in names):
+        raise ValueError("谱面库合集格式不正确，已保护原文件")
+
+
 class LevelLibraryDB:
-    def __init__(self, path: Path | str | None = None, *, migrate: bool = True) -> None:
+    def __init__(
+        self, path: Path | str | None = None, *, migrate: bool = True,
+        save_migration: bool = True, cancel_event: threading.Event | None = None,
+    ) -> None:
         self.path = Path(path) if path else library_path()
         self._migrate_on_load = migrate
         self._entries: dict[str, dict[str, Any]] = {}
@@ -405,26 +418,34 @@ class LevelLibraryDB:
         self._baseline_entries: dict[str, dict[str, Any]] = {}
         self._baseline_collections: set[str] = set()
         self._rekey_sources: set[str] = set()
+        self.recovery_error = ""
         with _COMMIT_LOCKS_GUARD:
             self._commit_lock = _COMMIT_LOCKS.setdefault(
                 _normalize_location(self.path), threading.RLock()
             )
-        self.load()
+        self.load(save_migration=save_migration, cancel_event=cancel_event)
 
-    def load(self) -> dict[str, dict[str, Any]]:
+    def load(
+        self, *, save_migration: bool = True,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        _check_scan_cancelled(cancel_event)
         self._entries = {}
         self._collection_names = set()
         self._baseline_entries = {}
         self._baseline_collections = set()
         self._rekey_sources = set()
-        if not self.path.is_file():
-            return self._entries
+        self.recovery_error = ""
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            _validate_library_payload(raw)
+        except FileNotFoundError:
             return self._entries
-        if not isinstance(raw, dict):
+        except (OSError, ValueError) as exc:
+            self.recovery_error = f"谱面库读取失败，未覆盖原文件：{exc}"
+            logger.warning(self.recovery_error)
             return self._entries
+        _check_scan_cancelled(cancel_event)
         schema_version = _schema_version(raw)
         names = raw.get("collections")
         if isinstance(names, list):
@@ -436,6 +457,7 @@ class LevelLibraryDB:
         rows = raw.get("entries")
         if isinstance(rows, dict):
             for key, entry in rows.items():
+                _check_scan_cancelled(cancel_event)
                 if isinstance(entry, dict):
                     normalized = self._normalize(entry, fallback_key=str(key))
                     self._entries[key] = normalized
@@ -448,15 +470,24 @@ class LevelLibraryDB:
             if _tuf_id(entry) and key == self._local_key(entry):
                 logger.warning("谱面库保留旧位置编号，绑定或移动时将规范化：%s", key)
         self.dedupe_locations()
+        _check_scan_cancelled(cancel_event)
         if self._migrate_on_load and schema_version < LIBRARY_SCHEMA_VERSION:
-            self._migrate_entries(schema_version)
-            try:
-                self.save()
-            except (OSError, LibraryConflictError):
-                logger.warning("谱面库迁移：写入失败或并发冲突，下次启动会重试", exc_info=True)
+            self._migrate_entries(
+                schema_version,
+                **({"cancel_event": cancel_event} if cancel_event is not None else {}),
+            )
+            _check_scan_cancelled(cancel_event)
+            # 扫描 worker 将迁移和扫描结果一起提交；取消不能提前改写旧库。
+            if save_migration:
+                try:
+                    self.save()
+                except (OSError, ValueError):
+                    logger.warning("谱面库迁移：写入失败或并发冲突，下次启动会重试", exc_info=True)
         return self._entries
 
-    def _migrate_entries(self, from_version: int) -> int:
+    def _migrate_entries(
+        self, from_version: int, *, cancel_event: threading.Event | None = None,
+    ) -> int:
         """按当前规则重解析旧版谱面库里的本机条目。
 
         只处理本机解析出来的条目（scan/analyze）；下载 / TUF 条目保留服务端下发的数据。
@@ -467,6 +498,7 @@ class LevelLibraryDB:
         """
         fixed = 0
         for entry in self._entries.values():
+            _check_scan_cancelled(cancel_event)
             source = str(entry.get("source") or "").strip().lower()
             if source not in _REPARSABLE_SOURCES:
                 continue
@@ -479,7 +511,11 @@ class LevelLibraryDB:
                 if not Path(path).is_file():
                     continue
                 profile = self._parse_entry_chart(entry, Path(path))
+                _check_scan_cancelled(cancel_event)
+            except ScanCancelled:
+                raise
             except Exception:
+                _check_scan_cancelled(cancel_event)
                 logger.warning("谱面库迁移：解析 %s 失败，保留原值", path, exc_info=True)
                 entry["parse_error"] = "解析谱面时发生异常"
                 continue
@@ -501,7 +537,9 @@ class LevelLibraryDB:
             folder_text = str(entry.get("folder") or "").strip()
             folder = Path(folder_text) if folder_text else None
             _apply_name_fallbacks(entry, Path(path), folder, entry["variant"])
+            _check_scan_cancelled(cancel_event)
             fixed += 1
+        _check_scan_cancelled(cancel_event)
         if fixed:
             logger.info("谱面库迁移：已修正 %d 条条目", fixed)
         return fixed
@@ -550,6 +588,8 @@ class LevelLibraryDB:
         不相交的条目修改合并；同一条目的更新/删除冲突（含改 key）整批拒绝。
         未修改的旧条目既不会复活已删除项，也不会覆盖 worker 的新位置。
         """
+        if self.recovery_error:
+            raise ValueError(self.recovery_error)
         local = {
             key: self._normalize(entry, fallback_key=key)
             for key, entry in self._entries.items()
@@ -565,8 +605,7 @@ class LevelLibraryDB:
             if self.path.exists():
                 # 读取失败不能按空库提交；保持磁盘原状并明确报错。
                 raw = json.loads(self.path.read_text(encoding="utf-8"))
-                if not isinstance(raw, dict) or not isinstance(raw.get("entries"), dict):
-                    raise ValueError("谱面库格式不正确，未保存")
+                _validate_library_payload(raw)
                 current = {
                     key: self._normalize(entry, fallback_key=key)
                     for key, entry in raw["entries"].items()
@@ -601,7 +640,10 @@ class LevelLibraryDB:
                 tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
                 tmp.replace(self.path)
             finally:
-                tmp.unlink(missing_ok=True)
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("谱面库临时文件清理失败，保留待检查：%s", tmp, exc_info=True)
             self._entries = current
             self._collection_names = names
             self._baseline_entries = deepcopy(current)
@@ -1305,49 +1347,110 @@ class LevelLibraryDB:
         self._entries[new_key] = entry
         return entry
 
-    def scan(self, directory: Path | str) -> ScanResult:
-        root = Path(directory)
-        if not root.is_dir():
-            return ScanResult()
-        self.dedupe_locations()
+    def scan(
+        self,
+        directory: Path | str,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> ScanResult:
+        _check_scan_cancelled(cancel_event)
+        # 普通扫描保持旧行为；可取消扫描失败后不能留下可被误保存的半库。
+        previous = (
+            deepcopy(self._entries), set(self._collection_names), set(self._rekey_sources)
+        ) if cancel_event is not None else None
+        try:
+            result = self._scan(directory, cancel_event=cancel_event)
+            _check_scan_cancelled(cancel_event)
+            return result
+        except ScanCancelled:
+            if previous is not None:
+                self._entries, self._collection_names, self._rekey_sources = previous
+            raise
+
+    def _scan(
+        self, directory: Path | str, *, cancel_event: threading.Event | None = None,
+    ) -> ScanResult:
+        # 不先 resolve：联接根或祖先必须在跟随目标前被拒绝。
+        _check_scan_cancelled(cancel_event)
+        root = Path(os.path.abspath(directory))
         result = ScanResult()
+        try:
+            _copy_check_ancestors(root)
+            _copy_snapshot(root, directory=True)
+        except (OSError, ValueError) as exc:
+            result.scan_errors.append(f"扫描根目录不可用：{exc}")
+            return result
+        _check_scan_cancelled(cancel_event)
+        self.dedupe_locations()
         files: list[Path] = []
-        for path in root.rglob("*"):
-            if path.is_file() and path.suffix.lower() in CHART_SUFFIXES:
-                files.append(path)
-        folders = {
-            path.parent
-            for path in files
-            if path.suffix.lower() not in ARCHIVE_SUFFIXES
-        }
+        pending = [root]
+        while pending:
+            _check_scan_cancelled(cancel_event)
+            folder = pending.pop()
+            try:
+                _copy_check_ancestors(folder)
+                _copy_snapshot(folder, directory=True)
+                with os.scandir(folder) as entries:
+                    for child in entries:
+                        _check_scan_cancelled(cancel_event)
+                        try:
+                            info = child.stat(follow_symlinks=False)
+                            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                                result.skipped_count += 1
+                                continue
+                            path = Path(child.path)
+                            if stat.S_ISDIR(info.st_mode):
+                                pending.append(path)
+                            elif stat.S_ISREG(info.st_mode) and path.suffix.lower() in CHART_SUFFIXES:
+                                files.append(path)
+                        except OSError as exc:
+                            result.scan_errors.append(f"扫描条目失败：{child.path}：{exc}")
+                            result.failed_count += 1
+            except (OSError, ValueError) as exc:
+                result.scan_errors.append(f"扫描目录失败：{folder}：{exc}")
+                result.failed_count += 1
+        charts_by_folder: dict[Path, list[Path]] = {}
+        for path in files:
+            _check_scan_cancelled(cancel_event)
+            if path.suffix.lower() not in ARCHIVE_SUFFIXES:
+                charts_by_folder.setdefault(path.parent, []).append(path)
+        folders = set(charts_by_folder)
         for folder in sorted(folders):
-            charts = [
-                item
-                for item in folder.iterdir()
-                if item.is_file()
-                and item.suffix.lower() in CHART_SUFFIXES
-                and item.suffix.lower() not in ARCHIVE_SUFFIXES
-            ]
+            _check_scan_cancelled(cancel_event)
+            charts = charts_by_folder[folder]
             if not charts:
                 continue
-            self._scan_chart(
-                path=_pick_main_chart(charts),
-                folder=folder,
-                root=root,
-                result=result,
-            )
+            try:
+                path = _pick_main_chart(charts)
+                _copy_check_ancestors(path)
+                _copy_snapshot(path)
+                self._scan_chart(
+                    path=path, folder=folder, root=root, result=result,
+                    **({"cancel_event": cancel_event} if cancel_event is not None else {}),
+                )
+            except (OSError, ValueError) as exc:
+                result.scan_errors.append(f"扫描谱面失败：{folder}：{exc}")
+                result.failed_count += 1
         copy_budget = _CopyReadBudget(_COPY_SCAN_BYTES)
         for archive in sorted(
             path for path in files if path.suffix.lower() in ARCHIVE_SUFFIXES
         ):
-            if _archive_has_extracted_copy(archive, folders, copy_budget):
-                continue
-            self._scan_chart(
-                path=archive,
-                folder=archive.parent,
-                root=root,
-                result=result,
-            )
+            _check_scan_cancelled(cancel_event)
+            try:
+                _copy_check_ancestors(archive)
+                _copy_snapshot(archive)
+                if _archive_has_extracted_copy(
+                    archive, folders, copy_budget, cancel_event=cancel_event,
+                ):
+                    continue
+                self._scan_chart(
+                    path=archive, folder=archive.parent, root=root, result=result,
+                    **({"cancel_event": cancel_event} if cancel_event is not None else {}),
+                )
+            except (OSError, ValueError) as exc:
+                result.scan_errors.append(f"扫描压缩包失败：{archive}：{exc}")
+                result.failed_count += 1
+        _check_scan_cancelled(cancel_event)
         return result
 
     def _entry_at_path(self, path: Path) -> dict[str, Any] | None:
@@ -1418,7 +1521,9 @@ class LevelLibraryDB:
         folder: Path,
         root: Path,
         result: "ScanResult",
+        cancel_event: threading.Event | None = None,
     ) -> None:
+        _check_scan_cancelled(cancel_event)
         container = path if path.suffix.lower() in ARCHIVE_SUFFIXES else folder
         existing = self._entry_at_path(path)
         if existing is None and path.suffix.lower() not in ARCHIVE_SUFFIXES:
@@ -1427,11 +1532,21 @@ class LevelLibraryDB:
         variant = str((existing or {}).get("variant") or "").strip()
         try:
             if variant:
+                if path.suffix.lower() not in ARCHIVE_SUFFIXES:
+                    member = folder / variant
+                    if not member.is_relative_to(folder) or ".." in Path(variant).parts:
+                        raise ValueError("已保存变体超出谱面目录")
+                    _copy_check_ancestors(member)
+                    _copy_snapshot(member)
                 profile = parse_chart_member(container, variant)
             else:
                 profile = parse_ard(str(path))
+            _check_scan_cancelled(cancel_event)
             parse_error = profile.error
+        except ScanCancelled:
+            raise
         except Exception as exc:  # 解析器自身出错也要留下痕迹，不能静默
+            _check_scan_cancelled(cancel_event)
             profile = ARDProfile(path=str(path))
             parse_error = f"解析谱面时发生异常：{exc.__class__.__name__}"
             profile.error = parse_error
@@ -1446,6 +1561,7 @@ class LevelLibraryDB:
             return
         if not variant:
             variant = _default_variant_name(container, path)
+        _check_scan_cancelled(cancel_event)
         try:
             relative = folder.relative_to(root).parts
         except ValueError:
@@ -1479,7 +1595,9 @@ class LevelLibraryDB:
         if not parse_error:
             extra["auto_tile_count"] = int(profile.auto_tile_count or 0)
             extra["playable_hits"] = int(profile.playable_hits)
+        _check_scan_cancelled(cancel_event)
         entry = self.upsert(level, path, extra)
+        _check_scan_cancelled(cancel_event)
         if parse_error:
             result.failed_count += 1
         result[entry["key"]] = entry
@@ -1512,10 +1630,20 @@ class ScanResult(dict):
         self.failed_count = 0
         # 没有 .adofai 内容的压缩包/目录，扫描时跳过（并清理旧条目）。
         self.skipped_count = 0
+        self.scan_errors: list[str] = []
 
 
 def _pick_main_chart(files: list[Path]) -> Path:
     return min(files, key=lambda item: (_chart_rank(item), -_safe_size(item)))
+
+
+class ScanCancelled(Exception):
+    """A cooperative scan cancellation; callers must not commit partial state."""
+
+
+def _check_scan_cancelled(cancel_event=None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise ScanCancelled("谱面扫描已取消")
 
 
 class _UnconfirmedCopy(ValueError):
@@ -1552,11 +1680,16 @@ def _copy_snapshot(path: Path, directory: bool = False) -> tuple[int, ...]:
 
 
 def _copy_check_ancestors(path: Path) -> None:
-    for parent in path.parents:
+    # 从盘根向内检查，不能先经祖先联接取得其内部节点的元数据。
+    for parent in reversed(path.parents):
         _copy_snapshot(parent, directory=True)
 
 
-def _copy_archive_manifest(package: zipfile.ZipFile) -> dict[str, zipfile.ZipInfo]:
+def _copy_archive_manifest(
+    package: zipfile.ZipFile,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, zipfile.ZipInfo]:
+    _check_scan_cancelled(cancel_event)
     manifest: dict[str, zipfile.ZipInfo] = {}
     seen: set[str] = set()
     file_count = 0
@@ -1565,6 +1698,7 @@ def _copy_archive_manifest(package: zipfile.ZipFile) -> dict[str, zipfile.ZipInf
     if len(members) > _COPY_MAX_FILES:
         raise _UnconfirmedCopy("压缩包成员过多")
     for member in members:
+        _check_scan_cancelled(cancel_event)
         key = _copy_path_key(member.filename[:-1] if member.is_dir() else member.filename)
         member_type = stat.S_IFMT(member.external_attr >> 16)
         if (
@@ -1587,6 +1721,7 @@ def _copy_archive_manifest(package: zipfile.ZipFile) -> dict[str, zipfile.ZipInf
             raise _UnconfirmedCopy("压缩包超出比对限制")
         if "__macosx" not in key.split("/"):
             manifest[key] = member
+    _check_scan_cancelled(cancel_event)
     if not any(key.endswith(".adofai") for key in manifest):
         raise _UnconfirmedCopy("没有可确认的谱面成员")
     return manifest
@@ -1594,7 +1729,9 @@ def _copy_archive_manifest(package: zipfile.ZipFile) -> dict[str, zipfile.ZipInf
 
 def _copy_directory_manifest(
     folder: Path,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[dict[str, tuple[Path, int]], dict[Path, tuple[bool, tuple[int, ...]]]]:
+    _check_scan_cancelled(cancel_event)
     manifest: dict[str, tuple[Path, int]] = {}
     snapshots: dict[Path, tuple[bool, tuple[int, ...]]] = {}
     seen: set[str] = set()
@@ -1603,9 +1740,11 @@ def _copy_directory_manifest(
     total_size = 0
     entry_count = 0
     while pending:
+        _check_scan_cancelled(cancel_event)
         current = pending.pop()
         with os.scandir(current) as children:
             for child in children:
+                _check_scan_cancelled(cancel_event)
                 entry_count += 1
                 if entry_count > _COPY_MAX_FILES:
                     raise _UnconfirmedCopy("目录成员过多")
@@ -1627,15 +1766,19 @@ def _copy_directory_manifest(
                     if total_size > _COPY_MAX_BYTES:
                         raise _UnconfirmedCopy("目录超出比对限制")
                     manifest[key] = (path, snapshot[2])
+    _check_scan_cancelled(cancel_event)
     return manifest, snapshots
 
 
 def _copy_archive_views(
     manifest: dict[str, zipfile.ZipInfo],
+    cancel_event: threading.Event | None = None,
 ) -> Iterator[dict[str, zipfile.ZipInfo]]:
+    _check_scan_cancelled(cancel_event)
     yield manifest
     current = manifest
     while current:
+        _check_scan_cancelled(cancel_event)
         first_parts = {key.split("/", 1)[0] for key in current}
         if len(first_parts) != 1 or any("/" not in key for key in current):
             return
@@ -1643,13 +1786,20 @@ def _copy_archive_views(
         yield current
 
 
-def _copy_stream_digest(stream: Any, expected_size: int, budget: _CopyReadBudget) -> bytes:
+def _copy_stream_digest(
+    stream: Any,
+    expected_size: int,
+    budget: _CopyReadBudget,
+    cancel_event: threading.Event | None = None,
+) -> bytes:
     digest = hashlib.sha256()
     size = 0
     while True:
+        _check_scan_cancelled(cancel_event)
         if budget.remaining <= 0:
             raise _UnconfirmedCopy("本轮比对读取预算已用完")
         payload = stream.read(min(_COPY_CHUNK_SIZE, budget.remaining, expected_size - size + 1))
+        _check_scan_cancelled(cancel_event)
         if not payload:
             break
         budget.remaining -= len(payload)
@@ -1666,8 +1816,11 @@ def _archive_has_extracted_copy(
     archive: Path,
     chart_folders: set[Path],
     budget: _CopyReadBudget | None = None,
+    *, cancel_event: threading.Event | None = None,
 ) -> bool:
     """只在成员和资源内容均可确认为同一解压副本时跳过压缩包。"""
+    _check_scan_cancelled(cancel_event)
+    cancel_kwargs = {"cancel_event": cancel_event} if cancel_event is not None else {}
     budget = budget if budget is not None else _CopyReadBudget(_COPY_SCAN_BYTES)
     if budget.remaining <= 0:
         return False
@@ -1683,12 +1836,14 @@ def _archive_has_extracted_copy(
         _copy_check_ancestors(archive)
         archive_snapshot = _copy_snapshot(archive)
         with zipfile.ZipFile(archive) as package:
-            manifest = _copy_archive_manifest(package)
+            manifest = _copy_archive_manifest(package, **cancel_kwargs)
             for folder in candidates:
+                _check_scan_cancelled(cancel_event)
                 try:
                     _copy_check_ancestors(folder)
-                    local, snapshots = _copy_directory_manifest(folder)
-                    for view in _copy_archive_views(manifest):
+                    local, snapshots = _copy_directory_manifest(folder, **cancel_kwargs)
+                    for view in _copy_archive_views(manifest, **cancel_kwargs):
+                        _check_scan_cancelled(cancel_event)
                         if view.keys() != local.keys():
                             continue
                         if any(member.file_size != local[key][1] for key, member in view.items()):
@@ -1697,10 +1852,11 @@ def _archive_has_extracted_copy(
                             return False
                         matched = True
                         for key, member in sorted(view.items()):
+                            _check_scan_cancelled(cancel_event)
                             with package.open(member) as source:
-                                source_digest = _copy_stream_digest(source, member.file_size, budget)
+                                source_digest = _copy_stream_digest(source, member.file_size, budget, **cancel_kwargs)
                             with local[key][0].open("rb") as target:
-                                target_digest = _copy_stream_digest(target, member.file_size, budget)
+                                target_digest = _copy_stream_digest(target, member.file_size, budget, **cancel_kwargs)
                             if source_digest != target_digest:
                                 matched = False
                                 break
@@ -1709,16 +1865,23 @@ def _archive_has_extracted_copy(
                             _copy_check_ancestors(folder)
                             if _copy_snapshot(archive) != archive_snapshot:
                                 return False
-                            if any(
-                                _copy_snapshot(path, directory) != snapshot
-                                for path, (directory, snapshot) in snapshots.items()
-                            ):
-                                return False
+                            for path, (directory, snapshot) in snapshots.items():
+                                _check_scan_cancelled(cancel_event)
+                                if _copy_snapshot(path, directory) != snapshot:
+                                    return False
+                            _check_scan_cancelled(cancel_event)
                             return True
+                except ScanCancelled:
+                    raise
                 except Exception:
+                    _check_scan_cancelled(cancel_event)
                     continue
+    except ScanCancelled:
+        raise
     except Exception:
+        _check_scan_cancelled(cancel_event)
         return False
+    _check_scan_cancelled(cancel_event)
     return False
 
 

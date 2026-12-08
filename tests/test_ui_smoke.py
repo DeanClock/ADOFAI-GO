@@ -4910,8 +4910,9 @@ def test_settings_about_author_shows_author(tmp_path):
     from adofai_publisher.ui.pages import SettingsPage
 
     page = SettingsPage(Settings(tmp_path / "settings.json"))
-    texts = [label.text() for label in page.findChildren(QLabel)]
-    assert "DeanClock" in texts
+    # The author name and external links share one accessible rich-text label.
+    assert "DeanClock" in page.about_author_links.accessibleName()
+    assert "DeanClock" in page.about_author_links.text()
     page.close()
     page.deleteLater()
     app.processEvents()

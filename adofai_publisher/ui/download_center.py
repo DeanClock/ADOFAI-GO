@@ -49,7 +49,8 @@ class DownloadTasksDialog(QDialog):
         self._theme = "light" if (theme or active_theme()) == "light" else "dark"
         self._tasks: list[DownloadTask] = []
         self._task_ids: list[str] = []
-        self._rows: dict[str, dict[str, QWidget | str]] = {}
+        self._rows: dict[str, dict[str, QWidget | QTableWidgetItem | str | None]] = {}
+        self._row_states: dict[str, tuple] = {}
         self.setObjectName("DownloadTasksDialog")
         self.setWindowTitle("下载任务中心")
         self.resize(880, 560)
@@ -144,13 +145,25 @@ class DownloadTasksDialog(QDialog):
             self._rebuild()
         else:
             for row, task in enumerate(self._tasks):
-                self._update_row(row, task)
+                state = self._row_state(task)
+                if self._row_states.get(task.task_id) != state:
+                    self._update_row(row, task)
+                    self._row_states[task.task_id] = state
         self._update_summary()
+
+    @staticmethod
+    def _row_state(task: DownloadTask) -> tuple:
+        # 任务对象原地更新，必须保存值快照，不能比较同一个对象的引用。
+        return (
+            task.title, task.level.tuf_id, task.level.charter, task.level.difficulty,
+            task.status, task.received, task.total, task.path, task.error,
+        )
 
     def _rebuild(self) -> None:
         self.table.setRowCount(len(self._tasks))
         self._task_ids = [task.task_id for task in self._tasks]
         self._rows = {}
+        self._row_states = {}
         for row, task in enumerate(self._tasks):
             name = QTableWidgetItem()
             status = QTableWidgetItem()
@@ -180,8 +193,10 @@ class DownloadTasksDialog(QDialog):
                 "size": size,
                 "actions": actions,
                 "action_mode": "",
+                "action_button": None,
             }
             self._update_row(row, task)
+            self._row_states[task.task_id] = self._row_state(task)
         has_tasks = bool(self._tasks)
         self.table.setVisible(has_tasks)
         self.empty.setVisible(not has_tasks)
@@ -237,6 +252,12 @@ class DownloadTasksDialog(QDialog):
                 layout.addWidget(button)
             layout.addStretch(1)
             widgets["action_mode"] = mode
+            widgets["action_button"] = button
+
+        # 下载与取消中使用同一种操作；即使无需重建按钮，也要同步可用状态。
+        button = widgets.get("action_button")
+        if isinstance(button, QPushButton):
+            button.setEnabled(task.status != STATUS_CANCELLING)
 
     def _set_progress(self, bar: QProgressBar, task: DownloadTask) -> None:
         if task.status == STATUS_PENDING:
@@ -295,7 +316,6 @@ class DownloadTasksDialog(QDialog):
         if mode == "cancel":
             button = QPushButton("取消")
             button.setObjectName("TaskActionDanger")
-            button.setEnabled(task.status != STATUS_CANCELLING)
             button.clicked.connect(
                 lambda _checked=False, task_id=task.task_id: self._defer(
                     self.cancelRequested,

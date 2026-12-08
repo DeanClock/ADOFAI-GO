@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -400,8 +401,91 @@ class Draft:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any] | None) -> "Draft":
-        data = data or {}
+    def from_dict(cls, data: dict[str, Any] | None, *, strict: bool = False) -> "Draft":
+        data = {} if data is None else data
+        if not isinstance(data, dict):
+            raise ValueError("草稿应为对象")
+        data = dict(data)
+        # 仅在草稿恢复边界校验；不改变在线 TUF 数据的转换约定。
+        defaults = cls()
+        for key, default in vars(defaults).items():
+            if key not in data:
+                continue
+            value = data[key]
+            if strict and isinstance(default, str) and value is None:
+                raise ValueError(f"草稿 {key} 应为文本")
+            if isinstance(default, str) and value is None:
+                data[key] = default
+            if isinstance(default, str) and value is not None and not isinstance(value, str):
+                raise ValueError(f"草稿 {key} 应为文本")
+            if isinstance(default, bool) and not isinstance(value, bool):
+                raise ValueError(f"草稿 {key} 应为布尔值")
+        for key in ("judgements", "review_judgements"):
+            values = data.get(key)
+            if values is not None and not isinstance(values, dict):
+                raise ValueError(f"草稿 {key} 应为对象")
+            for value in (values or {}).values():
+                try:
+                    number = float(value or 0)
+                except (TypeError, ValueError) as exc:
+                    if strict:
+                        raise ValueError(f"草稿 {key} 判定值无效") from exc
+                    # 旧草稿允许单格误写：下方继续按 0 / 忽略处理。
+                    continue
+                except OverflowError as exc:
+                    raise ValueError(f"草稿 {key} 判定值无效") from exc
+                if not math.isfinite(number) or number < 0 or number != int(number):
+                    raise ValueError(f"草稿 {key} 判定值无效")
+        tags = data.get("tags")
+        if tags is not None and (not isinstance(tags, list) or any(not isinstance(tag, str) for tag in tags)):
+            raise ValueError("草稿 tags 应为文本列表")
+        try:
+            raw_speed = data.get("speed", 1.0)
+            if isinstance(raw_speed, (list, dict, bool)):
+                raise ValueError("倍速不是数值")
+            speed = float(raw_speed if raw_speed is not None else 1.0)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("草稿倍速无效") from exc
+        if not math.isfinite(speed) or speed <= 0:
+            raise ValueError("草稿倍速应为有限正数")
+        level = data.get("level")
+        if level is not None:
+            if not isinstance(level, dict):
+                raise ValueError("草稿 level 应为对象")
+            level = dict(level)
+            data["level"] = level
+            for key, default in vars(LevelInfo()).items():
+                value = level.get(key)
+                if value is None:
+                    if isinstance(default, str):
+                        level[key] = default
+                    continue
+                if isinstance(default, str) and not isinstance(value, str) and key != "file_id":
+                    raise ValueError(f"草稿 level.{key} 应为文本")
+                if key in {"vfxers", "tags", "curation_type_ids"} and not isinstance(value, list):
+                    raise ValueError(f"草稿 level.{key} 应为列表")
+                if key == "raw" and not isinstance(value, dict):
+                    raise ValueError("草稿 level.raw 应为对象")
+                if isinstance(default, int) or key in {
+                    "bpm", "duration_ms", "tuf_id", "difficulty_id", "difficulty_sort_order",
+                    "base_score", "tilecount", "playable_hits",
+                }:
+                    try:
+                        number = float(value)
+                    except (TypeError, ValueError, OverflowError) as exc:
+                        raise ValueError(f"草稿 level.{key} 数值无效") from exc
+                    if not math.isfinite(number):
+                        raise ValueError(f"草稿 level.{key} 应为有限数值")
+                    integer = isinstance(default, int) or key in {
+                        "tuf_id", "difficulty_id", "difficulty_sort_order", "tilecount", "playable_hits"
+                    }
+                    if integer and number != int(number):
+                        raise ValueError(f"草稿 level.{key} 应为整数")
+                    level[key] = int(number) if integer else number
+            if any(not isinstance(name, str) for name in level.get("vfxers") or []):
+                raise ValueError("草稿谱师应为文本列表")
+            if strict and any(not isinstance(tag, dict) for tag in level.get("tags") or []):
+                raise ValueError("草稿谱面标签应为对象列表")
         judgements = empty_judgements()
         for key, value in (data.get("judgements") or {}).items():
             if key in judgements:
@@ -425,7 +509,7 @@ class Draft:
             cover_path_43=data.get("cover_path_43", ""),
             level=LevelInfo.from_dict(data.get("level")),
             judgements=judgements,
-            speed=float(data.get("speed") or 1.0),
+            speed=speed,
             feeling_rating=data.get("feeling_rating", ""),
             title=data.get("title", ""),
             description=data.get("description", ""),

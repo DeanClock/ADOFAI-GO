@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping
@@ -87,9 +88,11 @@ class TufClient:
         cookies: Mapping[str, str] | None = None,
         timeout: float = 25.0,
         request_context: Any = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         self.timeout = timeout
         self.request_context = request_context
+        self.cancel_event = cancel_event
         self.session = requests.Session()
         self.session.headers.update(
             {
@@ -123,6 +126,7 @@ class TufClient:
         last_status = 0
         last_error = ""
         for attempt in range(attempts):
+            self._check_session_cancelled()
             try:
                 response = self._get(f"{BASE_URL}/v2/auth/session")
             except requests.RequestException as exc:
@@ -130,6 +134,7 @@ class TufClient:
                 last_error = str(exc)
                 retryable = True
             else:
+                self._check_session_cancelled()
                 last_status = int(response.status_code)
                 if last_status == 200:
                     try:
@@ -148,6 +153,7 @@ class TufClient:
                             "retryable": False,
                             "error": "TUF 会话数据格式异常",
                         }
+                    self._check_session_cancelled()
                     token = (
                         data.get("csrfToken")
                         or response.headers.get("x-csrf-token")
@@ -174,8 +180,14 @@ class TufClient:
                 retryable = last_status in RETRYABLE_SESSION_STATUSES
                 last_error = f"TUF 返回 {last_status}"
             if retryable and attempt + 1 < attempts:
-                wait(retry_delay)
+                self._check_session_cancelled()
+                if self.cancel_event is not None and sleep is None:
+                    if self.cancel_event.wait(retry_delay):
+                        self._check_session_cancelled()
+                else:
+                    wait(retry_delay)
                 continue
+            self._check_session_cancelled()
             return {
                 "user": None,
                 "status": last_status,
@@ -189,6 +201,10 @@ class TufClient:
             "retryable": False,
             "error": last_error or "TUF 会话检查失败",
         }
+
+    def _check_session_cancelled(self) -> None:
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            raise RuntimeError("登录已取消")
 
     def ensure_session(self) -> bool:
         """没有 CSRF token 时先读一次会话；已有 token 视为已登录。"""

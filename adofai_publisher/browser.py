@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import platform
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -190,7 +191,13 @@ def _launch_kwargs(profile: str, channel: str, headless: bool, no_viewport: bool
     return kwargs
 
 
-def launch_context(playwright: Any, settings: Settings, headless: bool = False) -> Any:
+def launch_context(playwright: Any, settings: Settings, headless: bool = False,
+                   *, cancel_event: threading.Event | None = None) -> Any:
+    def check_cancelled() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("登录已取消")
+
+    check_cancelled()
     profile = settings.get("browser_profile_dir") or str(browser_profile_dir())
     Path(profile).mkdir(parents=True, exist_ok=True)
     use_no_viewport = not headless
@@ -198,11 +205,13 @@ def launch_context(playwright: Any, settings: Settings, headless: bool = False) 
     errors: dict[str, str] = {}
     tried: set[str] = set()
     for candidate in (labels[0], "chrome", "msedge", ""):
+        check_cancelled()
         label = candidate or BUNDLED_CHANNEL_LABEL
         if label in tried:
             continue
         tried.add(label)
         while True:
+            check_cancelled()
             kwargs = _launch_kwargs(profile, candidate, headless, use_no_viewport)
             try:
                 context = playwright.chromium.launch_persistent_context(**kwargs)

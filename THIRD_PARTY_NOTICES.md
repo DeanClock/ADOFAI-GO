@@ -3,7 +3,7 @@
 ADOFAI GO 本体采用 **MIT** 许可证，全文见 [LICENSE](LICENSE)。
 本项目依赖并分发下列第三方组件；它们在 `licenses/` 目录下的许可证全文随源码与发行包一同提供。
 
-v0.17.29 沿用 v0.17.25（2026-11-28）实测锁定的组件版本，与 [requirements.txt](requirements.txt)、[requirements-dev.txt](requirements-dev.txt) 一致。
+v0.17.32 沿用 v0.17.25（2026-11-28）实测锁定的组件版本，与 [requirements.txt](requirements.txt)、[requirements-dev.txt](requirements-dev.txt) 一致。
 
 ## 运行时组件（随 exe 分发）
 

@@ -21,7 +21,7 @@ def main() -> int:
     parser.add_argument("--size", default="1280x860")
     parser.add_argument(
         "--scenario",
-        choices=("upload-login-cancel", "archive-import", "batch-stop", "disk-organize", "binding-ambiguity"),
+        choices=("upload-login-cancel", "archive-import", "batch-stop", "disk-organize", "binding-ambiguity", "download-retry", "beta-recovery", "scan-cancel"),
         default="",
         help="离线合成反馈验收场景",
     )
@@ -98,12 +98,14 @@ def main() -> int:
             pass
 
         def _start_worker(self, worker, on_finished=None, on_failed=None,
-                          on_cancelled=None, on_thread_finished=None):
+                          on_cancelled=None, on_thread_finished=None,
+                          uses_browser_profile=False):
             feedback = getattr(self, "_feedback", None)
             if feedback is not None and feedback.allows(worker):
                 return super()._start_worker(
                     worker, on_finished=on_finished, on_failed=on_failed,
                     on_cancelled=on_cancelled, on_thread_finished=on_thread_finished,
+                    uses_browser_profile=uses_browser_profile,
                 )
             self._preview_notice()
             if on_failed:
@@ -132,6 +134,11 @@ def main() -> int:
                      "umm_game_dir": str(profile / "synthetic-game")})
     apply_appearance(settings, app)
     install_interactions(app)
+    if args.scenario == "beta-recovery":
+        from tools.preview_beta_recovery import seed_recovery_preview
+
+        settings.set("restore_last_draft", True)
+        seed_recovery_preview(profile)
     window = PreviewWindow(settings)
     window.umm.dir_input.setReadOnly(True)
     window.umm.installer_dir_input.setReadOnly(True)
@@ -142,7 +149,8 @@ def main() -> int:
                   title="【冰与火之舞】示例谱面 P10 通关", description="仅用于界面检查的合成文案。")
     window.workspace.load_draft(draft)
     window.draft = draft
-    for index, status in enumerate(("draft", "bili_only", "failed")):
+    initial_records = () if args.scenario == "beta-recovery" else ("draft", "bili_only", "failed")
+    for index, status in enumerate(initial_records):
         window.db.add({"song": f"示例投稿 {index + 1} · Warm Orbit",
                        "title": "仅用于界面检查的合成记录", "status": status,
                        "difficulty": "P10", "accuracy": "99.50%",
@@ -168,6 +176,18 @@ def main() -> int:
             from tools.preview_organizer import OrganizerPreview
 
             controller = OrganizerPreview
+        elif args.scenario == "download-retry":
+            from tools.preview_download import DownloadPreview
+
+            controller = DownloadPreview
+        elif args.scenario == "beta-recovery":
+            from tools.preview_beta_recovery import RecoveryPreview
+
+            controller = RecoveryPreview
+        elif args.scenario == "scan-cancel":
+            from tools.preview_scan_cancel import ScanCancelPreview
+
+            controller = ScanCancelPreview
         window._feedback = controller(window, profile, args.scenario)
         app.aboutToQuit.connect(window._feedback.close)
     print(f"临时验收目录：{profile}", flush=True)

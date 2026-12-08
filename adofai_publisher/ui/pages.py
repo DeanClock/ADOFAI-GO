@@ -60,7 +60,7 @@ from ..tuf_review import (
     normalize_review_status,
     review_text,
 )
-from ..wizard_state import generate_copy, make_tags
+from ..wizard_state import generate_copy, make_tags, validate_copy_template
 from .interactions import set_tone
 from .theme import active_theme, palette
 from .widgets import (
@@ -2017,7 +2017,7 @@ class PublishPanel(QWidget):
         self.set_bvid(bvid)
         if self._draft is not None:
             self._draft.bvid = bvid
-        self.append_log(f"已手动保存 BV 号：{bvid}")
+        self.append_log(f"已填写 BV 号：{bvid}")
         self.bvidCommitted.emit(bvid)
 
     def _repolish(self, widget: QWidget) -> None:
@@ -2891,6 +2891,11 @@ class SettingsPage(QWidget):
         self.desc_template = QPlainTextEdit()
         self.desc_template.setMinimumHeight(150)
         template_card.body.addWidget(self.desc_template)
+        self.template_status = _label("")
+        self.template_status.setWordWrap(True)
+        set_tone(self.template_status, "bad")
+        self.template_status.hide()
+        template_card.body.addWidget(self.template_status)
         template_card.body.addWidget(hline())
         template_card.body.addWidget(_label("工作台快捷词条", "Muted"))
         snippet_hint = _label(
@@ -3171,9 +3176,21 @@ class SettingsPage(QWidget):
         about_version_row.addStretch(1)
         about_card.body.addLayout(about_version_row)
         about_author_row = QHBoxLayout()
-        about_author_row.addWidget(_label("作者", "Muted"))
-        about_author_row.addWidget(_label("DeanClock", "Value"))
-        about_author_row.addStretch(1)
+        about_author_row.addWidget(_label("原作者", "Muted"))
+        self.about_author_links = _label(
+            'DeanClock · '
+            '<a href="https://space.bilibili.com/535082394?spm_id_from=333.1007.0.0">'
+            'B站个人空间</a> · '
+            '<a href="https://github.com/DeanClock/ADOFAI-GO">GitHub 项目</a>',
+            "Value",
+        )
+        self.about_author_links.setTextFormat(Qt.TextFormat.RichText)
+        self.about_author_links.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        self.about_author_links.setOpenExternalLinks(True)
+        self.about_author_links.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.about_author_links.setWordWrap(True)
+        self.about_author_links.setAccessibleName("原作者 DeanClock，B站个人空间和 GitHub 项目")
+        about_author_row.addWidget(self.about_author_links, 1)
         about_card.body.addLayout(about_author_row)
         outer.addWidget(about_card)
         outer.addStretch(1)
@@ -3269,6 +3286,8 @@ class SettingsPage(QWidget):
         self.tags_input.setText(", ".join(self.settings.get("default_tags") or []))
         self.title_template.setText(self.settings.get("title_template") or "")
         self.desc_template.setPlainText(self.settings.get("desc_template") or "")
+        self.template_status.clear()
+        self.template_status.hide()
         self._snippets = normalize_copy_snippets(self.settings.get("copy_snippets"))
         self._refresh_snippet_table()
         self.sav_input.setText(self.settings.get("adofai_save_path") or "")
@@ -3413,6 +3432,19 @@ class SettingsPage(QWidget):
         """先完成背景校验和托管，失败时保留整个未保存表单。"""
         from .appearance import BackgroundError, commit_background
         values = self.collect()
+        for key, label, control in (
+            ("title_template", "标题模板", self.title_template),
+            ("desc_template", "简介模板", self.desc_template),
+        ):
+            error = validate_copy_template(values[key])
+            if error:
+                self.template_status.setText(f"{label}未保存：{error}")
+                self.template_status.show()
+                self.show_tab("publishing")
+                control.setFocus()
+                return False
+        self.template_status.clear()
+        self.template_status.hide()
         selected = values["background_path"]
         try:
             if selected and selected != (self.settings.get("background_path") or ""):

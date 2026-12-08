@@ -102,6 +102,51 @@ def test_close_rechecks_threads_created_during_modal_prompt(window, monkeypatch)
     assert not late.isRunning()
 
 
+@pytest.mark.parametrize("wait_seconds, expected_waits", [
+    (2.0, [6000, 4000, 2000]),
+    (6.0, [6000]),
+])
+def test_close_wait_uses_one_shared_monotonic_budget(window, monkeypatch, wait_seconds, expected_waits):
+    now = [100.0]
+    waits = []
+    warning_calls = []
+
+    class SlowThread:
+        def __init__(self):
+            self.running = True
+            self.quit_called = False
+
+        def isRunning(self):
+            return self.running
+
+        def quit(self):
+            self.quit_called = True
+
+        def wait(self, timeout):
+            waits.append(timeout)
+            now[0] += min(wait_seconds, timeout / 1000.0)
+            return False
+
+    threads = [SlowThread() for _ in range(3)]
+    workers = [Worker() for _ in threads]
+    for thread, worker in zip(threads, workers):
+        window._jobs[thread] = worker
+    monkeypatch.setattr(ui, "time", type("Clock", (), {"monotonic": staticmethod(lambda: now[0])}))
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: warning_calls.append(True))
+
+    event = QCloseEvent()
+    window.closeEvent(event)
+
+    assert waits == expected_waits
+    assert now[0] <= 106.0
+    assert all(thread.quit_called for thread in threads)
+    assert all(worker.cancelled for worker in workers)
+    assert all(thread.isRunning() for thread in threads)
+    assert warning_calls
+    assert not event.isAccepted()
+
+
 @pytest.mark.parametrize("outcome", ["cancelled", "failed"])
 @pytest.mark.parametrize("abort", ["pending-cancel", "save-error", "thread-timeout"])
 def test_aborted_close_settles_deferred_chart_outcomes(window, tmp_path, monkeypatch, outcome, abort):

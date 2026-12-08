@@ -105,6 +105,7 @@ from ..umm import UmmError, launch_game
 from ..updates import UpdateError, normalize_repo
 from ..wizard_state import (
     clear_draft,
+    draft_recovery_info,
     draft_to_record,
     load_draft,
     save_draft,
@@ -214,6 +215,8 @@ class MainWindow(QMainWindow):
     def __init__(self, settings: Settings) -> None:
         super().__init__()
         self.settings = settings
+        self._reported_recovery_backups: set[str] = set()
+        self._storage_errors: dict[str, str] = {}
         self.db = HistoryDB()
         self.draft = load_draft() if settings.get("restore_last_draft") else None
         self.draft = self.draft or Draft(partition=settings.get("default_partition") or "单机游戏")
@@ -221,6 +224,7 @@ class MainWindow(QMainWindow):
         self._download_queue = DownloadQueue(max_active=2)
         self._download_workers: dict[str, ChartDownloadWorker] = {}
         self._download_threads: dict[str, QThread] = {}
+        self._download_attempts: dict[str, object] = {}
         self._download_dialog: DownloadTasksDialog | None = None
         # 关闭流程中为 True：worker.cancel() 触发的 cancelled/failed 回调
         # 不能覆盖 closeEvent 刚给未完成任务设好的「等待中」。
@@ -236,6 +240,7 @@ class MainWindow(QMainWindow):
         self._save_timer.timeout.connect(self._persist_draft)
         self._busy = False
         self._browser_job = ""
+        self._profile_thread: QThread | None = None
         self._active_browser_worker: Any = None
         self._active_upload_worker: BiliUploadWorker | None = None
         self._active_upload_thread: QThread | None = None
@@ -295,6 +300,10 @@ class MainWindow(QMainWindow):
         self._download_save_timer.setSingleShot(True)
         self._download_save_timer.setInterval(1000)
         self._download_save_timer.timeout.connect(self._save_download_queue)
+        self._download_ui_timer = QTimer(self)
+        self._download_ui_timer.setSingleShot(True)
+        self._download_ui_timer.setInterval(50)
+        self._download_ui_timer.timeout.connect(self._sync_download_ui)
         self._restore_download_queue()
         theme_bus().changed.connect(self._on_theme_changed)
         self._apply_theme()
@@ -304,6 +313,7 @@ class MainWindow(QMainWindow):
         self._refresh_history()
         self._refresh_library()
         self._restore_pending_update()
+        self._show_data_recovery_status()
         shutil.rmtree(preview_dir(), ignore_errors=True)
         if os.environ.get("ADOFAI_NO_AUTOLOGIN") != "1":
             QTimer.singleShot(400, self._check_login)
@@ -859,11 +869,50 @@ class MainWindow(QMainWindow):
         if self.settings.get("restore_last_draft"):
             self._save_timer.start()
 
-    def _persist_draft(self) -> None:
+    def _storage_error(self, kind: str, error: Exception) -> None:
+        message = f"{kind}未保存：{error}"
+        logging.getLogger("adofai").warning("%s", redact_secrets(message))
+        self.status_line.show_message(message)
+        if self._storage_errors.get(kind) != message:
+            self.toast.show_message(message, "bad", 10000)
+            self._storage_errors[kind] = message
+
+    def _show_data_recovery_status(self) -> None:
+        messages = [str(error) for error in (
+            self.db.recovery_error,
+            self.library_db.recovery_error,
+            draft_recovery_info().get("error"),
+        ) if error]
+        if messages:
+            self.status_line.show_message("数据恢复提示：发现异常数据，原文件已保护，详情见运行日志。")
+            self.toast.show_message("\n".join(messages), "warn", 12000)
+            for message in messages:
+                logging.getLogger("adofai").warning("%s", redact_secrets(message))
+
+    def _report_recovery_backup(self, kind: str, path: str) -> None:
+        if path and path not in self._reported_recovery_backups:
+            self._reported_recovery_backups.add(path)
+            self.toast.show_message(f"{kind}原文已备份，新数据已保存。备份：{path}", "warn", 12000)
+
+    def _write_history(self, operation: str, *args: Any) -> tuple[bool, Any]:
+        try:
+            result = getattr(self.db, operation)(*args)
+        except (OSError, ValueError, TypeError) as exc:
+            self._storage_error("历史记录", exc)
+            return False, None
+        self._storage_errors.pop("历史记录", None)
+        self._report_recovery_backup("历史记录", self.db.recovery_backup_path)
+        return True, result
+
+    def _persist_draft(self) -> bool:
         try:
             save_draft(self.draft)
-        except OSError:
-            pass
+        except (OSError, ValueError, TypeError) as exc:
+            self._storage_error("草稿", exc)
+            return False
+        self._storage_errors.pop("草稿", None)
+        self._report_recovery_backup("草稿", str(draft_recovery_info().get("backup_path") or ""))
+        return True
 
     def _open_preview(self) -> None:
         self._on_draft_changed()
@@ -881,6 +930,9 @@ class MainWindow(QMainWindow):
     def _resume_saved_draft(self) -> None:
         draft = load_draft()
         if draft is None:
+            if draft_recovery_info().get("error"):
+                self._show_data_recovery_status()
+                return
             QMessageBox.information(
                 self, "没有草稿", "还没有保存过的草稿，从下一步开始新投稿吧。"
             )
@@ -906,7 +958,11 @@ class MainWindow(QMainWindow):
             self, "新建投稿", "新建会清空当前草稿，继续吗？"
         ) != QMessageBox.StandardButton.Yes:
             return
-        clear_draft()
+        try:
+            clear_draft()
+        except (OSError, ValueError) as exc:
+            self._storage_error("草稿", exc)
+            return
         self.draft = Draft(partition=self.settings.get("default_partition") or "单机游戏")
         self.workspace.load_draft(self.draft)
         self._current_history_id = ""
@@ -1087,37 +1143,61 @@ class MainWindow(QMainWindow):
             cancel_event=threading.Event(),
         )
         task_id = task.task_id
-        worker.log.connect(self._on_worker_log)
+        # 同一任务重试复用 task_id；必须在 start() 前登记本轮身份，
+        # 否则旧线程的延迟信号或收尾回调可能覆盖、回收新一轮下载。
+        token = object()
+        self._download_attempts[task_id] = token
+        worker.log.connect(
+            lambda text: _post_to_ui_thread(
+                self, self._deliver_download_attempt, task_id, token, "_on_worker_log", text
+            )
+        )
         # worker 的信号在下载线程发出；连到 lambda 时 lambda 会直接在下载线程执行，
         # 里面再碰 QTableWidget / QProgressBar 就是原生访问违例。统一转发回主线程。
         worker.progress.connect(
             lambda payload, tid=task_id: _post_to_ui_thread(
-                self, self._on_download_task_progress, tid, payload
+                self, self._deliver_download_attempt, tid, token,
+                "_on_download_task_progress", tid, payload
             )
         )
         worker.stage.connect(
             lambda stage, tid=task_id: _post_to_ui_thread(
-                self, self._on_download_task_stage, tid, stage
+                self, self._deliver_download_attempt, tid, token,
+                "_on_download_task_stage", tid, stage
             )
         )
-        thread = self._start_worker(
-            worker,
-            on_finished=lambda payload, tid=task_id: self._on_download_task_completed(
-                tid,
-                payload,
-            ),
-            on_failed=lambda message, tid=task_id: self._on_download_task_failed(
-                tid,
-                message,
-            ),
-            on_cancelled=lambda message, tid=task_id: self._on_download_task_cancelled(
-                tid,
-                message,
-            ),
-            on_thread_finished=lambda tid=task_id: self._on_download_thread_finished(tid),
-        )
+        try:
+            thread = self._start_worker(
+                worker,
+                on_finished=lambda payload: self._deliver_download_attempt(
+                    task_id, token, "_on_download_task_completed", task_id, payload
+                ),
+                on_failed=lambda message: self._deliver_download_attempt(
+                    task_id, token, "_on_download_task_failed", task_id, message
+                ),
+                on_cancelled=lambda message: self._deliver_download_attempt(
+                    task_id, token, "_on_download_task_cancelled", task_id, message
+                ),
+                on_thread_finished=lambda: self._deliver_download_attempt(
+                    task_id, token, "_on_download_thread_finished", task_id
+                ),
+            )
+        except Exception:
+            if self._download_attempts.get(task_id) is token:
+                self._download_attempts.pop(task_id, None)
+                self._download_workers.pop(task_id, None)
+                self._download_threads.pop(task_id, None)
+            raise
         self._download_workers[task_id] = worker
         self._download_threads[task_id] = thread
+
+    def _deliver_download_attempt(
+        self, task_id: str, token: object, callback: str, *args: Any,
+    ) -> None:
+        # 所有入口已通过 _post_to_ui_thread 或 _start_worker 转回 UI 线程；
+        # 不在信号发射线程读取主窗口状态或访问控件。
+        if self._download_attempts.get(task_id) is token:
+            getattr(self, callback)(*args)
 
     def _on_download_task_progress(self, task_id: str, payload: Any) -> None:
         if not isinstance(payload, dict):
@@ -1128,7 +1208,8 @@ class MainWindow(QMainWindow):
         except (TypeError, ValueError):
             return
         self._download_queue.update_progress(task_id, received, total)
-        self._sync_download_ui()
+        if not self._download_ui_timer.isActive():
+            self._download_ui_timer.start()
         # 进度信号很密，最多每 1 秒落盘一次。只有定时器空闲时才启动，
         # 否则 start() 会不断重新计时，持续下载时可能一直不落盘。
         if not self._download_save_timer.isActive():
@@ -1193,6 +1274,7 @@ class MainWindow(QMainWindow):
         self._pump_download_queue()
 
     def _on_download_thread_finished(self, task_id: str) -> None:
+        self._download_attempts.pop(task_id, None)
         self._download_workers.pop(task_id, None)
         self._download_threads.pop(task_id, None)
         self._sync_download_ui()
@@ -1251,6 +1333,7 @@ class MainWindow(QMainWindow):
     def _sync_download_ui(self) -> None:
         if _warn_if_not_ui_thread("_sync_download_ui"):
             return
+        self._download_ui_timer.stop()
         tasks = self._download_queue.tasks()
         self.library.set_download_tasks(tasks)
         if self._download_dialog is not None:
@@ -1603,7 +1686,11 @@ class MainWindow(QMainWindow):
             )
             if answer != QMessageBox.StandardButton.Yes:
                 return
-        clear_draft()
+        try:
+            clear_draft()
+        except (OSError, ValueError) as exc:
+            self._storage_error("草稿", exc)
+            return
         draft = Draft(
             partition=self.settings.get("default_partition") or "单机游戏"
         )
@@ -1613,11 +1700,14 @@ class MainWindow(QMainWindow):
         self.workspace.load_draft(draft)
         self.workspace.bind_level(level)
         self.draft = self.workspace.collect()
-        self._persist_draft()
+        persisted = self._persist_draft()
         self._navigate("workspace")
         # 从谱面库/待投稿队列/分析器进来的投稿，先回到第 1 步「发布方式」，
         # 让用户自己确认发布方式并选择视频；谱面保持预绑定，第 3 步会直接带上。
         self.workspace.go_step(0)
+        if persisted is False:
+            self.status_line.show_message("谱面已载入当前草稿，但草稿未保存；请保留窗口后重试。")
+            return
         self.toast.show_message(
             f"已载入《{level.song or '未命名谱面'}》，先选择发布方式并选择视频；"
             "第 3 步会自动带上这张谱面",
@@ -1811,6 +1901,7 @@ class MainWindow(QMainWindow):
             str(organize_history_dir()),
             action=action,
             selected_keys=selected_keys,
+            preview_plan=dialog.preview_plan() if action == "apply" else None,
         )
         self._start_worker(
             worker,
@@ -2596,7 +2687,13 @@ class MainWindow(QMainWindow):
             worker,
             on_finished=self._on_scan_finished,
             on_failed=lambda message: self.toast.show_message(message, "bad", 6000),
+            on_cancelled=self._on_scan_cancelled,
         )
+
+    def _on_scan_cancelled(self, message: str) -> None:
+        if not self._closing:
+            self.status_line.show_message(message)
+            self.toast.show_message(message, "warn", 5000)
 
     def _on_scan_finished(self, payload: dict[str, Any]) -> None:
         self.library_db.load()
@@ -2606,13 +2703,23 @@ class MainWindow(QMainWindow):
         updated = int(payload.get("updated") or 0)
         failed = int(payload.get("failed") or 0)
         skipped = int(payload.get("skipped") or 0)
+        scan_errors = payload.get("scan_errors") or []
         detail = f"新增 {created}，更新 {updated}" if updated else f"新增 {created}"
         if failed:
             detail += f"，{failed} 个解析失败"
         if skipped:
             detail += f"，跳过 {skipped} 个无谱面包"
+        if scan_errors:
+            detail += f"，{len(scan_errors)} 个位置未能扫描"
         self.status_line.show_message(f"扫描完成：{count} 个谱面（{detail}）")
-        if skipped:
+        if scan_errors:
+            for error in scan_errors[:20]:
+                logging.getLogger("adofai").warning("%s", redact_secrets(str(error)))
+            self.toast.show_message(
+                f"已导入 {created} 个谱面，更新 {updated} 个；"
+                f"{len(scan_errors)} 个位置未能扫描，详情见运行日志。", "warn", 9000,
+            )
+        elif skipped:
             self.toast.show_message(
                 f"扫描完成，跳过 {skipped} 个无谱面包（安装包/发布包等不含 .adofai 的文件）",
                 "warn",
@@ -2697,8 +2804,11 @@ class MainWindow(QMainWindow):
         on_failed: Any = None,
         on_cancelled: Any = None,
         on_thread_finished: Any = None,
+        uses_browser_profile: bool = False,
     ) -> QThread:
         self._prune_jobs()
+        if uses_browser_profile and self._profile_thread is not None:
+            raise RuntimeError("工具浏览器仍在使用，请等待当前任务清理完成")
         thread = QThread(self)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
@@ -2719,16 +2829,44 @@ class MainWindow(QMainWindow):
             worker.failed.connect(thread.quit)
         if hasattr(worker, "cancelled"):
             worker.cancelled.connect(thread.quit)
-        if on_thread_finished is not None:
-            # QThread.finished 不收参数；调用方传进来的多是 lambda，统一回主线程再跑。
-            thread.finished.connect(
-                lambda: _post_to_ui_thread(self, on_thread_finished)
-            )
+        settled = False
+
+        def finish_thread() -> None:
+            nonlocal settled
+            if settled:
+                return
+            # finished 发出时原生线程仍可能在退出；不可提前释放 profile。
+            if thread.isRunning():
+                QTimer.singleShot(10, finish_thread)
+                return
+            settled = True
+            if uses_browser_profile:
+                if self._profile_thread is not thread:
+                    return
+                self._profile_thread = None
+            if on_thread_finished is not None:
+                on_thread_finished()
+
+        thread.finished.connect(lambda: _post_to_ui_thread(self, finish_thread))
         thread.finished.connect(self._on_worker_thread_finished)
         self._jobs[thread] = worker
+        if uses_browser_profile:
+            self._profile_thread = thread
         self._active_workers += 1
         self.status_line.set_busy(True)
-        thread.start()
+        try:
+            thread.start()
+        except Exception as exc:
+            self._jobs.pop(thread, None)
+            self._on_worker_thread_finished()
+            worker.failed.emit(f"任务启动失败：{exc}")
+            finish_thread()
+            if uses_browser_profile and self._profile_thread is None:
+                if self._active_upload_worker is worker:
+                    self._active_upload_worker = None
+                    self._active_upload_thread = None
+                    self.publish_panel.set_busy(False)
+                self._on_browser_job_finished()
         return thread
 
     def _on_worker_thread_finished(self) -> None:
@@ -2742,6 +2880,8 @@ class MainWindow(QMainWindow):
                 self._jobs.pop(thread, None)
 
     def _on_browser_job_finished(self) -> None:
+        if self._profile_thread is not None:
+            return
         self._busy = False
         self._browser_job = ""
         self._active_browser_worker = None
@@ -2793,6 +2933,7 @@ class MainWindow(QMainWindow):
             on_finished=self._on_session_checked,
             on_failed=self._on_session_failed,
             on_thread_finished=self._on_browser_job_finished,
+            uses_browser_profile=True,
         )
 
     def _on_session_checked(self, data: dict[str, Any]) -> None:
@@ -2860,6 +3001,7 @@ class MainWindow(QMainWindow):
             on_finished=self._on_login_finished,
             on_failed=self._on_login_failed,
             on_thread_finished=self._on_browser_job_finished,
+            uses_browser_profile=True,
         )
         self.toast.show_message(
             "请在打开的浏览器里登录 B 站与 TUF；关闭浏览器窗口可取消登录",
@@ -2955,6 +3097,8 @@ class MainWindow(QMainWindow):
             + "将打开浏览器并自动填写投稿页、上传视频。\n上传期间请不要关闭浏览器，继续吗？",
         ) != QMessageBox.StandardButton.Yes:
             return
+        if self._busy:
+            return
         self.publish_panel.clear_log()
         self.publish_panel.set_busy(True, "上传 B 站")
         self.publish_panel.set_progress(0)
@@ -2985,7 +3129,10 @@ class MainWindow(QMainWindow):
         self._active_upload_thread = self._start_worker(
             worker,
             on_thread_finished=lambda: self._settle_upload_job(worker),
+            uses_browser_profile=True,
         )
+        if self._active_upload_worker is not worker:
+            self._active_upload_thread = None
 
     def _collect_completed_upload(self) -> None:
         worker = self._active_upload_worker
@@ -3002,6 +3149,9 @@ class MainWindow(QMainWindow):
         outcome = worker.outcome
         if outcome is None:
             return
+        # 关闭流程可先于排队的 thread.finished 回调收集终态。
+        if self._profile_thread is thread:
+            self._profile_thread = None
         self._active_upload_worker = None
         self._active_upload_thread = None
         try:
@@ -3062,16 +3212,21 @@ class MainWindow(QMainWindow):
             )
         else:
             self.publish_panel.append_log(
-                "× 页面已确认投稿成功，但没有抓到 BV 号：记录已保存为待补 BV，"
+                "× 页面已确认投稿成功，但没有抓到 BV 号：等待补填 BV，"
                 "请到 B 站稿件管理页复制 BV 后点“保存 BV”。"
             )
             self.toast.show_message(
-                "投稿成功但没抓到 BV 号，记录已保存为待补 BV", "warn", 8000
+                "投稿成功但没抓到 BV 号，请补填 BV", "warn", 8000
             )
             self.status_line.show_message("B 站投稿完成，等待补填 BV 号")
         self.draft.status = status
-        self._persist_draft()
-        self._save_upload_record(status)
+        draft_saved = self._persist_draft()
+        saved = self._save_upload_record(status)
+        if draft_saved is False or saved is None:
+            message = "B 站已确认投稿成功，但本地数据未能全部保存；请保留当前窗口，不要重复投稿。"
+            self.publish_panel.append_log(message)
+            self.status_line.show_message(message)
+            self.toast.show_message(message, "bad", 10000)
 
     def _on_upload_failed(self, message: str) -> None:
         detail = clean_browser_error(message)
@@ -3079,8 +3234,6 @@ class MainWindow(QMainWindow):
         logging.getLogger("adofai").error(
             "B 站上传失败：%s", redact_secrets(message)
         )
-        if self.draft.video_path or self.draft.title:
-            self._save_upload_record("draft", last_error=detail[:500])
         if not self._closing and not self._close_decision_active:
             self._show_error_dialog(
                 "B 站上传失败",
@@ -3088,16 +3241,18 @@ class MainWindow(QMainWindow):
                 detail,
             )
         self.status_line.show_message("B 站上传失败")
+        if self.draft.video_path or self.draft.title:
+            self._save_upload_record("draft", last_error=detail[:500])
 
     def _on_upload_cancelled(self, message: str) -> None:
         self.publish_panel.append_log(message)
-        if self.draft.video_path or self.draft.title:
-            self._save_upload_record("draft")
         self.status_line.show_message(message)
         if not self._closing and not self._close_decision_active:
             self.toast.show_message(message, "info")
+        if self.draft.video_path or self.draft.title:
+            self._save_upload_record("draft")
 
-    def _save_upload_record(self, status: str, **extra: Any) -> dict[str, Any]:
+    def _save_upload_record(self, status: str, **extra: Any) -> dict[str, Any] | None:
         """把本次上传结果落库：已有草稿记录就更新，否则新建一条。"""
 
         current = (
@@ -3110,9 +3265,12 @@ class MainWindow(QMainWindow):
             **extra,
         )
         if current is not None and current.get("status") == "draft":
-            saved = self.db.update(self._current_history_id, record) or record
+            ok, saved = self._write_history("update", self._current_history_id, record)
+            saved = saved or record
         else:
-            saved = self.db.add(record)
+            ok, saved = self._write_history("add", record)
+        if not ok:
+            return None
         self._current_history_id = saved.get("id", "")
         self._refresh_history()
         return saved
@@ -3153,6 +3311,8 @@ class MainWindow(QMainWindow):
             f"{summary}\n继续吗？",
         ) != QMessageBox.StandardButton.Yes:
             return
+        if self._busy:
+            return
         self.publish_panel.set_busy(True, "提交 TUF")
         self._busy = True
         self.publish_panel.append_log("正在提交 TUF 记录…")
@@ -3175,6 +3335,7 @@ class MainWindow(QMainWindow):
             on_finished=self._on_tuf_finished,
             on_failed=self._on_tuf_failed,
             on_thread_finished=self._on_browser_job_finished,
+            uses_browser_profile=True,
         )
 
     def _on_tuf_finished(self, data: dict[str, Any]) -> None:
@@ -3195,7 +3356,7 @@ class MainWindow(QMainWindow):
             )
         self.publish_panel.set_tuf_ok(record_id)
         self.publish_panel.append_log(f"√ TUF 提交成功 {record_id}".strip())
-        self._persist_draft()
+        draft_saved = self._persist_draft()
         updates = {
             "status": "submitted",
             "tuf_record_id": record_id,
@@ -3207,21 +3368,31 @@ class MainWindow(QMainWindow):
         if data.get("review_mismatch"):
             updates["review_mismatch"] = True
         if self._current_history_id and self.db.get(self._current_history_id):
-            self.db.update(self._current_history_id, updates)
+            saved_ok, _ = self._write_history("update", self._current_history_id, updates)
         else:
             existing = next(
                 (item for item in self.db.all() if item.get("bvid") == self.draft.bvid),
                 None,
             )
             if existing:
-                self.db.update(existing["id"], updates)
-                self._current_history_id = existing["id"]
+                saved_ok, _ = self._write_history("update", existing["id"], updates)
+                if saved_ok:
+                    self._current_history_id = existing["id"]
             else:
-                saved = self.db.add(
+                saved_ok, saved = self._write_history("add",
                     draft_to_record(self.draft, format_accuracy(self.draft.judgements), **updates)
                 )
-                self._current_history_id = saved["id"]
+                if saved_ok:
+                    self._current_history_id = saved["id"]
         self._refresh_history()
+        if not saved_ok:
+            self.status_line.show_message("TUF 已提交，本地历史未保存；请保留当前草稿，不要重复提交。")
+            return
+        if draft_saved is False:
+            message = "TUF 已提交且历史已保存，但草稿未保存；请保留当前窗口，不要重复提交。"
+            self.status_line.show_message(message)
+            self.toast.show_message(message, "bad", 10000)
+            return
         if data.get("review_mismatch"):
             # 提交已经成功；这里只是回读自检发现判定对不上，提示去 TUF 核对。
             self.publish_panel.append_log(
@@ -3272,6 +3443,7 @@ class MainWindow(QMainWindow):
             on_finished=self._on_review_synced,
             on_failed=self._on_review_failed,
             on_thread_finished=self._on_browser_job_finished,
+            uses_browser_profile=True,
         )
 
     def _on_review_synced(self, data: dict[str, Any]) -> None:
@@ -3279,6 +3451,8 @@ class MainWindow(QMainWindow):
         updates = data.get("updates") or []
         current_review: dict[str, Any] | None = None
         applied = 0
+        save_failed = False
+        draft_saved = True
         for update in updates:
             if not isinstance(update, dict):
                 continue
@@ -3286,7 +3460,11 @@ class MainWindow(QMainWindow):
             values = {key: value for key, value in update.items() if key != "id"}
             if not record_id or not values:
                 continue
-            if self.db.update(record_id, values) is None:
+            ok, saved = self._write_history("update", record_id, values)
+            if not ok:
+                save_failed = True
+                break
+            if saved is None:
                 continue
             applied += 1
             if record_id == self._current_history_id:
@@ -3301,9 +3479,18 @@ class MainWindow(QMainWindow):
                 self.draft.review_checked_at,
                 self.draft.review_message,
             )
-            self._persist_draft()
+            draft_saved = self._persist_draft() is not False
         if applied:
             self._refresh_history()
+        if save_failed:
+            self.history.set_error("审核结果未能全部保存，请检查目录权限或磁盘空间后重试。")
+            return
+        if not draft_saved:
+            message = "历史审核结果已更新，但草稿未保存；请保留当前窗口后重试。"
+            self.history.set_error(message)
+            self.status_line.show_message(message)
+            self.toast.show_message(message, "bad", 10000)
+            return
 
         message = str(data.get("message") or "")
         if data.get("auth_error"):
@@ -3368,6 +3555,8 @@ class MainWindow(QMainWindow):
         self._start_tuf_submission_list()
 
     def _start_tuf_submission_list(self) -> None:
+        if self._busy:
+            return
         self._busy = True
         self._browser_job = "tuf-list"
         self.history.tuf_list_button.setEnabled(False)
@@ -3379,6 +3568,7 @@ class MainWindow(QMainWindow):
             on_finished=self._on_tuf_submission_list,
             on_failed=self._on_tuf_submission_list_failed,
             on_thread_finished=self._on_browser_job_finished,
+            uses_browser_profile=True,
         )
 
     def _on_tuf_submission_list(self, data: dict[str, Any]) -> None:
@@ -3424,13 +3614,15 @@ class MainWindow(QMainWindow):
         self.toast.show_message("已载入历史记录，可修改后重新发布", "ok")
 
     def _delete_record(self, record_id: str) -> None:
-        self.db.delete(record_id)
+        if not self._write_history("delete", record_id)[0]:
+            return
         if self._current_history_id == record_id:
             self._current_history_id = ""
         self._refresh_history()
 
     def _clear_history(self) -> None:
-        self.db.clear()
+        if not self._write_history("clear")[0]:
+            return
         self._current_history_id = ""
         self._refresh_history()
         self.toast.show_message("历史记录已清空", "ok")
@@ -3489,7 +3681,7 @@ class MainWindow(QMainWindow):
             status = next_status_after_bvid(
                 current.get("status"), self._publish_mode()
             )
-            self.db.update(
+            self._write_history("update",
                 self._current_history_id,
                 {
                     "bvid": bvid,
@@ -3537,6 +3729,10 @@ class MainWindow(QMainWindow):
             "将删除工具专用浏览器配置里的登录 Cookie。\n"
             "不会影响你日常使用的 Edge/Chrome。\n\n继续吗？",
         ) != QMessageBox.StandardButton.Yes:
+            return
+        # 确认对话框会运行嵌套事件循环，返回后重新核对占用。
+        if self._busy or self._profile_thread is not None:
+            self.toast.show_message("当前有任务在执行，请稍后再清除", "warn")
             return
         import shutil
 
@@ -4065,8 +4261,11 @@ class MainWindow(QMainWindow):
         return True
 
     def _login_adofaitools(self) -> None:
-        if self._tools_login_worker is not None:
+        if self._busy or self._tools_login_worker is not None:
+            self.toast.show_message("当前有浏览器任务在执行，请先等待它结束", "warn")
             return
+        self._busy = True
+        self._browser_job = "tools-login"
         worker = AdofaiToolsLoginWorker(self.settings)
         self._tools_login_worker = worker
         worker.log.connect(
@@ -4081,10 +4280,14 @@ class MainWindow(QMainWindow):
         self._start_worker(
             worker,
             on_thread_finished=self._on_tools_login_finished,
+            uses_browser_profile=True,
         )
 
     def _on_tools_login_finished(self) -> None:
+        if self._profile_thread is not None:
+            return
         self._tools_login_worker = None
+        self._on_browser_job_finished()
 
     def _load_adofaitools_mods(self, request: dict[str, Any]) -> None:
         request = dict(request)
@@ -4440,8 +4643,13 @@ class MainWindow(QMainWindow):
                 if active_worker is not None and active_worker is not worker and hasattr(active_worker, "cancel"):
                     active_worker.cancel()
                 thread.quit()
+            wait_deadline = time.monotonic() + 6.0
             for thread in running:
-                thread.wait(6000)
+                remaining_ms = max(0, int((wait_deadline - time.monotonic()) * 1000))
+                if remaining_ms <= 0:
+                    break
+                if thread.isRunning():
+                    thread.wait(remaining_ms)
             self._collect_completed_upload()
             self._collect_completed_update()
             if any(thread.isRunning() for thread in running):
@@ -4481,7 +4689,8 @@ class MainWindow(QMainWindow):
                 try:
                     self._sync_workspace()
                     if self.settings.get("restore_last_draft"):
-                        self._persist_draft()
+                        if self._persist_draft() is False:
+                            raise OSError("草稿未能安全保存，请保留当前窗口后重试。")
                     self._save_window_state()
                 except OSError as exc:
                     QMessageBox.warning(self, "暂未退出", f"保存设置失败，应用未退出，也未启动更新安装。\n{exc}")

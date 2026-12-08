@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
@@ -420,6 +421,10 @@ class DiskOrganizerDialog(QDialog):
             self._loading = False
         self._update_selection_state()
         self._update_selection_state()
+
+    def preview_plan(self) -> OrganizePlan:
+        """返回展示中的计划快照，供后台校验用户确认过的位置与源身份。"""
+        return deepcopy(self._plan)
 
     def selected_keys(self) -> list[str]:
         keys: list[str] = []

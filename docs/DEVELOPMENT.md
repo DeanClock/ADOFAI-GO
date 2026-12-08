@@ -138,6 +138,9 @@ python run.py --page styleguide    # 隐藏样张页，集中展示全部控件�
 .\tools\preview_ui.cmd --scenario batch-stop
 .\tools\preview_ui.cmd --scenario disk-organize
 .\tools\preview_ui.cmd --scenario binding-ambiguity
+.\tools\preview_ui.cmd --scenario download-retry
+.\tools\preview_ui.cmd --scenario beta-recovery
+.\tools\preview_ui.cmd --scenario scan-cancel
 ```
 
 从窗口顶部的“离线合成验收”操作区开始。登录取消场景运行实际上传 worker 的登录等待和
@@ -154,7 +157,33 @@ python run.py --page styleguide    # 隐藏样张页，集中展示全部控件�
 歧义绑定场景点击顶部按钮打开助手并自动搜索：一条为数值唯一，两条分别为多评级歧义和
 仅名称变体。后两条不预选、不自动勾选，须点击候选核对编号、完整变体名称及评级后选择；
 最终确认可展开全部绑定明细。该场景的查询使用内存合成候选，不连接 TUF。
+下载重试场景点击「添加合成失败任务」，在下载中心立即点击「重试」，等待旧线程退出后
+再点「取消」：当前任务应能取消，「正在取消」时按钮应禁用。该场景只用合成 worker
+与真实线程调度；重试后的合成下载约 30 秒才自行结束，给可见验收留出足够操作时间，
+自动化回归会在旧线程退出后主动取消，不访问网络或下载文件。
+数据恢复场景启动时放入三份合成坏数据，程序应能正常打开并提示原文件受到保护。
+依次点击顶部「安全保存新草稿」「保存历史并核对原文」「核对坏谱面库保护」：
+前两项应显示备份原文逐字节一致，最后一项应显示拒绝覆盖且原文字节一致。
+该场景只读写本次新建临时目录，原文备份保留在同目录便于复核。
+扫描取消场景点击「开始合成扫描」，在约 4 秒的扫描过程中点击「取消扫描」：
+应显示单一取消终态、谱面库未写入部分结果、合成源文件字节与路径一致，实际线程退出后
+恢复开始按钮。点击「核对合成资料」可重复核对，再次开始并等待完成应导入 96 项。
+该场景运行真实 `LevelScanWorker` 和谱面扫描器，仅在当前预览进程为每张谱面增加 40ms
+有界延时以便操作；72 张目录谱面和 24 个 ZIP 均在本次新建的临时目录中，不访问真实谱面。
+也可直接双击 `tools\preview_scan_cancel.cmd` 打开该场景。
 这些入口只验证合成控制流、线程收尾与 UI 状态，不验证真实平台页面、登录、投稿或用户谱面。
+
+原作者与项目入口位于「设置 → 更新与关于」，可直接打开隔离源码页检查：
+
+```powershell
+.\tools\preview_ui.cmd --page settings --tab about
+```
+
+「DeanClock」后应有 B 站个人空间与 GitHub 项目链接，并支持键盘 Tab 选择、Enter 打开。
+离线预览保留链接外观与键盘焦点，但阻止外部浏览器跳转；正常源码入口可打开链接。
+
+磁盘整理执行会保留用户确认的预览快照；预览后分类、目标位置或源文件身份发生变化时，
+应拒绝该项并要求重新预览，不能在执行时静默换用新计划。
 
 ### Windows 单实例
 
@@ -253,6 +282,25 @@ python tools/update_demo.py --out "$demo" --check
 ---
 
 ## 测试
+
+运行回归时使用新的隔离资料目录，禁用自动登录；无头回归设置 offscreen，正常可见验收
+不要沿用该值。显式收集 `tests`，包括公测前新增的 `test_beta_*` 回归：
+
+```powershell
+$env:ADOFAI_TUF_HOME = Join-Path $env:TEMP ("adofai-tests-" + [guid]::NewGuid().ToString("N"))
+$env:ADOFAI_NO_AUTOLOGIN = "1"
+$env:QT_QPA_PLATFORM = "offscreen"
+$env:PYTHONIOENCODING = "utf-8"
+python -m pytest tests -q --timeout=120 --timeout-method=thread
+```
+
+下载传输在 GUI 中由所属 worker 线程的 QtNetwork 事件循环处理，连接、等响应和流式读取
+均轮询取消；无 Qt 应用时保留 requests，正文读取可取消，但响应头前仍受 requests 原连接／
+读取超时约束。连接和空闲超时独立于总预算；校验正文总预算为 70 秒、最多解码后 64 KiB，
+谱面包与更新 EXE 默认总预算为 30 分钟。预算耗尽按失败收尾，主动取消按取消收尾。
+浏览器导航取消与浏览器／驱动进程退出耗时分别记录，不能把合作取消扩大为任意驱动死锁
+都有强制退出时限。下载中心按任务状态增量刷新，进度事件合并约 50ms，终态立即刷新；
+队列内存和落盘均保留最近 100 个终态任务，不裁掉待处理或进行中的任务。
 
 ```powershell
 python -m pytest -q

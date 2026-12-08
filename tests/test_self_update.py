@@ -57,6 +57,19 @@ class _FakeResponse:
         self.closed = True
 
 
+def _mock_update_get(monkeypatch, fake_get):
+    # Updates now use an owner-scoped Session transport. Keep these HTTP unit
+    # tests at the get boundary and fail if any real adapter would be reached.
+    monkeypatch.setattr(requests.Session, "get", staticmethod(fake_get))
+
+    def unexpected_send(*_args, **_kwargs):
+        pytest.fail("unexpected network in synthetic update unit test")
+
+    monkeypatch.setattr("adofai_publisher.download_transport.StreamingDownloadAdapter.send",
+                        unexpected_send)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", unexpected_send)
+
+
 # -- 资产与摘要 -------------------------------------------------------------
 
 
@@ -170,7 +183,7 @@ def test_download_file_http_success(monkeypatch, tmp_path):
             headers={"Content-Length": str(len(data))},
         )
 
-    monkeypatch.setattr("adofai_publisher.self_update.requests.get", fake_get)
+    _mock_update_get(monkeypatch, fake_get)
     dest = tmp_path / "http.exe"
     received = download_file(
         {"name": "http.exe", "url": "https://example.com/a.exe"},
@@ -185,7 +198,7 @@ def test_download_file_http_403_is_readable(monkeypatch, tmp_path):
     def fake_get(url, **kwargs):
         return _FakeResponse(status=403)
 
-    monkeypatch.setattr("adofai_publisher.self_update.requests.get", fake_get)
+    _mock_update_get(monkeypatch, fake_get)
 
     with pytest.raises(SelfUpdateError, match="403"):
         download_file(
@@ -198,7 +211,7 @@ def test_download_file_http_network_error_is_readable(monkeypatch, tmp_path):
     def fake_get(url, **kwargs):
         raise requests.ConnectionError("connection reset")
 
-    monkeypatch.setattr("adofai_publisher.self_update.requests.get", fake_get)
+    _mock_update_get(monkeypatch, fake_get)
 
     with pytest.raises(SelfUpdateError, match="网络不通"):
         download_file(
@@ -222,7 +235,7 @@ def test_download_file_detects_incomplete_download(monkeypatch, tmp_path):
             headers={"Content-Length": "100"},
         )
 
-    monkeypatch.setattr("adofai_publisher.self_update.requests.get", fake_get)
+    _mock_update_get(monkeypatch, fake_get)
 
     with pytest.raises(SelfUpdateError, match="不完整"):
         download_file(
@@ -264,6 +277,65 @@ def test_download_release_update_verifies_checksum(tmp_path):
     assert result["sha256"] == digest
     assert stages == ["download", "checksum"]
     assert Path(result["path"]).read_bytes() == exe.read_bytes()
+
+
+@pytest.mark.parametrize("cancel_at", ["hash-during", "hash-after-no-sidecar", "sidecar"])
+def test_download_release_update_cancel_during_verification_cleans_only_own_package(
+    tmp_path, monkeypatch, cancel_at
+):
+    import threading
+    source = tmp_path / "source.exe"
+    source.write_bytes(b"synthetic update")
+    destination = tmp_path / "download"
+    destination.mkdir()
+    retained = destination / "retained.exe"
+    retained.write_bytes(b"previous retained update")
+    event = threading.Event()
+    digest = sha256_file(source)
+    checksum = tmp_path / "source.exe.sha256"
+    checksum.write_text(digest, encoding="ascii")
+    original_hash = self_update.sha256_file
+
+    def hashing(path, *, cancel_event=None):
+        if cancel_at == "hash-during":
+            event.set()
+            if cancel_event is not None and cancel_event.is_set():
+                raise SelfUpdateCancelled("cancelled during hash")
+        actual = original_hash(path, cancel_event=cancel_event)
+        if cancel_at == "hash-after-no-sidecar":
+            event.set()
+        return actual
+
+    def fetching(_asset, **_kwargs):
+        event.set()
+        return digest
+
+    monkeypatch.setattr(self_update, "sha256_file", hashing)
+    if cancel_at == "sidecar":
+        monkeypatch.setattr(self_update, "fetch_checksum", fetching)
+    with pytest.raises(SelfUpdateCancelled):
+        download_release_update(
+            _asset(source), None if cancel_at != "sidecar" else _asset(checksum),
+            dest_dir=destination, cancel_event=event,
+        )
+    assert not (destination / source.name).exists()
+    assert not (destination / (source.name + ".part")).exists()
+    assert retained.read_bytes() == b"previous retained update"
+
+
+def test_update_download_cancel_after_success_preserves_published_result(tmp_path):
+    source = tmp_path / "source.exe"
+    source.write_bytes(b"completed synthetic update")
+    worker = UpdateDownloadWorker(_asset(source), dest_dir=str(tmp_path / "download"))
+    finished, cancelled = [], []
+    worker.finished.connect(finished.append)
+    worker.cancelled.connect(cancelled.append)
+    worker.run()
+    worker.cancel()
+    assert len(finished) == 1
+    assert worker.result == finished[0]
+    assert Path(worker.result["path"]).read_bytes() == source.read_bytes()
+    assert cancelled == []
 
 
 def test_download_release_update_checksum_mismatch_removes_file(tmp_path):
@@ -679,6 +751,60 @@ def native_update(tmp_path, handoff_home):
 
 
 NATIVE_UPDATE = pytest.mark.skipif(sys.platform != "win32", reason="native PowerShell helper")
+
+
+@NATIVE_UPDATE
+@pytest.mark.parametrize("outcome", ["committed", "missing", "wrong", "aborted"])
+def test_native_commit_between_probe_and_parent_exit(native_update, monkeypatch, tmp_path, outcome):
+    """Pause after a missing-commit probe; never depend on scheduler luck."""
+    import time
+    case = native_update
+    entered, release = tmp_path / "probe-entered", tmp_path / "probe-release"
+    def ps_path(path):
+        return "'" + str(path).replace("'", "''") + "'"
+    anchor = "while (-not [IO.File]::Exists($handoff.commit)) {"
+    pause = f"""
+            [IO.File]::WriteAllText({ps_path(entered)}, 'entered')
+            $probeDeadline = [DateTime]::UtcNow.AddSeconds(15)
+            while (-not [IO.File]::Exists({ps_path(release)})) {{
+                if ([DateTime]::UtcNow -ge $probeDeadline) {{ throw 'test probe timed out' }}
+                Start-Sleep -Milliseconds 10
+            }}
+"""
+    script = build_install_script()
+    assert script.count(anchor) == 1
+    monkeypatch.setattr(self_update, "build_install_script", lambda: script.replace(anchor, anchor + pause))
+    helper = case["launch"]()
+    case["ready"]()
+    deadline = time.monotonic() + 8
+    while not entered.exists():
+        assert helper.poll() is None
+        assert time.monotonic() < deadline, "helper never reached missing-commit probe"
+        time.sleep(0.01)
+    if outcome in {"committed", "aborted"}:
+        case["commit"]()
+    elif outcome == "wrong":
+        Path(case["payload"]["commit"]).write_text("wrong-transaction", encoding="ascii")
+    if outcome == "aborted":
+        Path(case["payload"]["abort"]).write_text("abort", encoding="ascii")
+    case["finish_parent"]()
+    release.write_text("release", encoding="ascii")
+    assert helper.wait(timeout=8) == (0 if outcome == "committed" else 6)
+    result = case["handoff"].read_install_result()
+    if outcome == "committed":
+        assert case["target"].read_bytes() == b"new dummy"
+        assert case["target"].with_suffix(".exe.old").read_bytes() == b"original dummy"
+        assert result["state"] == "complete"
+        assert not case["package"].exists()
+    else:
+        assert case["target"].read_bytes() == b"original dummy"
+        assert not case["target"].with_suffix(".exe.old").exists()
+        assert case["package"].exists()
+        assert result["state"] != "complete"
+        log = (tmp_path / "install.log").read_text(encoding="utf-8-sig")
+        expected = {"missing": "handoff was not committed", "wrong": "invalid handoff commit",
+                    "aborted": "handoff aborted"}
+        assert expected[outcome] in log
 
 
 @NATIVE_UPDATE

@@ -135,9 +135,32 @@ def local_asset_path(asset: dict[str, Any]) -> Path | None:
     return Path(str(asset.get("url") or ""))
 
 
-def _http_get(url: str, *, stream: bool):
+def _http_get(url: str, *, stream: bool, cancel_event=None, total_timeout=None):
+    session = None
+    scope = None
+    from .lookup_transport import TransportCancelled, TransportError
+
+    def close_scope():
+        nonlocal scope, session
+        if scope is not None:
+            closing, scope = scope, None
+            closing.__exit__(None, None, None)
+        if session is not None:
+            closing, session = session, None
+            closing.close()
+
     try:
-        response = requests.get(
+        get = requests.get
+        if cancel_event is not None or total_timeout is not None:
+            from .download_transport import download_session
+            session = requests.Session()
+            scope = download_session(
+                session, cancel_event,
+                sum(HTTP_TIMEOUT) if total_timeout is None else total_timeout,
+            )
+            scope.__enter__()
+            get = session.get
+        response = get(
             url,
             headers={
                 "User-Agent": USER_AGENT,
@@ -147,11 +170,48 @@ def _http_get(url: str, *, stream: bool):
             stream=stream,
             allow_redirects=True,
         )
+    except TransportCancelled:
+        close_scope()
+        raise SelfUpdateCancelled("下载已取消") from None
+    except TransportError as exc:
+        close_scope()
+        raise SelfUpdateError(str(exc)) from exc
     except requests.Timeout as exc:
+        close_scope()
+        if cancel_event is not None and cancel_event.is_set():
+            raise SelfUpdateCancelled("下载已取消") from None
         raise SelfUpdateError("下载超时，请检查网络后重试") from exc
     except requests.RequestException as exc:
+        close_scope()
+        if cancel_event is not None and cancel_event.is_set():
+            raise SelfUpdateCancelled("下载已取消") from None
         message = str(exc).splitlines()[0][:160]
         raise SelfUpdateError(f"网络不通，无法下载更新包：{message}") from exc
+    except BaseException:
+        close_scope()
+        raise
+    if scope is not None:
+        original_close = response.close
+        original_chunks = response.iter_content
+
+        def chunks(*args, **kwargs):
+            try:
+                yield from original_chunks(*args, **kwargs)
+            except TransportCancelled:
+                raise SelfUpdateCancelled("下载已取消") from None
+            except (TransportError, requests.RequestException) as exc:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise SelfUpdateCancelled("下载已取消") from None
+                raise SelfUpdateError(f"下载失败：{exc}") from exc
+
+        def close_response():
+            try:
+                close_scope()
+            finally:
+                original_close()
+
+        response.close = close_response
+        response.iter_content = chunks
     if response.status_code == 403:
         _close_quietly(response)
         raise SelfUpdateError(
@@ -182,6 +242,7 @@ def download_file(
     *,
     progress: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
+    total_timeout: float | None = None,
 ) -> int:
     """把资产下载到 ``dest``（先写 ``.part`` 再原子改名），返回字节数。"""
     url = str(asset.get("url") or "").strip()
@@ -189,9 +250,13 @@ def download_file(
         raise SelfUpdateError("更新包下载地址为空")
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    part = dest.with_name(dest.name + ".part")
-    part.unlink(missing_ok=True)
     expected_size = max(0, int(asset.get("size") or 0))
+    # A concurrent attempt or retained partial never belongs to this attempt.
+    descriptor, temporary_path = tempfile.mkstemp(
+        prefix=dest.name + ".", suffix=".part", dir=dest.parent,
+    )
+    os.close(descriptor)
+    part = Path(temporary_path)
     received = 0
     handle = None
     response = None
@@ -205,7 +270,8 @@ def download_file(
             chunks = iter(lambda: handle.read(CHUNK_SIZE), b"")
             total = expected_size
         elif url.lower().startswith(("http://", "https://")):
-            response = _http_get(url, stream=True)
+            response = _http_get(url, stream=True, cancel_event=cancel_event,
+                                 total_timeout=1800.0 if total_timeout is None else total_timeout)
             try:
                 length = int(response.headers.get("Content-Length") or 0)
             except (TypeError, ValueError):
@@ -250,30 +316,76 @@ def download_file(
         raise SelfUpdateError(
             f"下载不完整（{received}/{expected_size} 字节），请重试"
         )
-    os.replace(part, dest)
+    try:
+        os.replace(part, dest)
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
     return received
 
 
-def fetch_checksum(asset: dict[str, Any]) -> str:
+def fetch_checksum(
+    asset: dict[str, Any], *, cancel_event=None, total_timeout: float | None = None,
+) -> str:
     """读取 SHA256 资产并解析出摘要；格式不对时报错。"""
+    from .lookup_transport import TransportCancelled, TransportError
     url = str(asset.get("url") or "").strip()
     if not url:
         raise SelfUpdateError("SHA256 校验文件地址为空")
+    deadline = time.monotonic() + (sum(HTTP_TIMEOUT) if total_timeout is None else total_timeout)
+
+    def check_budget():
+        if cancel_event is not None and cancel_event.is_set():
+            raise SelfUpdateCancelled("下载已取消")
+        if time.monotonic() >= deadline:
+            raise SelfUpdateError("SHA256 校验文件请求超过总时间限制")
+
+    def read_body(chunks):
+        body = bytearray()
+        for chunk in chunks:
+            check_budget()
+            if len(body) + len(chunk) > MAX_CHECKSUM_BYTES:
+                raise SelfUpdateError("SHA256 校验文件过大，已拒绝解析")
+            body.extend(chunk)
+        check_budget()
+        return body.decode("utf-8", errors="replace")
+
+    check_budget()
     if asset.get("local"):
         path = Path(url)
         if not path.is_file():
             raise SelfUpdateError(f"SHA256 校验文件不存在：{path}")
         if path.stat().st_size > MAX_CHECKSUM_BYTES:
             raise SelfUpdateError("SHA256 校验文件过大，已拒绝解析")
-        text = path.read_text(encoding="utf-8", errors="replace")
+        with path.open("rb") as source:
+            text = read_body(iter(lambda: source.read(8192), b""))
     elif url.lower().startswith(("http://", "https://")):
-        response = _http_get(url, stream=False)
+        response = _http_get(url, stream=True, cancel_event=cancel_event,
+                             total_timeout=max(.001, deadline - time.monotonic()))
         try:
-            text = response.text or ""
+            check_budget()
+            try:
+                length = int(response.headers.get("Content-Length") or 0)
+            except (TypeError, ValueError):
+                length = 0
+            if length > MAX_CHECKSUM_BYTES:
+                raise SelfUpdateError("SHA256 校验文件过大，已拒绝解析")
+            read1 = getattr(getattr(response, "raw", None), "read1", None)
+            # read1 returns available decoded bytes instead of waiting to fill
+            # a fixed chunk. Even cap+1 bytes followed by a stall is rejected.
+            if callable(read1):
+                chunks = iter(lambda: read1(8192, decode_content=True), b"")
+            else:
+                chunks = response.iter_content(chunk_size=8192)
+            text = read_body(chunks)
+        except TransportCancelled:
+            raise SelfUpdateCancelled("下载已取消") from None
+        except (TransportError, requests.RequestException) as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                raise SelfUpdateCancelled("下载已取消") from None
+            raise SelfUpdateError(f"SHA256 校验文件读取失败：{exc}") from exc
         finally:
             _close_quietly(response)
-        if len(text) > MAX_CHECKSUM_BYTES:
-            raise SelfUpdateError("SHA256 校验文件过大，已拒绝解析")
     else:
         raise SelfUpdateError("SHA256 校验文件地址无效")
     digest = parse_checksum(text)
@@ -310,35 +422,38 @@ def download_release_update(
         progress=progress,
         cancel_event=cancel_event,
     )
-    actual = sha256_file(dest)
-    result: dict[str, Any] = {
-        "path": str(dest),
-        "size": size,
-        "sha256": actual,
-        "checksum_verified": False,
-        "checksum_expected": "",
-    }
-    if checksum_asset is None:
-        return result
-    if cancel_event is not None and cancel_event.is_set():
-        dest.unlink(missing_ok=True)
-        raise SelfUpdateCancelled("下载已取消")
-    if on_stage is not None:
-        on_stage("checksum")
     try:
-        expected = fetch_checksum(checksum_asset)
+        actual = sha256_file(dest, cancel_event=cancel_event)
+        if cancel_event is not None and cancel_event.is_set():
+            raise SelfUpdateCancelled("下载已取消")
+        result: dict[str, Any] = {
+            "path": str(dest),
+            "size": size,
+            "sha256": actual,
+            "checksum_verified": False,
+            "checksum_expected": "",
+        }
+        if checksum_asset is not None:
+            if on_stage is not None:
+                on_stage("checksum")
+            expected = fetch_checksum(checksum_asset, cancel_event=cancel_event)
+            if cancel_event is not None and cancel_event.is_set():
+                raise SelfUpdateCancelled("下载已取消")
+            if expected != actual:
+                raise SelfUpdateError(
+                    "SHA256 校验失败，安装包可能不完整或被篡改，已删除下载文件"
+                )
+            result["checksum_verified"] = True
+            result["checksum_expected"] = expected
+        # Cancellation before success is published is a cancellation even when
+        # there is no sidecar or it arrived while the checksum request blocked.
+        if cancel_event is not None and cancel_event.is_set():
+            raise SelfUpdateCancelled("下载已取消")
+        return result
     except SelfUpdateError:
-        # 校验文件读不到/格式不对时也不留下未校验的安装包。
+        # 只清理本次下载；校验失败或取消不影响其他目录的保留更新包。
         dest.unlink(missing_ok=True)
         raise
-    if expected != actual:
-        dest.unlink(missing_ok=True)
-        raise SelfUpdateError(
-            "SHA256 校验失败，安装包可能不完整或被篡改，已删除下载文件"
-        )
-    result["checksum_verified"] = True
-    result["checksum_expected"] = expected
-    return result
 
 
 # -- 退出后替换 -------------------------------------------------------------
@@ -671,11 +786,20 @@ try {
         Write-Phase 'ready'
         $commitDeadline = [DateTime]::UtcNow.AddSeconds(20)
         while (-not [IO.File]::Exists($handoff.commit)) {
-            if (($handoff.abort -and [IO.File]::Exists($handoff.abort)) -or
-                [DateTime]::UtcNow -ge $commitDeadline -or $parent.HasExited) {
+            if ($handoff.abort -and [IO.File]::Exists($handoff.abort)) {
+                Stop-Install 6 'handoff aborted; no files replaced'
+            }
+            # The GUI commits before exiting. It can do both after the loop's
+            # probe, so re-read commit after observing exit/deadline before
+            # rejecting a legitimate handoff. The transaction is checked below.
+            if (([DateTime]::UtcNow -ge $commitDeadline -or $parent.HasExited) -and
+                -not [IO.File]::Exists($handoff.commit)) {
                 Stop-Install 6 'handoff was not committed; no files replaced'
             }
             Start-Sleep -Milliseconds 25
+        }
+        if ($handoff.abort -and [IO.File]::Exists($handoff.abort)) {
+            Stop-Install 6 'handoff aborted; no files replaced'
         }
         if ([IO.File]::ReadAllText($handoff.commit) -ne $handoff.transaction) {
             Stop-Install 6 'invalid handoff commit; abort'

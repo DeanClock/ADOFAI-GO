@@ -11,6 +11,8 @@ from urllib.parse import urlparse
 
 import requests
 
+from .lookup_transport import TransportCancelled, TransportError
+
 from .ard_parser import _decode_chart_payload, find_chart_member
 from .level_paths import chart_folder
 from .models import LevelInfo
@@ -282,7 +284,13 @@ class LevelLookup:
         progress=None,
         stage=None,
         cancel_event=None,
+        total_timeout=None,
     ) -> Path:
+        """Download with an optional total budget (default at least 30 minutes).
+
+        The lookup/session has one owner. With no Qt application, cancellation
+        polls the response body; initial headers still use requests' timeout.
+        """
         dest = Path(dest_dir)
         _raise_if_cancelled(cancel_event)
         if level is None:
@@ -293,13 +301,22 @@ class LevelLookup:
             raise LookupError("该谱面没有可下载文件")
         target: Path | None = None
         completed = False
+        response = None
+        transport_scope = None
         try:
+            from .download_transport import download_session
+            transport_scope = download_session(
+                self.session, cancel_event,
+                max(1800.0, self.timeout) if total_timeout is None else total_timeout,
+            )
+            transport_scope.__enter__()
             response = self.session.get(
                 link,
                 timeout=self.timeout,
                 allow_redirects=True,
                 stream=True,
             )
+            _raise_if_cancelled(cancel_event)
             if response.status_code in (401, 403):
                 raise LookupError("下载被拒绝：该谱面可能需要登录")
             if response.status_code != 200:
@@ -386,11 +403,24 @@ class LevelLookup:
             if callable(stage):
                 stage("done")
             return target
-        except requests.RequestException as exc:
+        except TransportCancelled:
+            raise DownloadCancelled("下载已取消") from None
+        except (requests.RequestException, TransportError) as exc:
+            _raise_if_cancelled(cancel_event)
             raise LookupError(f"下载失败：{exc}") from exc
         except OSError as exc:
+            _raise_if_cancelled(cancel_event)
             raise LookupError(f"无法写入谱面文件：{exc}") from exc
         finally:
+            if transport_scope is not None:
+                transport_scope.__exit__(None, None, None)
+            if response is not None:
+                close = getattr(response, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        pass
             if not completed and target is not None:
                 try:
                     target.unlink()

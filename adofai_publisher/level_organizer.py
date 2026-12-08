@@ -3,6 +3,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -17,6 +18,8 @@ from .ard_parser import parse_ard
 from .level_library import ARCHIVE_SUFFIXES, LevelLibraryDB
 from .level_paths import entry_band, entry_category, target_chart_folder
 from .models import LevelInfo
+
+logger = logging.getLogger(__name__)
 
 STATUS_LABELS = {
     "move": "可移动",
@@ -1055,10 +1058,15 @@ def latest_manifest(history_dir: Path | str) -> Path | None:
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
+            logger.warning("整理记录读取失败，原文件保留：%s", path)
+            continue
+        if not isinstance(payload, dict):
+            logger.warning("忽略格式异常的整理记录，原文件保留：%s", path)
             continue
         items = payload.get("items")
         if isinstance(items, list) and any(
-            isinstance(item, dict) and item.get("status") in _RECOVERABLE
+            isinstance(item, dict) and isinstance(item.get("status"), str)
+            and item["status"] in _RECOVERABLE
             for item in items
         ):
             return path
@@ -1074,10 +1082,20 @@ def list_organize_manifests(history_dir: Path | str) -> list[dict[str, Any]]:
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
+            logger.warning("整理记录读取失败，原文件保留：%s", path)
+            continue
+        if not isinstance(payload, dict):
+            logger.warning("忽略格式异常的整理记录，原文件保留：%s", path)
             continue
         items = payload.get("items")
         if not isinstance(items, list):
+            logger.warning("忽略条目格式异常的整理记录，原文件保留：%s", path)
             continue
+        valid_items = [row for row in items if isinstance(row, dict)
+                       and isinstance(row.get("status", "pending"), str)]
+        if len(valid_items) != len(items):
+            logger.warning("整理记录含异常条目，保留原文件并读取其余记录：%s", path)
+        items = valid_items
         counts: dict[str, int] = {}
         for row in items:
             if not isinstance(row, dict):

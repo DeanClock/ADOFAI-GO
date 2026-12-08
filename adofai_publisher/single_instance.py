@@ -146,9 +146,17 @@ class SingleInstanceGuard:
             if result != _WAIT_TIMEOUT:
                 error = ctypes.get_last_error()
                 raise ctypes.WinError(error or 31)
-            self.duplicate = True
             if not self._native.kernel.SetEvent(self._event):
                 raise ctypes.WinError(ctypes.get_last_error())
+            # The owner may have exited after the busy probe. Acquisition is
+            # atomic: another contender cannot share ownership with this GUI.
+            result = self._native.kernel.WaitForSingleObject(self._mutex, 50)
+            if result in (_WAIT_OBJECT_0, _WAIT_ABANDONED):
+                self._owns_mutex = True
+                return True
+            if result != _WAIT_TIMEOUT:
+                raise ctypes.WinError(ctypes.get_last_error() or 31)
+            self.duplicate = True
             self.close()
             return False
         except Exception:
