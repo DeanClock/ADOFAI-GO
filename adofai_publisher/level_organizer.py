@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import uuid
+import zipfile
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -15,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .ard_parser import parse_ard
-from .level_library import ARCHIVE_SUFFIXES, LevelLibraryDB
+from .level_library import LevelLibraryDB, is_archive_source
 from .level_paths import entry_band, entry_category, target_chart_folder
 from .models import LevelInfo
 
@@ -215,7 +216,7 @@ def _safe_chain(path: Path) -> None:
 
 def _entry_unit(entry: dict[str, Any]) -> tuple[str, Path]:
     path = Path(str(entry.get("path") or ""))
-    if path.suffix.lower() in ARCHIVE_SUFFIXES:
+    if is_archive_source(path):
         return "archive", path
     return "directory", Path(str(entry.get("folder") or path.parent))
 
@@ -436,7 +437,8 @@ def _row_paths(row: dict[str, Any], root: Path) -> tuple[Path, Path, Path, Path]
     if target.resolve() == root.resolve() or not _within(target, root):
         raise ValueError("目标目录超出谱面根目录")
     if unit_type == "archive":
-        if (source_path.suffix.lower() not in ARCHIVE_SUFFIXES
+        actual_path = source_path if source_path.exists() else target_path
+        if (not is_archive_source(actual_path)
                 or source_path.parent.resolve() != source.resolve()
                 or target_path.parent.resolve() != target.resolve()
                 or source_path.name != target_path.name):
@@ -444,7 +446,8 @@ def _row_paths(row: dict[str, Any], root: Path) -> tuple[Path, Path, Path, Path]
         if _overlap(source_path, target):
             raise ValueError("压缩包源位置与目标目录重叠")
     else:
-        if row.get("unit_type") and source_path.suffix.lower() in ARCHIVE_SUFFIXES:
+        actual_path = source_path if source_path.exists() else target_path
+        if row.get("unit_type") and is_archive_source(actual_path):
             raise ValueError("压缩包不能按目录移动")
         if _overlap(source, target):
             raise ValueError("源目录与目标目录不能互相包含")
@@ -555,6 +558,8 @@ def _file_digest(path: Path, cancel_event=None) -> str:
 def _archive_identity(path: Path, cancel_event=None) -> dict[str, Any]:
     _check_cancel(cancel_event)
     identity = _file_id(path)
+    if path.suffix.lower() == ".ard" and not zipfile.is_zipfile(path):
+        raise ValueError("压缩包损坏或无法验证，不能整理")
     before = path.stat()
     digest = _file_digest(path, cancel_event=cancel_event)
     after = path.stat()

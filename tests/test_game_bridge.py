@@ -49,12 +49,18 @@ def test_chart_file_from_entry_accepts_path_and_falls_back(tmp_path):
     )
 
 
-def test_chart_file_from_entry_rejects_archive(tmp_path):
-    archive = tmp_path / "Song.ard"
-    archive.write_bytes(b"ard")
+@pytest.mark.parametrize("suffix", (".ard", ".zip", ".adozip"))
+def test_chart_file_from_entry_rejects_archive(tmp_path, suffix):
+    archive = tmp_path / f"Song{suffix}"
+    archive.write_bytes(b"archive")
 
-    with pytest.raises(game_bridge.GameBridgeError, match="压缩包"):
+    with pytest.raises(game_bridge.GameBridgeError) as exc_info:
         game_bridge.chart_file_from_entry({"path": str(archive)})
+
+    assert str(exc_info.value) == (
+        "这条记录还是压缩包，游戏编辑器不能直接打开。\n"
+        "请先手动解压，再在谱面库重新导入解压后的目录。"
+    )
 
 
 def test_ensure_bridge_mod_copies_source(tmp_path, monkeypatch):

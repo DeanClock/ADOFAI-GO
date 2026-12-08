@@ -1415,6 +1415,12 @@ class ChartDetailDialog(QDialog):
         self._variant_buttons: dict[str, QPushButton] = {}
         self._variant_marks: dict[str, QLabel] = {}
         self._variant_status: QLabel | None = None
+        self._variant_frame: QFrame | None = None
+        self._variant_layout = layout
+        self._variant_location = (
+            str((item.entry or {}).get("folder") or ""),
+            str((item.entry or {}).get("path") or ""),
+        )
         self._tuf_hint: QLabel | None = None
         self._row_labels: dict[str, QLabel] = {}
 
@@ -1485,6 +1491,7 @@ class ChartDetailDialog(QDialog):
         layout.addLayout(grid)
         self._apply_row_values()
 
+        self._variant_index = layout.count()
         self._build_variant_section(layout)
 
         self._build_bind_section(layout)
@@ -1842,7 +1849,12 @@ class ChartDetailDialog(QDialog):
         self._apply_meta_hint()
         self._apply_row_values()
         self._apply_tuf_section()
-        self._apply_variant_marks()
+        location = (str(entry.get("folder") or ""), str(entry.get("path") or ""))
+        if location != self._variant_location:
+            self._rebuild_variant_section()
+            self._variant_location = location
+        else:
+            self._apply_variant_marks()
         if self._variant_status is not None:
             self._variant_status.setText("")
             self._variant_status.hide()
@@ -1863,6 +1875,23 @@ class ChartDetailDialog(QDialog):
         self._tuf_hint.show()
 
     # --- 谱面变体 -----------------------------------------------------------
+
+    def _rebuild_variant_section(self) -> None:
+        for button in self._variant_buttons.values():
+            button.clicked.disconnect()
+        if self._variant_frame is not None:
+            self._variant_frame.hide()
+            self._variant_layout.removeWidget(self._variant_frame)
+            self._variant_frame.deleteLater()
+        self._variant_frame = None
+        self._variants = []
+        self._variant_buttons = {}
+        self._variant_marks = {}
+        self._variant_status = None
+        self._build_variant_section(self._variant_layout)
+        if self._variant_frame is not None:
+            self._variant_layout.removeWidget(self._variant_frame)
+            self._variant_layout.insertWidget(self._variant_index, self._variant_frame)
 
     def _build_variant_section(self, layout: QVBoxLayout) -> None:
         key = str((self.item.entry or {}).get("key") or "")
@@ -1890,6 +1919,7 @@ class ChartDetailDialog(QDialog):
         self._variants = variants
 
         frame = QFrame()
+        self._variant_frame = frame
         frame.setObjectName("FilterPanel")
         box = QVBoxLayout(frame)
         box.setContentsMargins(12, 10, 12, 10)

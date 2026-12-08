@@ -28,6 +28,7 @@ adofai_publisher/
   config.py            # 设置、默认值与数据目录
   histdb.py            # 历史记录 JSON 数据库
   levellookup.py       # TUF 谱面查询与谱面安装
+  archive_extract.py   # 压缩包安全验证、staging 与无覆盖解压落位
   tuf_browse.py        # TUF 在线浏览、筛选与分页
   tuf_review.py        # TUF 投稿审核状态读取
   tuf_submitter.py     # TUF 提交接口
@@ -125,6 +126,7 @@ python run.py --page styleguide    # 隐藏样张页，集中展示全部控件�
 .\tools\preview_ui.cmd
 .\tools\preview_ui.cmd --page workspace --stage publish
 .\tools\preview_ui.cmd --page settings --tab appearance
+.\tools\preview_ui.cmd --page settings --tab about
 ```
 
 每次启动都会新建独立临时资料，保存外观只影响该次验收目录。可通过 `--theme light`、
@@ -319,6 +321,7 @@ v0.17.25 时全量测试全部通过（含 1–2 项按本机资源自动跳过�
 - 文案模板渲染与工作台快捷词条
 - 设置项默认值、旧版/未知键兼容与热键、发布模式迁移
 - 下载队列状态、下载面板与谱面安装 / 解压 / 归类
+- 压缩包安全解压：路径/类型/大小/CRC/压缩比校验、staging 原子落位、取消与清理归属
 - 谱面解析容错：旧版 pathData、逗号修复、裸控制字符、变体与自动砖
 - 批量绑定的数值匹配与保守兜底
 - Bridge 谱面开打、UMM 安装与 mod 管理、OBS 录制辅助

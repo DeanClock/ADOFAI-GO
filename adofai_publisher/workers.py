@@ -37,6 +37,12 @@ from .browser import (
     redact_secrets,
 )
 from .ard_parser import parse_ard
+from .archive_extract import (
+    ArchiveExtractionCancelled,
+    ArchiveExtractionError,
+    discard_created_extraction,
+    extract_chart_archive,
+)
 from .adofaitools import (
     ADOFAI_TOOLS_BASE,
     ADOFAI_TOOLS_LOGIN_URL,
@@ -56,6 +62,7 @@ from .game_bridge import (
 from .level_library import (
     LevelLibraryDB,
     ScanCancelled,
+    is_archive_source,
     local_fields_from_profile,
     parse_chart_source,
 )
@@ -1065,10 +1072,12 @@ class LevelScanWorker(QObject):
     def __init__(
         self, library_path: str, directory: str, *,
         cancel_event: threading.Event | None = None,
+        extract_archives: bool = False,
     ) -> None:
         super().__init__()
         self.library_path = library_path
         self.directory = directory
+        self.extract_archives = extract_archives
         self._cancel_event = cancel_event or threading.Event()
         self._terminal_lock = threading.Lock()
         self._committing = False
@@ -1084,13 +1093,66 @@ class LevelScanWorker(QObject):
             raise ScanCancelled("谱面扫描已取消")
 
     def run(self) -> None:
+        extractions = []
+        prepared_archives = {}
+        committed = False
         try:
             self._check_cancelled()
             db = LevelLibraryDB(
                 self.library_path, save_migration=False, cancel_event=self._cancel_event,
             )
             self._check_cancelled()
-            result = db.scan(self.directory, cancel_event=self._cancel_event)
+            def prepare_archive(archive: Path) -> Any:
+                self._check_cancelled()
+                try:
+                    extraction = extract_chart_archive(
+                        archive, cancel_event=self._cancel_event,
+                    )
+                except ArchiveExtractionCancelled as exc:
+                    raise ScanCancelled(str(exc)) from exc
+                extractions.append(extraction)
+                prepared_archives[str(archive)] = extraction
+                return extraction
+
+            result = db.scan(
+                self.directory, cancel_event=self._cancel_event,
+                **({"archive_prepare": prepare_archive} if self.extract_archives else {}),
+            )
+            if self.extract_archives:
+                for key, entry in list(result.items()):
+                    self._check_cancelled()
+                    archive = Path(str(entry.get("path") or ""))
+                    if not is_archive_source(archive):
+                        continue
+                    extraction = None
+                    try:
+                        extraction = prepared_archives[str(archive)]
+                        self._check_cancelled()
+                        migrated = db.apply_archive_extraction(key, extraction)
+                    except ArchiveExtractionCancelled as exc:
+                        raise ScanCancelled(str(exc)) from exc
+                    except (ArchiveExtractionError, OSError, ValueError, KeyError) as exc:
+                        self._check_cancelled()
+                        message = f"自动解压失败：{archive}：{exc}"
+                        result.extract_errors.append(message)
+                        result.scan_errors.append(message)
+                        if extraction is not None:
+                            _discard_extraction(extraction)
+                            extractions.remove(extraction)
+                        continue
+                    result.pop(key, None)
+                    for previous_key, previous_entry in list(result.items()):
+                        if previous_entry.get("path") == str(extraction.main_path):
+                            result.pop(previous_key, None)
+                    result[migrated["key"]] = migrated
+                    result.extracted_count += 1
+                migrated_folders = {
+                    str(Path(str(entry.get("path") or "")).parent) for entry in result.values()
+                }
+                for extraction in list(extractions):
+                    if str(extraction.main_path.parent) not in migrated_folders:
+                        _discard_extraction(extraction)
+                        extractions.remove(extraction)
             payload = {
                 "count": len(result),
                 "created": getattr(result, "created_count", len(result)),
@@ -1098,6 +1160,8 @@ class LevelScanWorker(QObject):
                 "failed": getattr(result, "failed_count", 0),
                 "skipped": getattr(result, "skipped_count", 0),
                 "scan_errors": list(getattr(result, "scan_errors", ())),
+                "extracted": getattr(result, "extracted_count", 0),
+                "extract_errors": list(getattr(result, "extract_errors", ())),
                 "directory": self.directory,
             }
             # 最终提交开始后不再接收取消；锁不跨文件 I/O，避免阻塞界面。
@@ -1105,7 +1169,12 @@ class LevelScanWorker(QObject):
                 self._check_cancelled()
                 self._committing = True
             db.save()
+            committed = True
         except Exception as exc:
+            if not committed:
+                for extraction in reversed(extractions):
+                    _discard_extraction(extraction)
+                extractions.clear()
             with self._terminal_lock:
                 if self._terminal:
                     return
@@ -1123,6 +1192,92 @@ class LevelScanWorker(QObject):
                     return
                 self._terminal = True
             self.finished.emit(payload)
+        finally:
+            if not committed:
+                for extraction in reversed(extractions):
+                    _discard_extraction(extraction)
+
+
+def _discard_extraction(extraction: Any) -> None:
+    if extraction.created and not discard_created_extraction(extraction):
+        logging.getLogger("adofai").warning(
+            "自动解压目录未能安全清理，已保留供检查：%s", extraction.folder,
+        )
+
+
+class ChartArchiveWorker(QObject):
+    finished = Signal(dict)
+    failed = Signal(str)
+    cancelled = Signal(str)
+
+    def __init__(
+        self, library_path: str, archive: str, *,
+        expected_entry: dict[str, Any] | None = None,
+        level: LevelInfo | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__()
+        self.library_path = library_path
+        self.archive = archive
+        self.expected_entry = deepcopy(expected_entry)
+        self.level = deepcopy(level)
+        self.extra = deepcopy(extra or {})
+        self._cancel_event = threading.Event()
+        self._terminal_lock = threading.Lock()
+        self._committing = False
+        self._terminal = False
+
+    def cancel(self) -> None:
+        with self._terminal_lock:
+            if not self._committing and not self._terminal:
+                self._cancel_event.set()
+
+    def run(self) -> None:
+        extraction = None
+        committed = False
+        try:
+            self._check_cancelled()
+            db = LevelLibraryDB(
+                self.library_path, save_migration=False, cancel_event=self._cancel_event,
+            )
+            if self.expected_entry is not None:
+                key = str(self.expected_entry.get("key") or "")
+                if db.get(key) != self.expected_entry:
+                    raise ValueError("谱面条目已变化，请刷新后重试")
+            else:
+                if self.level is None:
+                    raise ValueError("缺少待入库谱面信息")
+                entry = db.upsert(self.level, self.archive, self.extra)
+                key = str(entry["key"])
+            extraction = extract_chart_archive(self.archive, cancel_event=self._cancel_event)
+            self._check_cancelled()
+            entry = db.apply_archive_extraction(key, extraction)
+            with self._terminal_lock:
+                self._check_cancelled()
+                self._committing = True
+            db.save()
+            committed = True
+            self._terminal = True
+            self.finished.emit({"entry": deepcopy(entry), "path": str(extraction.main_path)})
+        except Exception as exc:
+            if extraction is not None and not committed:
+                _discard_extraction(extraction)
+                extraction = None
+            self._terminal = True
+            if not self._committing and (
+                isinstance(exc, (ArchiveExtractionCancelled, ScanCancelled))
+                or self._cancel_event.is_set()
+            ):
+                self.cancelled.emit("谱面解压已取消")
+            else:
+                self.failed.emit(str(exc))
+        finally:
+            if extraction is not None and not committed:
+                _discard_extraction(extraction)
+
+    def _check_cancelled(self) -> None:
+        if self._cancel_event.is_set():
+            raise ScanCancelled("谱面解压已取消")
 
 
 class LevelOrganizePreviewWorker(QObject):

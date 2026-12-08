@@ -110,7 +110,7 @@ def chart_file_from_entry(entry: Mapping[str, Any]) -> Path:
         if suffix in (".ard", ".zip", ".adozip"):
             raise GameBridgeError(
                 "这条记录还是压缩包，游戏编辑器不能直接打开。\n"
-                "请先在「磁盘整理」里解压成谱面文件夹，再试一次。"
+                "请先手动解压，再在谱面库重新导入解压后的目录。"
             )
     raise GameBridgeError(
         "没有找到可打开的 .adofai 文件。\n"

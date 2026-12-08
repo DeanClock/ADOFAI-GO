@@ -46,6 +46,7 @@ from ..copy_snippets import (
     insert_snippet,
     normalize_copy_snippets,
 )
+from ..disclaimer import DISCLAIMER_TEXT, DISCLAIMER_TITLE
 from ..download_tasks import format_bytes
 from ..models import (
     JUDGEMENT_FIELDS,
@@ -2866,7 +2867,7 @@ class SettingsPage(QWidget):
         self.organize_levels = QCheckBox("下载时按难度分类存放\n（P / P14 / 曲名）")
         form.addRow("", self.organize_levels)
         self.auto_extract_levels = QCheckBox(
-            "TUF 下载后自动解压成文件夹\n（不保留压缩包）"
+            "下载或导入的压缩包自动解压入库\n（保留原压缩包；同名冲突不覆盖）"
         )
         form.addRow("", self.auto_extract_levels)
         form = QFormLayout()
@@ -3169,7 +3170,7 @@ class SettingsPage(QWidget):
         self.update_card.body.addWidget(self.update_progress_panel)
         outer.addWidget(self.update_card)
 
-        about_card = Card("关于", "本地运行，不上传任何第三方服务器。")
+        about_card = Card("关于", "本地管理资料，按所用功能连接相应平台。")
         about_version_row = QHBoxLayout()
         about_version_row.addWidget(_label("版本", "Muted"))
         about_version_row.addWidget(_label(f"v{__version__}", "Value"))
@@ -3192,6 +3193,24 @@ class SettingsPage(QWidget):
         self.about_author_links.setAccessibleName("原作者 DeanClock，B站个人空间和 GitHub 项目")
         about_author_row.addWidget(self.about_author_links, 1)
         about_card.body.addLayout(about_author_row)
+        about_thanks_row = QHBoxLayout()
+        about_thanks_row.addWidget(_label("鸣谢", "Muted"), 0, Qt.AlignmentFlag.AlignTop)
+        self.about_acknowledgements = _label(
+            "感谢 usr-5F、无可救药sensei、阿门天天祷、月正向山倾 参与测试，"
+            "为问题发现与体验改进提供宝贵反馈。",
+            "Value",
+        )
+        self.about_acknowledgements.setWordWrap(True)
+        about_thanks_row.addWidget(self.about_acknowledgements, 1)
+        about_card.body.addLayout(about_thanks_row)
+        about_actions = QHBoxLayout()
+        self.disclaimer_button = QPushButton(DISCLAIMER_TITLE)
+        self.disclaimer_button.setObjectName("GhostButton")
+        self.disclaimer_button.setAutoDefault(True)
+        self.disclaimer_button.clicked.connect(self._show_disclaimer)
+        about_actions.addWidget(self.disclaimer_button)
+        about_actions.addStretch(1)
+        about_card.body.addLayout(about_actions)
         outer.addWidget(about_card)
         outer.addStretch(1)
 
@@ -3365,6 +3384,45 @@ class SettingsPage(QWidget):
                 card.setVisible(key == tab)
         self._scroll_area.verticalScrollBar().setValue(0)
         return True
+
+    def _show_disclaimer(self) -> None:
+        dialog = QDialog(self)
+        dialog.setObjectName("DisclaimerDialog")
+        dialog.setWindowTitle(DISCLAIMER_TITLE)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(22, 20, 22, 18)
+        layout.setSpacing(12)
+        title = _label(DISCLAIMER_TITLE, "CardTitle")
+        title.setWordWrap(True)
+        layout.addWidget(title)
+        text = QPlainTextEdit(dialog)
+        text.setObjectName("DisclaimerText")
+        text.setAccessibleName(DISCLAIMER_TITLE)
+        text.setReadOnly(True)
+        text.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+            | Qt.TextInteractionFlag.TextSelectableByKeyboard
+        )
+        text.setPlainText(DISCLAIMER_TEXT)
+        layout.addWidget(text, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        close_button = buttons.button(QDialogButtonBox.StandardButton.Close)
+        close_button.setText("关闭")
+        close_button.setObjectName("GhostButton")
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        available = screen.availableGeometry() if screen is not None else QRect(0, 0, 800, 640)
+        dialog.resize(
+            min(760, max(1, available.width() - 48)),
+            min(620, max(1, available.height() - 48)),
+        )
+        dialog.move(available.center() - dialog.rect().center())
+        text.setFocus()
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
 
     def _browse_background(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "选择静态背景", "", "图片 (*.png *.jpg *.jpeg *.webp);;所有文件 (*.*)")

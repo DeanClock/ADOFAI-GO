@@ -1,4 +1,5 @@
 import json
+import zipfile
 from copy import deepcopy
 from pathlib import Path
 
@@ -25,6 +26,91 @@ def _local(db, folder, song="Local Song"):
 
 def _level(tuf_id=4521, song="Bound Song"):
     return LevelInfo(tuf_id=tuf_id, song=song, difficulty="P10", tags=[{"id": 1, "name": "remote"}])
+
+
+@pytest.mark.parametrize("kind", ["archive", "directory"])
+def test_scan_keeps_existing_bound_tuf_at_another_live_location(tmp_path, kind):
+    db = LevelLibraryDB(tmp_path / "library.json")
+    original = _local(db, tmp_path / "Existing")
+    bound = db.bind_tuf(original["key"], LevelInfo(
+        tuf_id=12345, song="TUF Song", artist="TUF Artist", charter="TUF Charter",
+        difficulty="P10", base_score=12.5, dl_link="https://example.test/chart.zip",
+        tags=[{"id": 1, "name": "remote"}], raw={"id": 12345},
+    ))
+    db.assign_collection(bound["key"], "原有合集")
+    bound["review_note"] = "Keep original note"
+    before = deepcopy(bound)
+    root = tmp_path / "Import"
+    if kind == "archive":
+        root.mkdir()
+        imported = root / "#12345.zip"
+        with zipfile.ZipFile(imported, "w") as archive:
+            archive.writestr("level.adofai", json.dumps({
+                "angleData": [0, 90], "settings": {"song": "Imported Song"},
+            }))
+    else:
+        imported = _chart(root / "Imported (12345)", "Imported Song")
+
+    result = db.scan(root)
+
+    duplicate_key = f"tuf:12345:{db._local_key({}, imported.parent, imported)}"
+    assert len(db.all()) == 2
+    assert (result.created_count, result.updated_count) == (1, 0)
+    assert db.get("tuf:12345") == before
+    assert Path(before["path"]).is_file()
+    duplicate = db.get(duplicate_key)
+    assert duplicate["path"] == str(imported)
+    assert Path(duplicate["path"]).is_file()
+    assert duplicate["tuf_id"] == 12345
+    assert duplicate["tuf_bound"] is False
+    assert duplicate["song"] == "Imported Song"
+    assert duplicate["tags"] == []
+    assert duplicate["raw"] == {}
+    db.save()
+
+    reloaded = LevelLibraryDB(db.path)
+    again = reloaded.scan(root)
+
+    assert len(reloaded.all()) == 2
+    assert (again.created_count, again.updated_count) == (0, 1)
+    assert reloaded.get("tuf:12345") == before
+    assert reloaded.get(duplicate_key)["path"] == str(imported)
+    assert reloaded.get(duplicate_key)["tuf_bound"] is False
+
+
+def test_scan_reuses_bound_tuf_when_original_path_is_missing(tmp_path):
+    db = LevelLibraryDB(tmp_path / "library.json")
+    original = _local(db, tmp_path / "Existing")
+    bound = db.bind_tuf(original["key"], _level())
+    root = tmp_path / "Import"
+    root.mkdir()
+    moved = root / "Song (4521).adofai"
+    Path(bound["path"]).rename(moved)
+
+    result = db.scan(root)
+
+    assert len(db.all()) == 1
+    assert (result.created_count, result.updated_count) == (0, 1)
+    assert db.get("tuf:4521")["path"] == str(moved)
+    assert db.get("tuf:4521")["song"] == "Bound Song"
+    assert db.get("tuf:4521")["tuf_bound"] is True
+
+
+def test_download_reuses_bound_tuf_at_another_live_location(tmp_path):
+    db = LevelLibraryDB(tmp_path / "library.json")
+    original = _local(db, tmp_path / "Existing")
+    bound = db.bind_tuf(original["key"], _level())
+    downloaded = _chart(tmp_path / "Downloaded")
+
+    updated = db.upsert(_level(), downloaded, {
+        "folder": str(downloaded.parent), "source": "download",
+    })
+
+    assert len(db.all()) == 1
+    assert updated["key"] == bound["key"]
+    assert updated["path"] == str(downloaded)
+    assert updated["tuf_bound"] is True
+    assert Path(bound["path"]).is_file()
 
 
 def test_scan_bind_save_reload_organize_and_undo(tmp_path):

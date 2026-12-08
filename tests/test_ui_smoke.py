@@ -2825,14 +2825,12 @@ def test_main_window_open_chart_in_game_rejects_archive(tmp_path, monkeypatch):
     window = MainWindow(Settings(tmp_path / "settings.json"))
     archive = tmp_path / "levels" / "Song.ard"
     archive.parent.mkdir(parents=True)
-    archive.write_bytes(b"ard")
-    entry = {
-        "key": f"file:{archive}".lower(),
-        "path": str(archive),
-        "folder": str(archive.parent),
-        "song": "Song",
-        "difficulty": "P10",
-    }
+    archive.write_bytes(b"PK\x03\x04truncated")
+    entry = window.library_db.upsert(
+        LevelInfo(song="Song", difficulty="P10"), archive,
+        {"folder": str(archive.parent)},
+    )
+    window.library_db.save()
     item = ChartItem(
         level=LevelInfo.from_dict(entry),
         source="local",
@@ -2845,10 +2843,18 @@ def test_main_window_open_chart_in_game_rejects_archive(tmp_path, monkeypatch):
         "adofai_publisher.ui.main_window.QMessageBox.critical",
         staticmethod(lambda parent, title, text: errors.append(text)),
     )
+    captured = []
+    monkeypatch.setattr(
+        window, "_start_worker", lambda worker, **callbacks: captured.append((worker, callbacks)),
+    )
 
     window._open_chart_in_game(item)
+    worker, callbacks = captured[0]
+    worker.failed.connect(callbacks["on_failed"])
+    worker.run()
 
-    assert errors and "压缩包" in errors[0]
+    assert len(errors) == 1
+    assert "压缩包解压或入库失败" in errors[0]
     window.close()
     app.processEvents()
 

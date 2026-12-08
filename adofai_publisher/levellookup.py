@@ -1,11 +1,11 @@
 from __future__ import annotations
 
+import os
 import re
 import shutil
-import stat
 import time
 import zipfile
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any, BinaryIO
 from urllib.parse import urlparse
 
@@ -13,7 +13,15 @@ import requests
 
 from .lookup_transport import TransportCancelled, TransportError
 
-from .ard_parser import _decode_chart_payload, find_chart_member
+from .archive_extract import (
+    ArchiveDestinationConflict,
+    ArchiveExtractionCancelled,
+    ArchiveExtractionError,
+    extract_chart_archive,
+    is_archive_candidate,
+    is_chart_archive,
+)
+from .ard_parser import _decode_chart_payload
 from .level_paths import chart_folder
 from .models import LevelInfo
 
@@ -340,13 +348,25 @@ class LevelLookup:
                     first = piece
                     break
             suffix = _download_suffix(response, first)
-            candidate = build_level_path(
-                dest,
-                level,
-                filename_template,
-                organize=organize,
-                package_suffix=suffix,
-            )
+            archive_candidate = first.startswith(b"PK") or Path(
+                urlparse(str(getattr(response, "url", ""))).path,
+            ).suffix.lower() in ARCHIVE_SUFFIXES
+            if extract and archive_candidate:
+                base = _extraction_base(dest, level, organize)
+                base.parent.mkdir(parents=True, exist_ok=True)
+                candidate = base.parent / _safe_filename(
+                    _render_filename(filename_template or FALLBACK_FILENAME, level),
+                    level,
+                    suffix=suffix or ".zip",
+                )
+            else:
+                candidate = build_level_path(
+                    dest,
+                    level,
+                    filename_template,
+                    organize=organize,
+                    package_suffix=suffix,
+                )
             # 候选路径可能已被另一下载占用；独占创建成功后才拥有清理权限。
             target, handle = _reserve_download_file(candidate)
             total = 0
@@ -378,12 +398,13 @@ class LevelLookup:
                 head = handle.read(8)
             if head[:3] == b"\xef\xbb\xbf":
                 head = head[3:]
-            if not (head.startswith(b"PK") or head[:1] in (b"{", b"[")):
+            if not (head.startswith(b"PK") or head[:1] in (b"{", b"[")) and not (extract and archive_candidate):
                 raise LookupError("下载内容不是有效的谱面文件")
-            if extract and zipfile.is_zipfile(target):
+            if extract and (archive_candidate or is_chart_archive(target)):
                 _raise_if_cancelled(cancel_event)
                 if callable(stage):
                     stage("extract")
+                completed = True
                 extracted = extract_level_to_library(
                     target,
                     dest,
@@ -391,11 +412,6 @@ class LevelLookup:
                     organize=organize,
                     cancel_event=cancel_event,
                 )
-                try:
-                    target.unlink()
-                except OSError:
-                    pass
-                completed = True
                 if callable(stage):
                     stage("done")
                 return extracted
@@ -578,7 +594,7 @@ def install_level_file(
 ) -> Path:
     """把预览缓存中的谱面安装到本地库，压缩包可按设置解压。"""
     source_path = Path(source)
-    if extract and zipfile.is_zipfile(source_path):
+    if extract and is_archive_candidate(source_path):
         return extract_level_to_library(
             source_path,
             dest_dir,
@@ -604,148 +620,45 @@ def extract_level_to_library(
     """把压缩包解压到归类后的谱面文件夹，返回主 .adofai 路径。"""
     _raise_if_cancelled(cancel_event)
     source_path = Path(source)
-    if not zipfile.is_zipfile(source_path):
+    if not is_archive_candidate(source_path):
         return source_path
-    dest_root = Path(dest_dir)
+    base = _extraction_base(Path(dest_dir), level, organize)
+    for counter in range(10_001):
+        _raise_if_cancelled(cancel_event)
+        folder = base if counter == 0 else base.with_name(f"{base.name}-{counter}")
+        if os.path.lexists(folder):
+            continue
+        try:
+            return extract_level_archive(source_path, folder, cancel_event=cancel_event)
+        except ArchiveDestinationConflict:
+            continue
+    raise LookupError("找不到可用的解压目录")
+
+
+def _extraction_base(dest_root: Path, level: LevelInfo, organize: bool) -> Path:
     if organize:
-        base = chart_folder(dest_root, level)
-    else:
-        base = dest_root / _safe_folder_name(level.song or f"level_{level.tuf_id or 'unknown'}")
-    folder = _prepare_extract_folder(base, source_path)
-    try:
-        empty_before = not folder.exists() or not any(folder.iterdir())
-    except OSError:
-        empty_before = not folder.exists()
-    try:
-        folder.mkdir(parents=True, exist_ok=True)
-        return extract_level_archive(
-            source_path,
-            folder,
-            cancel_event=cancel_event,
-        )
-    except Exception:
-        if empty_before:
-            shutil.rmtree(folder, ignore_errors=True)
-        raise
+        return chart_folder(dest_root, level)
+    return dest_root / _safe_folder_name(level.song or f"level_{level.tuf_id or 'unknown'}")
 
 
 def extract_level_archive(source, destination, cancel_event=None) -> Path:
-    """安全解压谱面包；若压缩包只有一个顶层目录则自动拍平。"""
-    _raise_if_cancelled(cancel_event)
-    source_path = Path(source)
-    folder = Path(destination)
+    """用统一安全核心解压，保留下载层的错误与取消语义。"""
     try:
-        archive = zipfile.ZipFile(source_path)
-    except (zipfile.BadZipFile, OSError) as exc:
-        raise LookupError(f"压缩包无法读取：{exc}") from exc
-    with archive:
-        infos = [info for info in archive.infolist() if not info.is_dir()]
-        names = [info.filename.replace("\\", "/") for info in infos]
-        main_name = find_chart_member(names)
-        if not main_name:
-            raise LookupError("压缩包里没有找到 .adofai 主谱面")
-        wrapper = _archive_wrapper(names)
-        root = folder.resolve()
-        main_path: Path | None = None
-        for info, name in zip(infos, names):
-            _raise_if_cancelled(cancel_event)
-            relative = _archive_relative(name, wrapper)
-            if relative is None:
-                continue
-            if _is_symlink(info):
-                continue
-            target = folder / relative
-            try:
-                resolved = target.resolve()
-            except OSError as exc:
-                raise LookupError(f"压缩包路径无法解析：{exc}") from exc
-            if not resolved.is_relative_to(root):
-                raise LookupError("压缩包包含不安全的路径")
-            try:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with archive.open(info) as reader, open(target, "wb") as writer:
-                    while True:
-                        _raise_if_cancelled(cancel_event)
-                        chunk = reader.read(1024 * 1024)
-                        if not chunk:
-                            break
-                        writer.write(chunk)
-            except OSError as exc:
-                raise LookupError(f"解压失败：{exc}") from exc
-            if name == main_name:
-                main_path = target
-        if main_path is None or not main_path.is_file():
-            raise LookupError("压缩包解压后没有找到主谱面")
-        return main_path
+        return extract_chart_archive(
+            source, destination=destination, cancel_event=cancel_event,
+        ).main_path
+    except ArchiveExtractionCancelled as exc:
+        raise DownloadCancelled("下载已取消") from exc
+    except ArchiveDestinationConflict:
+        raise
+    except ArchiveExtractionError as exc:
+        raise LookupError(str(exc)) from exc
 
 
 def _safe_folder_name(value: str) -> str:
     keep = "-_.()[]（） "
     cleaned = "".join(ch if ch.isalnum() or ch in keep else "_" for ch in value.strip())
     return cleaned.strip(" .")[:80] or "未命名谱面"
-
-
-def _prepare_extract_folder(base: Path, source: Path) -> Path:
-    if not base.exists():
-        return base
-    if not base.is_dir():
-        return _unique_directory(base)
-    try:
-        entries = [item for item in base.iterdir() if item.resolve() != source.resolve()]
-    except OSError:
-        entries = []
-    if not entries:
-        return base
-    return _unique_directory(base)
-
-
-def _unique_directory(path: Path) -> Path:
-    counter = 1
-    while True:
-        candidate = path.with_name(f"{path.name}-{counter}")
-        if not candidate.exists():
-            return candidate
-        counter += 1
-
-
-def _archive_wrapper(names: list[str]) -> str:
-    parts = [_archive_parts(name) for name in names]
-    parts = [item for item in parts if item]
-    if not parts:
-        return ""
-    first = parts[0][0]
-    if all(len(item) > 1 and item[0] == first for item in parts):
-        return first
-    return ""
-
-
-def _archive_relative(name: str, wrapper: str) -> Path | None:
-    parts = _archive_parts(name)
-    if not parts:
-        return None
-    if wrapper:
-        if parts[0] != wrapper or len(parts) < 2:
-            return None
-        parts = parts[1:]
-    return Path(*parts)
-
-
-def _archive_parts(name: str) -> tuple[str, ...]:
-    raw = name.replace("\\", "/")
-    path = PurePosixPath(raw)
-    parts = tuple(part for part in path.parts if part not in ("", "."))
-    if not parts:
-        return ()
-    if parts[0].lower() in ("__macosx", ".ds_store", "thumbs.db"):
-        return ()
-    if any(part == ".." or ":" in part for part in parts):
-        raise LookupError("压缩包包含不安全的路径")
-    return parts
-
-
-def _is_symlink(info: zipfile.ZipInfo) -> bool:
-    mode = (info.external_attr >> 16) & 0o170000
-    return stat.S_ISLNK(mode)
 
 
 def cookies_to_dict(raw: Any) -> dict[str, str]:

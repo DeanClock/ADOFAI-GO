@@ -23,6 +23,7 @@ from .ard_parser import (
     parse_chart_member,
 )
 from .config import base_dir
+from .archive_extract import ArchiveExtractionCancelled, ArchiveExtractionError, is_archive_candidate
 from .level_paths import category_for_path, classify_difficulty, normalize_collection_name
 from .models import LevelInfo
 
@@ -60,6 +61,10 @@ _GENERIC_CHART_STEMS = frozenset(
 )
 
 _META_SOURCE_FIELDS = (("song", "song"), ("artist", "artist"), ("author", "charter"))
+
+
+def is_archive_source(path: Path | str) -> bool:
+    return is_archive_candidate(path)
 
 _LOCATION_FIELDS = (
     "key",
@@ -216,7 +221,7 @@ def variant_container(entry: dict[str, Any] | None) -> Path | None:
         return None
     raw = str(entry.get("path") or "").strip()
     path = Path(raw) if raw else None
-    if path is not None and path.suffix.lower() in ARCHIVE_SUFFIXES:
+    if path is not None and is_archive_source(path):
         return path
     folder = str(entry.get("folder") or "").strip()
     if folder:
@@ -363,7 +368,7 @@ def _fallback_meta(
     names: list[str] = []
     if member and member.lower().endswith(".adofai"):
         names.append(PurePosixPath(member.replace("\\", "/")).stem)
-    if path.suffix.lower() in ARCHIVE_SUFFIXES:
+    if is_archive_source(path):
         names.insert(0, path.stem)
     elif folder is not None and folder.name:
         names.append(folder.name)
@@ -766,7 +771,7 @@ class LevelLibraryDB:
         tuf = _tuf_id(level)
         if tuf:
             return f"tuf:{tuf}"
-        if path.suffix.lower() in ARCHIVE_SUFFIXES:
+        if is_archive_source(path):
             return f"file:{str(path).lower()}"
         if folder:
             return f"folder:{str(folder).lower()}"
@@ -796,7 +801,7 @@ class LevelLibraryDB:
                         return key
 
         folder_norm = _normalize_location(folder) if folder else ""
-        if not folder_norm or path.suffix.lower() in ARCHIVE_SUFFIXES:
+        if not folder_norm or is_archive_source(path):
             return None
 
         candidates: list[str] = []
@@ -805,7 +810,7 @@ class LevelLibraryDB:
                 continue
             stored_path = str(entry.get("path") or "")
             if stored_path:
-                if Path(stored_path).suffix.lower() in ARCHIVE_SUFFIXES:
+                if is_archive_source(stored_path):
                     # 压缩包按文件区分，不并入同目录的谱面条目。
                     continue
                 if _normalize_location(Path(stored_path).parent) == folder_norm:
@@ -896,6 +901,9 @@ class LevelLibraryDB:
     ) -> str:
         chart = Path(path if path is not None else str(entry.get("path") or ""))
         location = folder if folder is not None else entry.get("folder")
+        stored = Path(str(entry.get("path") or ""))
+        if path is not None and stored.suffix.lower() == chart.suffix.lower() and is_archive_source(stored):
+            return f"file:{str(chart).lower()}"
         return LevelLibraryDB._entry_key({}, chart, location)
 
     def _replacement_key(
@@ -944,10 +952,14 @@ class LevelLibraryDB:
         duplicate = bool(tuf and key.startswith(f"tuf:{tuf}:"))
         if key == self._local_key(entry) and key == self._local_key(updated):
             return key
-        canonical = self._entry_key(updated, Path(path), folder)
+        local = self._local_key(entry, folder, path)
+        canonical = f"tuf:{tuf}" if tuf else local
         if canonical != key and canonical in self._entries:
             duplicate = bool(tuf)
-        return self._replacement_key(updated, key, duplicate=duplicate)
+        new_key = f"{canonical}:{local}" if duplicate and tuf else canonical
+        if new_key != key and new_key in self._entries:
+            raise ValueError(f"目标编号已被条目 {new_key} 占用，未修改谱面库")
+        return new_key
 
     def find_by_folder(self, folder: Path | str) -> tuple[str, dict[str, Any]] | None:
         wanted = str(folder).casefold()
@@ -996,6 +1008,25 @@ class LevelLibraryDB:
         entry["updated_at"] = _now()
         self._entries[new_key] = entry
         return entry
+
+    def apply_archive_extraction(self, key: str, result: Any) -> dict[str, Any]:
+        previous = deepcopy(self._entries), set(self._rekey_sources)
+        original = deepcopy(self._entries[key])
+        try:
+            target = self._entry_at_path(Path(result.main_path))
+            if target is not None and target.get("key") != key:
+                entry = self.merge_entries(key, str(target["key"]))
+                key = str(entry["key"])
+            entry = self.move_entry(key, result.folder, result.main_path)
+            entry = self.set_variant(entry["key"], result.member)
+            if is_tuf_bound(original):
+                for field in ("song", "artist", "charter"):
+                    if field in original:
+                        entry[field] = deepcopy(original[field])
+            return entry
+        except Exception:
+            self._entries, self._rekey_sources = previous
+            raise
 
     def _upsert_bound_entry(
         self,
@@ -1076,6 +1107,19 @@ class LevelLibraryDB:
             level, path, extra.get("folder")
         )
         existing = self._entries.get(key, {})
+        scan_duplicate = bool(
+            extra.get("source") == "scan"
+            and is_tuf_bound(existing)
+            and self._locate_existing_key(level, path, extra.get("folder")) is None
+            and existing.get("path")
+            and Path(existing["path"]).exists()
+        )
+        if scan_duplicate:
+            key = self._replacement_key(
+                dict(data, path=str(path), folder=extra.get("folder")), key,
+                duplicate=True,
+            )
+            existing = {}
         if existing and is_tuf_bound(existing):
             return self._upsert_bound_entry(existing, key, data, path, extra)
 
@@ -1149,7 +1193,9 @@ class LevelLibraryDB:
             and k not in ("folder", "category", "band", "collection", "game_difficulty")
         }
         entry.update(merged)
-        if "tuf_bound" in existing:
+        if scan_duplicate:
+            entry["tuf_bound"] = False
+        elif "tuf_bound" in existing:
             entry["tuf_bound"] = bool(existing["tuf_bound"])
         else:
             entry["tuf_bound"] = _tuf_bound_heuristic(entry)
@@ -1352,6 +1398,7 @@ class LevelLibraryDB:
         directory: Path | str,
         *,
         cancel_event: threading.Event | None = None,
+        archive_prepare: Any = None,
     ) -> ScanResult:
         _check_scan_cancelled(cancel_event)
         # 普通扫描保持旧行为；可取消扫描失败后不能留下可被误保存的半库。
@@ -1359,16 +1406,19 @@ class LevelLibraryDB:
             deepcopy(self._entries), set(self._collection_names), set(self._rekey_sources)
         ) if cancel_event is not None else None
         try:
-            result = self._scan(directory, cancel_event=cancel_event)
+            result = self._scan(
+                directory, cancel_event=cancel_event, archive_prepare=archive_prepare,
+            )
             _check_scan_cancelled(cancel_event)
             return result
-        except ScanCancelled:
+        except (ScanCancelled, ArchiveExtractionCancelled):
             if previous is not None:
                 self._entries, self._collection_names, self._rekey_sources = previous
             raise
 
     def _scan(
         self, directory: Path | str, *, cancel_event: threading.Event | None = None,
+        archive_prepare: Any = None,
     ) -> ScanResult:
         # 不先 resolve：联接根或祖先必须在跟随目标前被拒绝。
         _check_scan_cancelled(cancel_event)
@@ -1412,7 +1462,7 @@ class LevelLibraryDB:
         charts_by_folder: dict[Path, list[Path]] = {}
         for path in files:
             _check_scan_cancelled(cancel_event)
-            if path.suffix.lower() not in ARCHIVE_SUFFIXES:
+            if not is_archive_source(path):
                 charts_by_folder.setdefault(path.parent, []).append(path)
         folders = set(charts_by_folder)
         for folder in sorted(folders):
@@ -1433,19 +1483,38 @@ class LevelLibraryDB:
                 result.failed_count += 1
         copy_budget = _CopyReadBudget(_COPY_SCAN_BYTES)
         for archive in sorted(
-            path for path in files if path.suffix.lower() in ARCHIVE_SUFFIXES
+            path for path in files if is_archive_source(path)
         ):
             _check_scan_cancelled(cancel_event)
             try:
                 _copy_check_ancestors(archive)
                 _copy_snapshot(archive)
-                if _archive_has_extracted_copy(
+                prepared = None
+                if archive_prepare is not None:
+                    try:
+                        prepared = archive_prepare(archive)
+                    except ArchiveExtractionCancelled:
+                        raise
+                    except ArchiveExtractionError as exc:
+                        message = f"自动解压失败：{archive}：{exc}"
+                        result.extract_errors.append(message)
+                        result.scan_errors.append(message)
+                        continue
+                    if (
+                        _archive_has_extracted_copy(
+                            archive, folders, copy_budget, cancel_event=cancel_event,
+                        )
+                        and self._entry_at_path(archive) is None
+                    ):
+                        continue
+                elif _archive_has_extracted_copy(
                     archive, folders, copy_budget, cancel_event=cancel_event,
                 ):
                     continue
                 self._scan_chart(
                     path=archive, folder=archive.parent, root=root, result=result,
                     **({"cancel_event": cancel_event} if cancel_event is not None else {}),
+                    **({"prepared_archive": prepared} if prepared is not None else {}),
                 )
             except (OSError, ValueError) as exc:
                 result.scan_errors.append(f"扫描压缩包失败：{archive}：{exc}")
@@ -1472,7 +1541,7 @@ class LevelLibraryDB:
             if _normalize_location(entry.get("folder")) != wanted:
                 continue
             stored = str(entry.get("path") or "")
-            if stored and Path(stored).suffix.lower() in ARCHIVE_SUFFIXES:
+            if stored and is_archive_source(stored):
                 continue
             return entry
         return None
@@ -1522,17 +1591,28 @@ class LevelLibraryDB:
         root: Path,
         result: "ScanResult",
         cancel_event: threading.Event | None = None,
+        prepared_archive: Any = None,
     ) -> None:
         _check_scan_cancelled(cancel_event)
-        container = path if path.suffix.lower() in ARCHIVE_SUFFIXES else folder
+        archive_source = is_archive_source(path)
         existing = self._entry_at_path(path)
-        if existing is None and path.suffix.lower() not in ARCHIVE_SUFFIXES:
+        if existing is None and not archive_source:
             # 同一个文件夹换主谱面（文件大小变化）时仍能认出旧条目。
             existing = self._entry_at_folder(folder)
         variant = str((existing or {}).get("variant") or "").strip()
+        if existing is not None and variant and not archive_source:
+            saved_folder = Path(str(existing.get("folder") or folder))
+            if ".." not in Path(variant).parts and saved_folder / variant == path:
+                folder = saved_folder
+        container = path if archive_source else folder
         try:
-            if variant:
-                if path.suffix.lower() not in ARCHIVE_SUFFIXES:
+            if prepared_archive is not None:
+                profile = parse_ard(str(prepared_archive.main_path))
+                variant = prepared_archive.member
+            elif archive_source and not zipfile.is_zipfile(path):
+                profile = ARDProfile(path=str(path), error="压缩包损坏或无法验证")
+            elif variant:
+                if not archive_source:
                     member = folder / variant
                     if not member.is_relative_to(folder) or ".." in Path(variant).parts:
                         raise ValueError("已保存变体超出谱面目录")
@@ -1580,7 +1660,7 @@ class LevelLibraryDB:
         if existing is not None and is_tuf_bound(existing):
             # 已绑定的条目以 TUF 数据补齐字段，本地谱面没写不算缺失。
             missing = []
-        existed = self._existing_key_for(level, path, folder) is not None
+        previous_count = len(self._entries)
         extra: dict[str, Any] = {
             "source": "scan",
             "category": category,
@@ -1601,7 +1681,7 @@ class LevelLibraryDB:
         if parse_error:
             result.failed_count += 1
         result[entry["key"]] = entry
-        if existed:
+        if len(self._entries) == previous_count:
             result.updated_count += 1
         else:
             result.created_count += 1
@@ -1631,6 +1711,8 @@ class ScanResult(dict):
         # 没有 .adofai 内容的压缩包/目录，扫描时跳过（并清理旧条目）。
         self.skipped_count = 0
         self.scan_errors: list[str] = []
+        self.extracted_count = 0
+        self.extract_errors: list[str] = []
 
 
 def _pick_main_chart(files: list[Path]) -> Path:
@@ -1760,7 +1842,7 @@ def _copy_directory_manifest(
                     pending.append(path)
                 elif (
                     "__macosx" not in key.split("/")
-                    and path.suffix.lower() not in ARCHIVE_SUFFIXES
+                    and not is_archive_source(path)
                 ):
                     total_size += snapshot[2]
                     if total_size > _COPY_MAX_BYTES:
@@ -1830,6 +1912,15 @@ def _archive_has_extracted_copy(
         candidates.append(extracted)
     if archive.parent in chart_folders and archive.parent not in candidates:
         candidates.append(archive.parent)
+    for folder in sorted(chart_folders):
+        try:
+            relative = folder.relative_to(archive.parent)
+        except ValueError:
+            continue
+        if relative.parts:
+            candidate = archive.parent / relative.parts[0]
+            if candidate not in candidates:
+                candidates.append(candidate)
     if not candidates:
         return False
     try:

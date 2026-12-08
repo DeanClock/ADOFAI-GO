@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from copy import deepcopy
 from typing import Any
 
 from PySide6.QtCore import QEvent, Qt, QThread, QTimer, QUrl
@@ -69,6 +70,7 @@ from ..histdb import HistoryDB
 from ..level_paths import category_for_path
 from ..level_library import (
     LevelLibraryDB,
+    is_archive_source,
     local_fields_from_profile,
     parse_chart_source,
 )
@@ -115,6 +117,7 @@ from ..workers import (
     BatchLevelLookupWorker,
     BiliUploadWorker,
     ChartDownloadWorker,
+    ChartArchiveWorker,
     GameOpenWorker,
     LevelLookupWorker,
     LevelOrganizePreviewWorker,
@@ -221,6 +224,7 @@ class MainWindow(QMainWindow):
         self.draft = load_draft() if settings.get("restore_last_draft") else None
         self.draft = self.draft or Draft(partition=settings.get("default_partition") or "单机游戏")
         self._jobs: dict[QThread, Any] = {}
+        self._archive_jobs: set[str] = set()
         self._download_queue = DownloadQueue(max_active=2)
         self._download_workers: dict[str, ChartDownloadWorker] = {}
         self._download_threads: dict[str, QThread] = {}
@@ -1427,7 +1431,9 @@ class MainWindow(QMainWindow):
         dialog.tufFillRequested.connect(
             lambda key: self._fill_tuf_metadata(dialog, item, key)
         )
-        dialog.gameOpenRequested.connect(self._open_chart_in_game)
+        dialog.gameOpenRequested.connect(
+            lambda opened_item: self._open_chart_in_game(opened_item, dialog)
+        )
         dialog.analyzeOnlineRequested.connect(
             lambda level_id: self._open_chart_analyzer_from_detail(dialog, level_id)
         )
@@ -1502,8 +1508,25 @@ class MainWindow(QMainWindow):
         self.umm.refresh()
         return True
 
-    def _open_chart_in_game(self, item: ChartItem) -> None:
+    def _open_chart_in_game(
+        self, item: ChartItem, dialog: ChartDetailDialog | None = None,
+    ) -> None:
         if not isinstance(item, ChartItem) or not item.entry:
+            return
+        archive = str(item.entry.get("path") or "")
+        if archive and is_archive_source(archive):
+            current = self.library_db.get(str(item.entry.get("key") or ""))
+            if current is None or current != item.entry:
+                QMessageBox.critical(self, "无法在游戏中打开", "谱面条目已变化，请刷新后重试")
+                return
+            self._start_chart_archive(
+                archive,
+                expected_entry=deepcopy(current),
+                on_finished=lambda payload: self._on_game_archive_ready(item, dialog, payload),
+                on_failed=lambda message: QMessageBox.critical(
+                    self, "无法在游戏中打开", f"压缩包解压或入库失败：{message}",
+                ),
+            )
             return
         try:
             chart = chart_file_from_entry(item.entry)
@@ -1520,6 +1543,57 @@ class MainWindow(QMainWindow):
             on_finished=self._on_game_open_finished,
             on_failed=self._on_game_open_failed,
         )
+
+    def _start_chart_archive(
+        self, archive: str, *, on_finished: Any, on_failed: Any,
+        expected_entry: dict[str, Any] | None = None,
+        level: LevelInfo | None = None, extra: dict[str, Any] | None = None,
+    ) -> None:
+        identity = os.path.normcase(os.path.abspath(archive))
+        if identity in self._archive_jobs:
+            self.toast.show_message("该压缩包正在解压，请稍候", "info")
+            return
+        self._archive_jobs.add(identity)
+        worker = ChartArchiveWorker(
+            str(self.library_db.path), archive, expected_entry=expected_entry,
+            level=level, extra=extra,
+        )
+
+        def finish(payload: dict[str, Any]) -> None:
+            self._archive_jobs.discard(identity)
+            self.library_db.load()
+            self._refresh_library()
+            on_finished(payload)
+
+        def fail(message: str) -> None:
+            self._archive_jobs.discard(identity)
+            if not self._closing:
+                on_failed(message)
+
+        self.toast.show_message("正在安全解压并登记谱面…", "info", 5000)
+        self._start_worker(
+            worker, on_finished=finish, on_failed=fail,
+            on_cancelled=lambda message: fail(message),
+            on_thread_finished=lambda: self._archive_jobs.discard(identity),
+        )
+
+    def _on_game_archive_ready(
+        self, item: ChartItem, dialog: ChartDetailDialog | None,
+        payload: dict[str, Any],
+    ) -> None:
+        entry = payload["entry"]
+        current = self.library_db.get(str(entry.get("key") or ""))
+        if current != entry:
+            QMessageBox.critical(self, "无法在游戏中打开", "解压后的条目已变化，请刷新后重试")
+            return
+        item.entry = deepcopy(entry)
+        level = LevelInfo.from_dict(entry)
+        if level is not None:
+            item.level = level
+        if dialog is not None and self._dialog_alive(dialog):
+            dialog.refresh_entry(entry, note="已安全解压，原压缩包已保留")
+        if not self._closing and not self._close_decision_active:
+            self._open_chart_in_game(item, dialog)
 
     def _on_game_open_finished(self, result: Any) -> None:
         suffix = "（已启动游戏）" if getattr(result, "launched", False) else ""
@@ -1617,6 +1691,18 @@ class MainWindow(QMainWindow):
         if analysis is None or not analysis.ok:
             return
         path = Path(analysis.path)
+        if is_archive_source(path):
+            self._start_chart_archive(
+                str(path), level=level,
+                extra={"source": "analyze", "folder": str(path.parent),
+                       "game_difficulty": analysis.game_difficulty, "parse_error": ""},
+                on_finished=lambda payload: dialog.set_status(
+                    f"已安全解压并加入本地谱面库：{payload['entry'].get('song') or path.name}"
+                ) if self._dialog_alive(dialog) else None,
+                on_failed=lambda message: dialog.set_status(f"加入谱面库失败：{message}")
+                if self._dialog_alive(dialog) else None,
+            )
+            return
         category = ""
         band = ""
         collection = ""
@@ -2662,7 +2748,7 @@ class MainWindow(QMainWindow):
             self,
             "设为默认谱面目录",
             f"是否把下面的目录设为默认谱面目录？\n\n{selected}\n\n"
-            "导入本身只登记，不复制、不移动文件。设为默认后，"
+            "导入只建立索引，不移动原文件；开启自动解压时会安全解压压缩包并保留原包。设为默认后，"
             "TUF 新下载和磁盘整理都会以这里为根目录。",
         ) != QMessageBox.StandardButton.Yes:
             return
@@ -2682,7 +2768,10 @@ class MainWindow(QMainWindow):
         self._adopt_import_root(directory)
         self.status_line.show_message("正在扫描谱面目录…")
         self.toast.show_message("正在扫描谱面目录，谱面多时需要一会儿…", "ok", 4000)
-        worker = LevelScanWorker(str(self.library_db.path), directory)
+        worker = LevelScanWorker(
+            str(self.library_db.path), directory,
+            extract_archives=bool(self.settings.get("auto_extract_levels", True)),
+        )
         self._start_worker(
             worker,
             on_finished=self._on_scan_finished,
@@ -2704,36 +2793,46 @@ class MainWindow(QMainWindow):
         failed = int(payload.get("failed") or 0)
         skipped = int(payload.get("skipped") or 0)
         scan_errors = payload.get("scan_errors") or []
+        extracted = int(payload.get("extracted") or 0)
+        extract_errors = payload.get("extract_errors") or []
         detail = f"新增 {created}，更新 {updated}" if updated else f"新增 {created}"
+        detail += f"，自动解压 {extracted}，解压失败 {len(extract_errors)}"
         if failed:
             detail += f"，{failed} 个解析失败"
         if skipped:
             detail += f"，跳过 {skipped} 个无谱面包"
-        if scan_errors:
-            detail += f"，{len(scan_errors)} 个位置未能扫描"
+        location_errors = [error for error in scan_errors if error not in extract_errors]
+        if location_errors:
+            detail += f"，{len(location_errors)} 个位置未能扫描"
         self.status_line.show_message(f"扫描完成：{count} 个谱面（{detail}）")
         if scan_errors:
             for error in scan_errors[:20]:
                 logging.getLogger("adofai").warning("%s", redact_secrets(str(error)))
             self.toast.show_message(
                 f"已导入 {created} 个谱面，更新 {updated} 个；"
-                f"{len(scan_errors)} 个位置未能扫描，详情见运行日志。", "warn", 9000,
+                f"自动解压 {extracted} 个，解压失败 {len(extract_errors)} 个；"
+                f"{len(location_errors)} 个位置未能扫描，详情见运行日志。", "warn", 9000,
             )
         elif skipped:
             self.toast.show_message(
-                f"扫描完成，跳过 {skipped} 个无谱面包（安装包/发布包等不含 .adofai 的文件）",
+                f"扫描完成，自动解压 {extracted} 个，解压失败 {len(extract_errors)} 个；"
+                f"跳过 {skipped} 个无谱面包（安装包/发布包等不含 .adofai 的文件）",
                 "warn",
                 7000,
             )
         elif failed:
             self.toast.show_message(
                 f"已导入 {created} 个谱面，更新 {updated} 个；"
+                f"自动解压 {extracted} 个，解压失败 {len(extract_errors)} 个；"
                 f"{failed} 个谱面解析失败，卡片上有警告提示",
                 "warn",
                 7000,
             )
         else:
-            self.toast.show_message(f"已导入 {created} 个谱面，更新 {updated} 个", "ok")
+            self.toast.show_message(
+                f"已导入 {created} 个谱面，更新 {updated} 个；"
+                f"自动解压 {extracted} 个，解压失败 {len(extract_errors)} 个", "ok",
+            )
 
     def _prune_library(self) -> None:
         removed = self.library_db.prune_missing()

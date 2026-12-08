@@ -114,7 +114,7 @@ def test_extract_rejects_path_traversal(tmp_path):
     assert not (tmp_path / "evil.txt").exists()
 
 
-def test_download_level_extracts_and_removes_archive(tmp_path):
+def test_download_level_extracts_and_preserves_archive(tmp_path):
     archive_bytes = _zip_bytes(
         {
             "main.adofai": _payload("SUGARPOT"),
@@ -145,7 +145,9 @@ def test_download_level_extracts_and_removes_archive(tmp_path):
     assert target == tmp_path / "P" / "P10" / "SUGARPOT" / "main.adofai"
     assert target.is_file()
     assert (target.parent / "song.ogg").is_file()
-    assert not list((tmp_path / "P" / "P10" / "SUGARPOT").glob("*.zip"))
+    archives = list((tmp_path / "P" / "P10").glob("*.zip"))
+    assert len(archives) == 1
+    assert archives[0].read_bytes() == archive_bytes
     assert progress[-1] == (len(archive_bytes), len(archive_bytes))
     assert stages == ["download", "extract", "done"]
 
@@ -187,7 +189,7 @@ def test_download_level_cancel_removes_partial_file(tmp_path):
     assert not [path for path in tmp_path.rglob("*") if path.is_file()]
 
 
-def test_extract_cancel_cleans_preexisting_empty_folder(tmp_path, monkeypatch):
+def test_extract_cancel_preserves_preexisting_empty_folder(tmp_path, monkeypatch):
     archive = _write_zip(
         tmp_path / "cancel.zip",
         {"main.adofai": _payload("Cancel Extract")},
@@ -197,7 +199,6 @@ def test_extract_cancel_cleans_preexisting_empty_folder(tmp_path, monkeypatch):
     folder.mkdir(parents=True)
 
     def fail_after_writing(source, destination, cancel_event=None):
-        (Path(destination) / "partial.bin").write_bytes(b"partial")
         raise DownloadCancelled("下载已取消")
 
     monkeypatch.setattr(
@@ -213,7 +214,9 @@ def test_extract_cancel_cleans_preexisting_empty_folder(tmp_path, monkeypatch):
             organize=False,
         )
 
-    assert not folder.exists()
+    assert folder.is_dir()
+    assert not list(folder.iterdir())
+    assert archive.is_file()
 
 
 def test_install_preview_package_extracts_when_requested(tmp_path):
@@ -238,3 +241,76 @@ def test_install_preview_package_extracts_when_requested(tmp_path):
     assert target == tmp_path / "levels" / "Preview" / "level.adofai"
     assert target.is_file()
     assert archive.is_file()
+
+
+@pytest.mark.parametrize("payload", [
+    b"PK\x03\x04truncated", b"PKnot-a-zip", b"not a ZIP", b'{"angleData":[]}',
+    _zip_bytes({"song.ogg": b"audio"}),
+])
+def test_download_extract_rejects_bad_or_missing_main_archive(tmp_path, payload):
+    lookup = LevelLookup()
+    lookup.session = _ZipSession(payload)
+    level = LevelInfo(tuf_id=13, song="Bad Download", dl_link="https://example.test/chart")
+
+    with pytest.raises(LookupError):
+        lookup.download_level(13, tmp_path, level=level, extract=True)
+
+    archives = list(tmp_path.rglob("*.zip"))
+    assert len(archives) == 1
+    assert archives[0].read_bytes() == payload
+    assert not list(tmp_path.rglob("*.adofai"))
+    assert not list(tmp_path.rglob(".adofai-extract-*"))
+
+
+def test_download_extract_keeps_different_existing_chart(tmp_path):
+    old_folder = tmp_path / "P" / "P10" / "SUGARPOT"
+    old_folder.mkdir(parents=True)
+    (old_folder / "main.adofai").write_text(_payload("Old"), encoding="utf-8")
+    archive_bytes = _zip_bytes({"main.adofai": _payload("SUGARPOT"), "song.ogg": b"audio"})
+    lookup = LevelLookup()
+    lookup.session = _ZipSession(archive_bytes)
+    level = LevelInfo(tuf_id=17643, song="SUGARPOT", difficulty="P10", dl_link="https://example.test/chart")
+
+    target = lookup.download_level(17643, tmp_path, level=level, extract=True)
+
+    assert target.parent != old_folder
+    assert target.is_file()
+    assert json.loads((old_folder / "main.adofai").read_text(encoding="utf-8"))["settings"]["song"] == "Old"
+    assert len(list(tmp_path.rglob("*.zip"))) == 1
+
+
+def test_download_extract_cancellation_cleans_staging_and_keeps_archive(tmp_path, monkeypatch):
+    from adofai_publisher import archive_extract
+
+    archive_bytes = _zip_bytes({"main.adofai": _payload("Cancelled")})
+    lookup = LevelLookup()
+    lookup.session = _ZipSession(archive_bytes)
+    level = LevelInfo(tuf_id=14, song="Cancelled", dl_link="https://example.test/chart")
+    event = threading.Event()
+    original = archive_extract._stream_member
+
+    def cancel_stream(*args):
+        event.set()
+        return original(*args)
+
+    monkeypatch.setattr(archive_extract, "_stream_member", cancel_stream)
+    with pytest.raises(DownloadCancelled):
+        lookup.download_level(14, tmp_path, level=level, extract=True, cancel_event=event)
+
+    assert len(list(tmp_path.rglob("*.zip"))) == 1
+    assert not list(tmp_path.rglob("*.adofai"))
+    assert not list(tmp_path.rglob(".adofai-extract-*"))
+
+
+def test_download_archive_with_different_template_stays_next_to_extraction(tmp_path):
+    archive_bytes = _zip_bytes({"main.adofai": _payload("Different Stem")})
+    lookup = LevelLookup()
+    lookup.session = _ZipSession(archive_bytes)
+    level = LevelInfo(tuf_id=15, song="Different Stem", difficulty="P10", dl_link="https://example.test/chart")
+
+    target = lookup.download_level(
+        15, tmp_path, filename_template="archive-{tuf_id}.zip", level=level, extract=True,
+    )
+
+    assert target.parent.name == "Different Stem"
+    assert (target.parent.parent / "archive-15.zip").read_bytes() == archive_bytes
