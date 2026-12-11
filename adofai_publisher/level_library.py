@@ -1956,6 +1956,11 @@ def _archive_has_extracted_copy(
                             _copy_check_ancestors(folder)
                             if _copy_snapshot(archive) != archive_snapshot:
                                 return False
+                            # 目录元数据不能可靠证明期间没有新增/删除子项。
+                            # 末尾重新枚举，避免漏掉比较开始后出现的同级资源。
+                            current_local, _ = _copy_directory_manifest(folder, **cancel_kwargs)
+                            if current_local != local:
+                                return False
                             for path, (directory, snapshot) in snapshots.items():
                                 _check_scan_cancelled(cancel_event)
                                 if _copy_snapshot(path, directory) != snapshot:
