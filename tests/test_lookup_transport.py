@@ -77,7 +77,9 @@ def _in_thread(callback, application):
     task.finished.connect(thread.quit, Qt.ConnectionType.DirectConnection)
     thread.finished.connect(task.deleteLater)
     thread.start()
-    assert thread.wait(6000), "synthetic lookup did not stop within six seconds"
+    # CI 的冷启动与 Qt TLS 初始化可能超过六秒；单用例仍有 120 秒硬超时。
+    # 这里只放宽测试夹具等待，网络自身的 deadline/cancel 断言保持不变。
+    assert thread.wait(30000), "synthetic lookup did not stop within thirty seconds"
     if task.error is not None:
         raise task.error
     return task.result

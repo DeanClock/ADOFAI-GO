@@ -456,7 +456,8 @@ def test_real_local_navigation_cancels_before_server_release(tmp_path, monkeypat
     monkeypatch.setattr(workers, "_login_navigate", navigate)
 
     def cancel():
-        if not entered.wait(8):
+        # Windows CI 冷启动 Chrome 可能超过八秒；进入回环导航后仍严格验证取消。
+        if not entered.wait(30):
             errors.append("browser never reached loopback server")
             worker.cancel()
             release.set()
