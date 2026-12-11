@@ -553,6 +553,7 @@ class MainWindow(QMainWindow):
         self.library = ChartLibraryPage()
         self.umm = UmmPage(self.settings)
         self.settings_page = SettingsPage(self.settings)
+        self.settings_page.restore_data_callback = self._restore_user_data
         self.settings_page.appearancePreviewRequested.connect(self._preview_appearance)
         self.settings_page.appearancePreviewCancelled.connect(self._cancel_appearance_preview)
         self.pages = {
@@ -685,6 +686,50 @@ class MainWindow(QMainWindow):
                 self,
                 activated=lambda _=False, k=key: self._navigate(k),
             )
+
+    def _restore_user_data(self, plan: dict[str, Any], selected: set[str]) -> tuple[bool, str]:
+        from ..data_restore import restore_backup
+        from ..download_tasks import DownloadQueue
+        from ..models import Draft
+        from ..config import draft_path, settings_path
+        from ..wizard_state import load_draft
+        self._prune_jobs()
+        if (self._download_queue.active_tasks() or self._download_save_timer.isActive()
+                or self._download_threads or any(thread.isRunning() for thread in self._jobs)):
+            return False, "后台任务仍在运行，请先等待任务结束，再恢复数据。"
+        if "download_queue.json" in selected and self._download_save_timer.isActive():
+            self._save_download_queue()
+        try:
+            result = restore_backup(plan, selected)
+            if "settings.json" in selected:
+                restored_settings = Settings(settings_path())
+                for key in ("obs_password", "adofaitools_token", "pending_update"):
+                    restored_settings.set(key, self.settings.get(key))
+                restored_settings.save()
+                self.settings = restored_settings
+                self.settings_page.settings = restored_settings
+                self.settings_page.load()
+                self.workspace.settings = restored_settings
+                self.preview.settings = restored_settings
+                self._apply_theme()
+                self._reload_hotkey()
+            if "records.json" in selected:
+                self.db.load()
+                self._refresh_history()
+            if "level_library.json" in selected:
+                self.library_db.load()
+                self._refresh_library()
+            if "draft.json" in selected:
+                self.draft = load_draft() or Draft()
+                self.workspace.load_draft(self.draft)
+                self._refresh_home()
+            if "download_queue.json" in selected:
+                self._download_queue = DownloadQueue.from_dict(json.loads((base_dir() / "download_queue.json").read_text(encoding="utf-8")), max_active=2)
+                self._sync_download_ui()
+        except Exception as exc:
+            logging.getLogger("adofai").exception("受控恢复失败")
+            return False, f"恢复未完成：{exc}\n已保留恢复前的数据备份，请检查提示后重试。"
+        return True, f"已恢复 {len(result['restored'])} 个文件。\n恢复前数据保存在：{result['safety_backup']}\n不会自动恢复登录凭据或执行撤销计划。"
 
     def start_hotkey_listener(self) -> None:
         self._hotkey_started = True

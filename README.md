@@ -7,7 +7,7 @@
 给《冰与火之舞》（A Dance of Fire and Ice）UP 主用的本地投稿工作台：
 录完视频只填一次信息，工具负责生成 B 站文案、上传 B 站、抓取 BV 号，再把通关记录提交到 TUF 论坛。
 
-**v0.17.33 Beta** · Windows 10/11 · Python 3.11+ / PySide6 · MIT
+**v0.17.34 Beta** · Windows 10/11 · Python 3.11+ / PySide6 · MIT
 
 [**下载最新版**](https://github.com/DeanClock/ADOFAI-GO/releases/latest) ·
 [快速开始](#quickstart) ·
@@ -72,7 +72,7 @@
 
 ### 本地优先与自动更新
 
-- **数据在本机**：设置、历史、草稿与谱面库都在 `%APPDATA%\AdofaiTufBridge\`（便携版在 exe 同目录），备份复制整个目录即可。
+- **数据在本机**：设置、历史、草稿与谱面库都在 `%APPDATA%\AdofaiTufBridge\`（便携版在 exe 同目录）。“设置 → 数据安全”支持个人备份导出、逐项受控恢复与脱敏诊断包导出，不自动上传资料。
 - **凭证只复用 Cookie**：不保存账号密码，不读取浏览器密码库；日志统一脱敏，不记录 Cookie。
 - **无遥测**：不收集、不上传使用数据；联网只发生在 B 站、TUF、GitHub 更新仓库，以及你手动使用的模组资源源。
 - **更新体验**：启动静默检查 GitHub Release，提示牌整卡跳转设置页；应用内下载、后台 SHA256 校验。下载完成后关闭窗口时明确选择安装并退出、仅退出并保留更新包或返回应用；只有确认安装才交给独立 helper 替换 exe，替换失败自动回滚。

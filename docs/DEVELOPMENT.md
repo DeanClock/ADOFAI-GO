@@ -143,6 +143,8 @@ python run.py --page styleguide    # 隐藏样张页，集中展示全部控件�
 .\tools\preview_ui.cmd --scenario download-retry
 .\tools\preview_ui.cmd --scenario beta-recovery
 .\tools\preview_ui.cmd --scenario scan-cancel
+.\tools\preview_data_backup.cmd
+.\tools\preview_combo_popup.cmd
 ```
 
 从窗口顶部的“离线合成验收”操作区开始。登录取消场景运行实际上传 worker 的登录等待和
@@ -173,6 +175,14 @@ python run.py --page styleguide    # 隐藏样张页，集中展示全部控件�
 该场景运行真实 `LevelScanWorker` 和谱面扫描器，仅在当前预览进程为每张谱面增加 40ms
 有界延时以便操作；72 张目录谱面和 24 个 ZIP 均在本次新建的临时目录中，不访问真实谱面。
 也可直接双击 `tools\preview_scan_cancel.cmd` 打开该场景。
+数据备份场景进入「设置 → 数据安全」，依次点击「预览备份内容」「导出数据备份…」。
+确认后文件选择器固定到本次临时目录，导出后点击「核对已导出的合成备份」核对 ZIP、
+敏感字段排除及跳过清单。输入均为合成资料，不读取真实 home 或登录 profile。
+同一场景可点击「预览并恢复备份…」，勾选设置和谱面索引后确认：应切换浅色主题、载入空索引，
+并在场景内核对恢复前设置逐字段一致。点击「导出脱敏诊断包…」会生成并核对隔离诊断 ZIP，
+合成路径与令牌不得出现。预览控制器只用于隔离验收，不代替生产界面的普通文件选择与预览。
+全局下拉场景打开含 40 个合成版本的资源详情，展开版本列表后应只占一个栏目条高度、
+保留滚动条并留在窗口内，可用滚轮或方向键选择后续版本，不连接资源站或执行安装。
 这些入口只验证合成控制流、线程收尾与 UI 状态，不验证真实平台页面、登录、投稿或用户谱面。
 
 原作者与项目入口位于「设置 → 更新与关于」，可直接打开隔离源码页检查：

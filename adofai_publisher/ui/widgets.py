@@ -1117,6 +1117,35 @@ class ThemedCheckBox(QCheckBox):
 
 
 class ChoiceCombo(QComboBox):
+    """全局下拉框：弹层留在所属窗口内，且只占一个栏目条的高度。"""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setMaxVisibleItems(1)
+        self.view().setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
+
+    def showPopup(self) -> None:  # type: ignore[override]
+        # 在原生弹层真正 show 前限定高度，避免 QComboBoxPrivateContainer
+        # 先按屏幕调整了一个高度，随后又被缩小时访问失效的列表项。
+        self.view().parentWidget().setMaximumHeight(self.height())
+        super().showPopup()
+        popup = self.view().window()
+        owner = self.window()
+        if popup is not owner and popup.isWindow():
+            # Qt 默认按屏幕空间展开完整列表，可能越过当前对话框和主窗口。
+            # 收缩后仍可滚动查看，避免长列表遮住窗口外或系统任务栏。
+            bounds = QRect(owner.mapToGlobal(QPoint(0, 0)), owner.size())
+            width = min(self.width(), bounds.width())
+            height = min(self.height(), bounds.height())
+            origin = self.mapToGlobal(QPoint(0, self.height()))
+            x = min(max(origin.x(), bounds.left()), bounds.right() - width + 1)
+            y = min(max(origin.y(), bounds.top()), bounds.bottom() - height + 1)
+            popup.setGeometry(x, y, width, height)
+            popup.setFixedSize(width, height)
+
+        self.view().setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
+        self.view().setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
     def paintEvent(self, event) -> None:  # type: ignore[override]
         super().paintEvent(event)
         painter = QPainter(self)

@@ -3170,6 +3170,42 @@ class SettingsPage(QWidget):
         self.update_card.body.addWidget(self.update_progress_panel)
         outer.addWidget(self.update_card)
 
+        self.data_safety_card = Card(
+            "数据安全与备份",
+            "先预览，再选择新文件导出；不会覆盖已有文件或自动恢复数据。",
+        )
+        self.data_safety_summary = _label(
+            "备份包含设置（排除敏感字段）、草稿、投稿历史、谱面索引、下载任务与整理撤销记录。\n"
+            "不包含浏览器登录资料、令牌、OBS 密码、日志、图片、音频或视频。",
+            "CardHint",
+        )
+        self.data_safety_summary.setWordWrap(True)
+        self.data_safety_card.body.addWidget(self.data_safety_summary)
+        data_actions = FlowLayout(h_spacing=8, v_spacing=6)
+        self.data_backup_preview_button = QPushButton("预览备份内容")
+        self.data_backup_preview_button.clicked.connect(self._preview_data_backup)
+        data_actions.addWidget(self.data_backup_preview_button)
+        self.data_backup_export_button = QPushButton("导出数据备份…")
+        self.data_backup_export_button.setObjectName("PrimaryButton")
+        self.data_backup_export_button.clicked.connect(self._export_data_backup)
+        data_actions.addWidget(self.data_backup_export_button)
+        self.data_safety_card.body.addLayout(data_actions)
+        restore_actions = FlowLayout(h_spacing=8, v_spacing=6)
+        self.data_restore_button = QPushButton("预览并恢复备份…")
+        self.data_restore_button.clicked.connect(self._restore_data_backup)
+        restore_actions.addWidget(self.data_restore_button)
+        self.data_diagnostics_button = QPushButton("导出脱敏诊断包…")
+        self.data_diagnostics_button.clicked.connect(self._export_diagnostics)
+        restore_actions.addWidget(self.data_diagnostics_button)
+        self.data_safety_card.body.addLayout(restore_actions)
+        self.data_safety_status = _label(
+            "备份用于个人留存，可能含谱面名称与本地路径，不等同于可公开分享的诊断包。",
+            "Faint",
+        )
+        self.data_safety_status.setWordWrap(True)
+        self.data_safety_card.body.addWidget(self.data_safety_status)
+        outer.addWidget(self.data_safety_card)
+
         about_card = Card("关于", "本地管理资料，按所用功能连接相应平台。")
         about_version_row = QHBoxLayout()
         about_version_row.addWidget(_label("版本", "Muted"))
@@ -3235,6 +3271,7 @@ class SettingsPage(QWidget):
             "accounts": [account_form_card, tool_card],
             "game": [game_form_card, sav_card],
             "obs": [self.obs_card],
+            "data": [self.data_safety_card],
             "about": [self.update_card, about_card],
         }
         self.settings_navigation = QWidget()
@@ -3242,7 +3279,7 @@ class SettingsPage(QWidget):
         navigation.setContentsMargins(28, 8, 28, 8)
         self._settings_buttons = {}
         self._settings_button_group = QButtonGroup(self)
-        for key, text in (("appearance", "外观"), ("publishing", "投稿与文案"), ("accounts", "账号与浏览器"), ("game", "谱面与游戏"), ("obs", "OBS 录制"), ("about", "更新与关于")):
+        for key, text in (("appearance", "外观"), ("publishing", "投稿与文案"), ("accounts", "账号与浏览器"), ("game", "谱面与游戏"), ("obs", "OBS 录制"), ("data", "数据安全"), ("about", "更新与关于")):
             button = QPushButton(text)
             button.setCheckable(True)
             button.setObjectName("SegmentButton")
@@ -3384,6 +3421,164 @@ class SettingsPage(QWidget):
                 card.setVisible(key == tab)
         self._scroll_area.verticalScrollBar().setValue(0)
         return True
+
+    def _preview_data_backup(self) -> None:
+        from ..data_backup import DataBackupError, preview_backup
+        try:
+            preview = preview_backup()
+        except (OSError, DataBackupError, ValueError, TypeError, AttributeError, OverflowError) as exc:
+            self.data_safety_status.setText(f"无法读取备份内容：{exc}")
+            set_tone(self.data_safety_status, "bad")
+            return
+        size = format_bytes(preview["size"])
+        self.data_safety_status.setText(
+            f"发现 {preview['count']} 个可备份文件，共 {size}。\n"
+            "导出时将核对 ZIP 完整性；已有目标不会被覆盖。恢复前须先备份现状并验证格式。"
+        )
+        set_tone(self.data_safety_status, "info")
+        QMessageBox.information(
+            self,
+            "备份内容预览",
+            f"将备份 {preview['count']} 个文件，共 {size}。\n\n"
+            "包含：应用设置（排除敏感字段）、草稿、投稿历史、谱面索引、下载任务和整理撤销记录。\n\n"
+            "不包含：浏览器登录资料、令牌、OBS 密码、日志、图片、音频和视频。\n"
+            "备份可能含谱面名称与本地路径，请作为个人资料妥善保存。",
+        )
+
+    def _export_data_backup(self) -> None:
+        from datetime import datetime
+        from ..data_backup import DataBackupError, export_backup, preview_backup
+        try:
+            preview = preview_backup()
+        except (OSError, DataBackupError, ValueError, TypeError, AttributeError, OverflowError) as exc:
+            QMessageBox.warning(self, "无法导出备份", str(exc))
+            return
+        message = QMessageBox(self)
+        message.setWindowTitle("确认导出数据备份")
+        message.setIcon(QMessageBox.Icon.Information)
+        message.setText(
+            f"将导出 {preview['count']} 个文件。\n"
+            "登录资料、令牌、OBS 密码与日志不会包含在备份中。"
+        )
+        message.setInformativeText("备份可能含谱面名称与本地路径。导出只写入你选择的新文件，不修改或覆盖现有数据。")
+        export_choice = message.addButton("选择位置并导出", QMessageBox.ButtonRole.AcceptRole)
+        message.addButton(QMessageBox.StandardButton.Cancel)
+        message.exec()
+        if message.clickedButton() is not export_choice:
+            return
+        filename, _selected = QFileDialog.getSaveFileName(
+            self,
+            "导出数据备份",
+            f"ADOFAI-GO-数据备份-{datetime.now():%Y%m%d-%H%M%S}.zip",
+            "ZIP 备份 (*.zip)",
+        )
+        if not filename:
+            self.data_safety_status.setText("已取消导出，现有数据未改动。")
+            return
+        try:
+            result = export_backup(filename)
+        except (OSError, DataBackupError, ValueError, TypeError, AttributeError, OverflowError) as exc:
+            self.data_safety_status.setText(str(exc))
+            set_tone(self.data_safety_status, "bad")
+            QMessageBox.warning(self, "未能导出备份", str(exc))
+            return
+        from zipfile import ZipFile
+        import json
+        with ZipFile(result) as archive:
+            skipped = json.loads(archive.read("backup-manifest.json")).get("skipped") or []
+        suffix = f"\n有 {len(skipped)} 个格式不受支持的文件未导出，已记录在清单中。" if skipped else ""
+        self.data_safety_status.setText(f"备份已导出并通过完整性核对：{result}{suffix}")
+        set_tone(self.data_safety_status, "warn" if skipped else "ok")
+        QMessageBox.information(self, "备份导出完成", f"已保存并核对：\n{result}\n\n请妥善保存这份个人资料备份。{suffix}")
+
+    def _restore_data_backup(self) -> None:
+        from ..data_restore import RestoreValidationError, inspect_backup
+        filename, _selected = QFileDialog.getOpenFileName(self, "选择数据备份", "", "ZIP 备份 (*.zip)")
+        if not filename:
+            return
+        try:
+            plan = inspect_backup(filename)
+        except (OSError, RestoreValidationError) as exc:
+            QMessageBox.warning(self, "备份无法恢复", str(exc))
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("选择要恢复的数据")
+        layout = QVBoxLayout(dialog)
+        description = _label(
+            f"备份时间：{plan['created_at'] or '未记录'} · 来源版本：{plan['application_version'] or '未记录'}\n"
+            "清单与 SHA256 已通过。默认不选择任何项目；仅恢复勾选的数据文件。\n"
+            "敏感登录字段不会写回，撤销历史不会作为可执行计划恢复。",
+            "CardHint",
+        )
+        description.setWordWrap(True)
+        layout.addWidget(description)
+        checks = {}
+        for item in plan["items"]:
+            check = QCheckBox(f"{item['description']}（{item['path']}）")
+            check.setChecked(False)
+            layout.addWidget(check)
+            checks[item["path"]] = check
+        warning = _label("继续后将先备份当前数据，再替换所选文件。请勿在后台任务进行中恢复。", "CardHint")
+        warning.setWordWrap(True)
+        layout.addWidget(warning)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("确认恢复所选项目")
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        selected = {name for name, check in checks.items() if check.isChecked()}
+        if not selected:
+            QMessageBox.information(self, "未选择数据", "没有选择任何数据，现有文件未改动。")
+            return
+        if QMessageBox.warning(self, "最后确认", f"将恢复 {len(selected)} 个文件，先备份现状。确认继续吗？", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        callback = getattr(self, "restore_data_callback", None)
+        if callback is None:
+            QMessageBox.warning(self, "无法恢复", "当前窗口未提供恢复入口。")
+            return
+        success, result = callback(plan, selected)
+        self.data_safety_status.setText(result)
+        set_tone(self.data_safety_status, "ok" if success else "bad")
+        if success:
+            QMessageBox.information(self, "恢复完成", result)
+        else:
+            QMessageBox.warning(self, "未能恢复", result)
+
+    def _export_diagnostics(self) -> None:
+        from datetime import datetime
+        from ..diagnostics import export_diagnostics, diagnostics_preview
+        entries = diagnostics_preview()
+        dialog = QDialog(self)
+        dialog.setWindowTitle("预览脱敏诊断包")
+        dialog.resize(760, 560)
+        layout = QVBoxLayout(dialog)
+        note = _label("以下内容将全部写入诊断包。包含运行环境与脱敏日志，不含个人数据文件；请检查后再导出。", "CardHint")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        text = QPlainTextEdit()
+        text.setReadOnly(True)
+        text.setPlainText("\n\n".join(f"===== {name} =====\n{content}" for name, content in entries.items()))
+        layout.addWidget(text, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("选择位置并导出")
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        filename, _selected = QFileDialog.getSaveFileName(self, "导出脱敏诊断包", f"ADOFAI-GO-脱敏诊断-{datetime.now():%Y%m%d-%H%M%S}.zip", "ZIP 诊断包 (*.zip)")
+        if not filename:
+            return
+        try:
+            result = export_diagnostics(filename)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "诊断包导出失败", str(exc))
+            return
+        self.data_safety_status.setText(f"脱敏诊断包已导出：{result}。不会自动上传，请检查后自行反馈。")
+        set_tone(self.data_safety_status, "ok")
+        QMessageBox.information(self, "诊断包已导出", f"已保存并核对：\n{result}\n\n不会自动上传，请在反馈时自行附上。")
 
     def _show_disclaimer(self) -> None:
         dialog = QDialog(self)

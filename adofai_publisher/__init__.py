@@ -1,3 +1,3 @@
 """ADOFAI GO。"""
 
-__version__ = "0.17.33"
+__version__ = "0.17.34"

@@ -21,7 +21,7 @@ def main() -> int:
     parser.add_argument("--size", default="1280x860")
     parser.add_argument(
         "--scenario",
-        choices=("upload-login-cancel", "archive-import", "batch-stop", "disk-organize", "binding-ambiguity", "download-retry", "beta-recovery", "scan-cancel"),
+        choices=("upload-login-cancel", "archive-import", "batch-stop", "disk-organize", "binding-ambiguity", "download-retry", "beta-recovery", "scan-cancel", "data-backup"),
         default="",
         help="离线合成反馈验收场景",
     )
@@ -188,6 +188,10 @@ def main() -> int:
             from tools.preview_scan_cancel import ScanCancelPreview
 
             controller = ScanCancelPreview
+        elif args.scenario == "data-backup":
+            from tools.preview_data_backup import DataBackupPreview
+
+            controller = DataBackupPreview
         window._feedback = controller(window, profile, args.scenario)
         app.aboutToQuit.connect(window._feedback.close)
     print(f"临时验收目录：{profile}", flush=True)
