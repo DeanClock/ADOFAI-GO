@@ -41,6 +41,7 @@ from ..browser import (
     redact_secrets,
 )
 from ..compliance import check_draft
+from ..continuation import ContinuationItem, build_continuations
 from ..config import (
     DEFAULT_SETTINGS,
     Settings,
@@ -535,7 +536,7 @@ class MainWindow(QMainWindow):
         account_layout.addWidget(self.account_menu_button)
         top_layout.addWidget(accounts)
         main_layout.addWidget(top_bar)
-        # 谱面库页把页眉收紧（只影响这一页），其它页面保持原样。
+        # 谱面库与工作台收紧页眉，把空间留给列表和阶段编辑区。
         self._top_bar = top_bar
         self._top_bar_layout = top_layout
         self._top_bar_title_box = title_box
@@ -544,6 +545,10 @@ class MainWindow(QMainWindow):
         self.stack = AnimatedStack()
         self.home = HomePage()
         self.home.resumeDraftRequested.connect(lambda: self._navigate("workspace"))
+        self.home.continuationRequested.connect(self._open_continuation_item)
+        self.home.continuationCancelRequested.connect(self._cancel_continuation_item)
+        self.home.continuationRemoveRequested.connect(self._remove_continuation_item)
+        self.home.continuationRestoreRequested.connect(self._restore_continuation_items)
         self.home.newDraftRequested.connect(self._new_draft)
         self.workspace = WorkspacePage(self.settings)
         self.publish_panel = self.workspace.publish_panel
@@ -827,7 +832,7 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentIndex(index)
         self.status_line.set_compact(key == "workspace")
         self.sidebar.set_current(key)
-        self._set_top_bar_compact(key == "library")
+        self._set_top_bar_compact(key in ("library", "workspace"))
         for nav_key, _icon, _label, title, subtitle in NAV_ITEMS:
             if nav_key == key:
                 self.page_title.setText(title)
@@ -850,7 +855,7 @@ class MainWindow(QMainWindow):
             self.umm.refresh()
 
     def _set_top_bar_compact(self, compact: bool) -> None:
-        """页眉紧凑模式：谱面库页顶部留白少一些，其它页恢复默认间距。"""
+        """页眉紧凑模式：谱面库与工作台减少留白，其它页恢复默认间距。"""
         compact = bool(compact)
         if compact == self._top_bar_compact:
             return
@@ -916,6 +921,7 @@ class MainWindow(QMainWindow):
     def _on_draft_changed(self) -> None:
         self.draft = self.workspace.collect()
         self.home.set_has_draft(bool(self.draft.video_path or self.draft.level or self.draft.title))
+        self._refresh_home_continuations()
         if self.settings.get("restore_last_draft"):
             self._save_timer.start()
 
@@ -1180,6 +1186,7 @@ class MainWindow(QMainWindow):
                 self.toast.show_message(f"下载任务启动失败：{exc}", "bad", 6000)
         self._sync_download_ui()
         self._save_download_queue()
+        self._refresh_home()
 
     def _start_download_task(self, task: DownloadTask) -> None:
         dest, template, organize, extract = self._download_settings()
@@ -1273,6 +1280,7 @@ class MainWindow(QMainWindow):
         self._download_queue.set_stage(task_id, stage)
         self._sync_download_ui()
         self._save_download_queue()
+        self._refresh_home()
 
     def _on_download_task_completed(self, task_id: str, payload: dict[str, Any]) -> None:
         path = str(payload.get("path") or "")
@@ -1307,6 +1315,7 @@ class MainWindow(QMainWindow):
         self._sync_download_ui()
         self._save_download_queue()
         self._pump_download_queue()
+        self._refresh_home()
 
     def _on_download_task_cancelled(self, task_id: str, message: str) -> None:
         if self._close_decision_active:
@@ -1322,6 +1331,7 @@ class MainWindow(QMainWindow):
         self._sync_download_ui()
         self._save_download_queue()
         self._pump_download_queue()
+        self._refresh_home()
 
     def _on_download_thread_finished(self, task_id: str) -> None:
         self._download_attempts.pop(task_id, None)
@@ -1342,8 +1352,8 @@ class MainWindow(QMainWindow):
             self.status_line.show_message("已从队列取消下载任务")
         self._sync_download_ui()
         self._save_download_queue()
-        if action == "pending":
-            self._pump_download_queue()
+        self._refresh_home()
+        # 等待任务取消并未释放活动槽位，不借此启动其他尚未确认继续的任务。
 
     def _retry_download_task(self, task_id: str) -> None:
         task = self._download_queue.retry(task_id)
@@ -1352,6 +1362,7 @@ class MainWindow(QMainWindow):
         self.status_line.show_message(f"已重新加入下载队列：{task.title}")
         self._sync_download_ui()
         self._save_download_queue()
+        self._refresh_home()
         self._pump_download_queue()
 
     def _open_download_folder(self, task_id: str) -> None:
@@ -2768,7 +2779,86 @@ class MainWindow(QMainWindow):
             collection_count=len(self.library_db.collections()),
             recent_records=records,
             recent_charts=recent_charts,
+            continuation_items=self._build_home_continuations(records),
         )
+
+    def _build_home_continuations(
+        self, records: list[dict[str, Any]]
+    ) -> list[ContinuationItem]:
+        dismissed = self._continuation_dismissed_keys()
+        self.home.set_continuation_removed_count(len(dismissed))
+        return build_continuations(
+            self.draft,
+            records,
+            self._download_queue.tasks(),
+            current_history_id=self._current_history_id,
+            publish_mode=self._publish_mode(),
+            dismissed_keys=dismissed,
+        )
+
+    def _continuation_dismissed_keys(self) -> list[str]:
+        value = self.settings.get("home_continuation_dismissed", [])
+        return list(dict.fromkeys(key for key in value if isinstance(key, str) and key)) if isinstance(value, list) else []
+
+    def _save_continuation_dismissed(self, keys: list[str]) -> bool:
+        previous = self.settings.get("home_continuation_dismissed", [])
+        self.settings.set("home_continuation_dismissed", keys)
+        try:
+            self.settings.save()
+        except (OSError, ValueError):
+            self.settings.set("home_continuation_dismissed", previous)
+            self.toast.show_message("未能保存待续办设置，请检查数据目录权限后重试", "warn")
+            return False
+        self._refresh_home_continuations()
+        return True
+
+    def _cancel_continuation_item(self, entry: ContinuationItem) -> None:
+        if entry.kind != "download":
+            return
+        task = self._download_queue.get(entry.task_id)
+        if task is not None and task.status in ({STATUS_PENDING} | ACTIVE_STATUSES) and task.status != STATUS_CANCELLING:
+            self._cancel_download_task(entry.task_id)
+
+    def _remove_continuation_item(self, entry: ContinuationItem) -> None:
+        # 重新核对当前投影和任务状态，拒绝使用过期选中行隐藏仍在运行的下载。
+        current = next((item for item in self._build_home_continuations(self.db.all())
+                        if item.key == entry.key), None)
+        if current is None:
+            self._refresh_home_continuations()
+            return
+        if current.kind == "download" and current.download_status in ({STATUS_PENDING} | ACTIVE_STATUSES):
+            self.toast.show_message("请先取消下载，等任务停止后再移除", "warn")
+            return
+        keys = self._continuation_dismissed_keys()
+        if current.key not in keys and self._save_continuation_dismissed(keys + [current.key]):
+            self.status_line.show_message("已从待续办移除，可用「恢复已移除项」恢复")
+
+    def _restore_continuation_items(self) -> None:
+        if self._save_continuation_dismissed([]):
+            self.status_line.show_message("已恢复仍需续办的任务")
+
+    def _refresh_home_continuations(self) -> None:
+        if not hasattr(self, "home"):
+            return
+        self.home.set_continuation_items(
+            self._build_home_continuations(self.db.all())
+        )
+
+    def _open_continuation_item(self, entry: ContinuationItem) -> None:
+        """只打开续办所需页面；实际上传、下载与重试仍由用户触发。"""
+        if entry.kind == "draft":
+            self._navigate("workspace")
+            return
+        if entry.kind == "submission":
+            record = self.db.get(entry.record_id) if entry.record_id else None
+            if record is None:
+                self._refresh_home()
+                self.toast.show_message("这条投稿记录已不存在，请刷新后重试", "warn")
+                return
+            self._load_record(record)
+            return
+        if entry.kind == "download":
+            self._show_download_tasks()
 
     def _adopt_import_root(self, directory: str) -> None:
         selected = Path(directory).resolve()
@@ -3758,6 +3848,7 @@ class MainWindow(QMainWindow):
         self._current_history_id = record.get("id", "")
         self.workspace.load_draft(draft)
         self._navigate("workspace")
+        self._refresh_home_continuations()
         self.toast.show_message("已载入历史记录，可修改后重新发布", "ok")
 
     def _delete_record(self, record_id: str) -> None:

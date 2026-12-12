@@ -31,6 +31,7 @@ from ..download_tasks import (
     DownloadTask,
     format_bytes,
 )
+from .dialog_layout import DialogActionLayout, DialogLayoutController
 from .theme import active_theme, palette
 
 
@@ -54,7 +55,6 @@ class DownloadTasksDialog(QDialog):
         self.setObjectName("DownloadTasksDialog")
         self.setWindowTitle("下载任务中心")
         self.resize(880, 560)
-        self.setMinimumSize(720, 420)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(20, 18, 20, 16)
@@ -72,6 +72,7 @@ class DownloadTasksDialog(QDialog):
         header.addLayout(title_box, 1)
         self.limit_label = QLabel("最多同时下载 2 个")
         self.limit_label.setObjectName("Faint")
+        self.limit_label.setWordWrap(True)
         header.addWidget(self.limit_label, 0, Qt.AlignmentFlag.AlignTop)
         outer.addLayout(header)
 
@@ -124,6 +125,7 @@ class DownloadTasksDialog(QDialog):
         close.clicked.connect(self.close)
         footer.addWidget(close)
         outer.addLayout(footer)
+        self._dialog_layout = DialogLayoutController(self, header, tables=(self.table,))
 
     def set_theme(self, theme: str) -> None:
         self._theme = "light" if theme == "light" else "dark"
@@ -175,7 +177,6 @@ class DownloadTasksDialog(QDialog):
             progress.setObjectName("TaskProgress")
             progress.setTextVisible(True)
             progress.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            progress.setFixedHeight(22)
             actions = QWidget()
             action_layout = QHBoxLayout(actions)
             action_layout.setContentsMargins(4, 0, 4, 0)
@@ -342,7 +343,6 @@ class DownloadTasksDialog(QDialog):
             )
         else:
             return None
-        button.setFixedHeight(28)
         button.setMinimumWidth(72)
         return button
 

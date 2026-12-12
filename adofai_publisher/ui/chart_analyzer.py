@@ -19,7 +19,9 @@ from PySide6.QtWidgets import (
 
 from ..chart_analyzer import ChartAnalysis, analyze_chart
 from ..models import LevelInfo
+from .dialog_layout import DialogActionLayout, DialogLayoutController, scrollable_dialog_body
 from .theme import active_theme
+from .wrapped_label import WrappedLabel
 
 CHART_SUFFIXES = (".adofai", ".ard", ".zip", ".adozip")
 
@@ -47,17 +49,18 @@ class ChartAnalyzerDialog(QDialog):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(18, 18, 18, 14)
         outer.setSpacing(12)
+        self.body_scroll, body = scrollable_dialog_body(outer)
 
         title = QLabel("谱面文件分析")
         title.setObjectName("PageTitle")
-        outer.addWidget(title)
+        body.addWidget(title)
         subtitle = QLabel(
             "拖入 .adofai、.ard、.zip 或 .adozip，读取 BPM、物量、midspin 和变速信息。"
             "时长与密度为按 BPM / 变速事件估算。"
         )
         subtitle.setObjectName("Muted")
         subtitle.setWordWrap(True)
-        outer.addWidget(subtitle)
+        body.addWidget(subtitle)
 
         online_row = QHBoxLayout()
         online_label = QLabel("TUF 编号")
@@ -72,11 +75,12 @@ class ChartAnalyzerDialog(QDialog):
         self.online_button.clicked.connect(self._request_online)
         online_hint = QLabel("直接读取公开谱面 JSON，不下载整个谱面包")
         online_hint.setObjectName("Faint")
+        online_hint.setWordWrap(True)
         online_row.addWidget(online_label)
         online_row.addWidget(self.online_input)
         online_row.addWidget(self.online_button)
         online_row.addWidget(online_hint, 1)
-        outer.addLayout(online_row)
+        body.addLayout(online_row)
 
         self.drop_area = QFrame()
         self.drop_area.setObjectName("DropArea")
@@ -85,18 +89,19 @@ class ChartAnalyzerDialog(QDialog):
         drop_box.setSpacing(4)
         drop_title = QLabel("把谱面文件拖到这里")
         drop_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        drop_title.setStyleSheet("font-size: 15px; font-weight: 600;")
+        drop_title.setObjectName("CardTitle")
         drop_hint = QLabel(
             "支持 .adofai、.ard、.zip、.adozip 谱面包，也可以拖入包含谱面的文件夹"
         )
         drop_hint.setObjectName("Faint")
+        drop_hint.setWordWrap(True)
         drop_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         drop_box.addWidget(drop_title)
         drop_box.addWidget(drop_hint)
-        outer.addWidget(self.drop_area)
+        body.addWidget(self.drop_area)
 
         file_row = QHBoxLayout()
-        self.path_label = QLabel("还没有选择文件")
+        self.path_label = WrappedLabel("还没有选择文件")
         self.path_label.setObjectName("Muted")
         self.path_label.setWordWrap(True)
         choose = QPushButton("选择文件")
@@ -104,7 +109,7 @@ class ChartAnalyzerDialog(QDialog):
         choose.clicked.connect(self._choose_file)
         file_row.addWidget(self.path_label, 1)
         file_row.addWidget(choose)
-        outer.addLayout(file_row)
+        body.addLayout(file_row)
 
         result_frame = QFrame()
         result_frame.setObjectName("Card")
@@ -113,6 +118,9 @@ class ChartAnalyzerDialog(QDialog):
         result_layout.setHorizontalSpacing(18)
         result_layout.setVerticalSpacing(8)
         self.values: dict[str, QLabel] = {}
+        self._result_fields: list[tuple[QLabel, QLabel]] = []
+        self._result_grid = result_layout
+        self._result_paired = True
         rows = [
             ("song", "曲名"),
             ("artist", "曲师"),
@@ -132,22 +140,24 @@ class ChartAnalyzerDialog(QDialog):
             row, col = divmod(index, 2)
             label = QLabel(text)
             label.setObjectName("Faint")
-            value = QLabel("-")
+            value = WrappedLabel("-")
             value.setWordWrap(True)
             value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             self.values[key] = value
+            self._result_fields.append((label, value))
             result_layout.addWidget(label, row, col * 2)
             result_layout.addWidget(value, row, col * 2 + 1)
         result_layout.setColumnStretch(1, 1)
         result_layout.setColumnStretch(3, 1)
-        outer.addWidget(result_frame)
+        body.addWidget(result_frame)
 
-        self.status = QLabel("等待选择谱面文件。")
+        self.status = WrappedLabel("等待选择谱面文件。")
         self.status.setObjectName("Muted")
         self.status.setWordWrap(True)
-        outer.addWidget(self.status, 1)
+        body.addWidget(self.status)
+        body.addStretch(1)
 
-        actions = QHBoxLayout()
+        actions = DialogActionLayout()
         self.add_button = QPushButton("加入本地谱面库")
         self.add_button.setObjectName("PrimaryButton")
         self.add_button.setEnabled(False)
@@ -162,9 +172,26 @@ class ChartAnalyzerDialog(QDialog):
         close.clicked.connect(self.reject)
         actions.addWidget(self.add_button)
         actions.addWidget(self.publish_button)
-        actions.addStretch(1)
         actions.addWidget(close)
         outer.addLayout(actions)
+        self._dialog_layout = DialogLayoutController(
+            self, online_row, file_row, on_reflow=self._reflow_results,
+        )
+
+    def _reflow_results(self) -> None:
+        # 放大文字时更早收成单列，不把四列字段压进窄窗。
+        paired = self.width() >= self.fontMetrics().horizontalAdvance("宽") * 48
+        if paired == self._result_paired:
+            return
+        self._result_paired = paired
+        for label, value in self._result_fields:
+            self._result_grid.removeWidget(label)
+            self._result_grid.removeWidget(value)
+        for index, (label, value) in enumerate(self._result_fields):
+            row, column = divmod(index, 2) if paired else (index, 0)
+            self._result_grid.addWidget(label, row, column * 2)
+            self._result_grid.addWidget(value, row, column * 2 + 1)
+        self._result_grid.setColumnStretch(3, 1 if paired else 0)
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
         if self._first_local_path(event):

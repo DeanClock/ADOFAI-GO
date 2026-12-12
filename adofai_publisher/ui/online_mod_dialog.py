@@ -10,7 +10,9 @@ from PySide6.QtWidgets import (
 )
 
 from ..adofaitools import resource_page_url, version_items
+from .dialog_layout import DialogActionLayout, DialogLayoutController, scrollable_dialog_body
 from .widgets import ChoiceCombo
+from .wrapped_label import WrappedLabel
 
 
 class OnlineModDialog(QDialog):
@@ -29,22 +31,25 @@ class OnlineModDialog(QDialog):
         self.setWindowTitle(f"资源详情 · {item.get('display_name') or item.get('slug')}")
         self.resize(800, 700)
         layout = QVBoxLayout(self)
-        title = QLabel(str(detail.get("displayName") or item.get("display_name") or item.get("slug")))
+        self.body_scroll, body = scrollable_dialog_body(layout)
+        title = WrappedLabel(str(detail.get("displayName") or item.get("display_name") or item.get("slug")))
         title.setTextFormat(Qt.TextFormat.PlainText)
         title.setObjectName("Value")
-        layout.addWidget(title)
+        title.setWordWrap(True)
+        body.addWidget(title)
         self.description = QPlainTextEdit()
         self.description.setReadOnly(True)
         # Markdown/HTML from the site remains plain text: no embedded remote resources.
         self.description.setPlainText(str(detail.get("description") or detail.get("summary") or "未提供介绍。"))
-        layout.addWidget(self.description, 1)
-        self.meta = QLabel(
+        self.description.setMinimumHeight(100)
+        body.addWidget(self.description)
+        self.meta = WrappedLabel(
             f"资源类型：{item.get('resource_type') or 'MOD'}  ·  标识：{item.get('slug')}\n"
             f"下载：{detail.get('downloadCount', '未知')}  ·  更新：{detail.get('updatedAt') or '未知'}"
         )
         self.meta.setTextFormat(Qt.TextFormat.PlainText)
         self.meta.setWordWrap(True)
-        layout.addWidget(self.meta)
+        body.addWidget(self.meta)
         binding_row = QHBoxLayout()
         binding_row.addWidget(QLabel("关联本地 UMM 模组"))
         self.binding_combo = ChoiceCombo()
@@ -59,7 +64,7 @@ class OnlineModDialog(QDialog):
         self.bind_button.setEnabled(self.binding_combo.isEnabled())
         self.bind_button.clicked.connect(lambda: self.bindingRequested.emit(self.binding_combo.currentData() or ""))
         binding_row.addWidget(self.bind_button)
-        layout.addLayout(binding_row)
+        body.addLayout(binding_row)
         channel_row = QHBoxLayout()
         channel_row.addWidget(QLabel("版本类型（作者定义）"))
         self.channel_combo = ChoiceCombo()
@@ -74,25 +79,25 @@ class OnlineModDialog(QDialog):
                                    if types else "接口未提供版本类型；不推测稳定 / 测试通道。")
         self.channel_hint.setObjectName("Faint")
         self.channel_hint.setWordWrap(True)
-        layout.addLayout(channel_row)
-        layout.addWidget(self.channel_hint)
+        body.addLayout(channel_row)
+        body.addWidget(self.channel_hint)
         self.version_combo = ChoiceCombo()
-        layout.addWidget(self.version_combo)
+        body.addWidget(self.version_combo)
         self.file_combo = ChoiceCombo()
-        layout.addWidget(self.file_combo)
+        body.addWidget(self.file_combo)
         self.version_text = QPlainTextEdit()
         self.version_text.setReadOnly(True)
-        layout.addWidget(self.version_text, 1)
-        self.compare_label = QLabel()
+        self.version_text.setMinimumHeight(100)
+        body.addWidget(self.version_text)
+        self.compare_label = WrappedLabel()
         self.compare_label.setWordWrap(True)
         self.compare_label.setTextFormat(Qt.TextFormat.PlainText)
-        layout.addWidget(self.compare_label)
-        actions = QHBoxLayout()
+        body.addWidget(self.compare_label)
+        actions = DialogActionLayout()
         website = QPushButton("在网站查看")
         website.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(resource_page_url(
             str(item.get("resource_type") or "MOD"), str(item.get("slug") or "")))))
         actions.addWidget(website)
-        actions.addStretch(1)
         self.install_button = QPushButton("下载所选文件并安装")
         self.install_button.setObjectName("TaskAction")
         self.install_button.clicked.connect(self._request_install)
@@ -105,6 +110,17 @@ class OnlineModDialog(QDialog):
         self.version_combo.currentIndexChanged.connect(self._fill_files)
         self.file_combo.currentIndexChanged.connect(self._update_install_enabled)
         self._fill_versions()
+        self._dialog_layout = DialogLayoutController(
+            self, binding_row, channel_row, on_reflow=self._reflow_text_capacity,
+        )
+
+    def _reflow_text_capacity(self) -> None:
+        # 正文和更新记录各占稳定容量，长内容内部滚动，选择项不随内容增长。
+        height = max(self.fontMetrics().lineSpacing() * 5, min(180, self.height() // 4))
+        if self.description.height() != height:
+            self.description.setFixedHeight(height)
+        if self.version_text.height() != height:
+            self.version_text.setFixedHeight(height)
 
     def _fill_versions(self, *_args) -> None:
         selected_type = self.channel_combo.currentData()

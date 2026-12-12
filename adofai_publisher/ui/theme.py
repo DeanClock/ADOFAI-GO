@@ -50,7 +50,7 @@ __all__ = [
 
 
 # ---------------------------------------------------------------------------
-# 旧调色板：20 个键与改造前完全一致，只是换成新的暖色取值。
+# 旧调色板：20 个键与改造前完全一致，保持暖色操作的兼容语义。
 # ---------------------------------------------------------------------------
 
 
@@ -204,8 +204,8 @@ def _foundation(t: ThemeTokens, m: Metrics) -> str:
             ),
             _rule(
                 "QMenu::item:selected",
-                f"background: {t.accent_soft}",
-                f"color: {t.clay}",
+                f"background: {t.selection_soft}",
+                f"color: {t.selection}",
             ),
             _rule(
                 "QMenu::separator",
@@ -219,9 +219,8 @@ def _foundation(t: ThemeTokens, m: Metrics) -> str:
 
 def _shell(t: ThemeTokens, m: Metrics) -> str:
     """外壳：侧边栏、导航、顶栏、页面标题、状态栏。"""
-    # 步骤条头部条与 ContentSheet 的 surface 拉开一档：浅色更深、深色更亮。
-    # 深色若用 field，未激活步号圆圈（同样是 field）会糊在头部底色里。
-    step_header_bg = t.surface_hover
+    # 外壳和步骤眉页共用星轨条带，输入区与内容卡片保持独立层级。
+    step_header_bg = t.sidebar
     return "\n".join(
         [
             _rule(
@@ -234,7 +233,7 @@ def _shell(t: ThemeTokens, m: Metrics) -> str:
                 f"font-family: {TITLE_FAMILY}",
                 f"font-size: {m.font_display}pt",
                 f"font-weight: {m.title_weight}",
-                f"color: {t.clay}",
+                f"color: {t.selection}",
             ),
             _rule(
                 "QLabel#LogoBadge",
@@ -269,16 +268,16 @@ def _shell(t: ThemeTokens, m: Metrics) -> str:
                 f"background: {t.surface_hover}",
                 f"color: {t.ink}",
             ),
-            _rule("QPushButton#NavButton:pressed", f"background: {t.accent_soft}"),
+            _rule("QPushButton#NavButton:pressed", f"background: {t.selection_soft}"),
             _rule(
                 "QPushButton#NavButton:checked",
-                f"background: {t.accent_soft}",
+                f"background: {t.selection_soft}",
                 f"border: 1px solid {t.line}",
-                f"border-left: 3px solid {t.clay}",
-                f"color: {t.clay}",
+                f"border-left: 3px solid {t.selection}",
+                f"color: {t.selection}",
                 "font-weight: 600",
             ),
-            _rule("QPushButton#NavButton:focus", f"border: 1px solid {t.clay}"),
+            _rule("QPushButton#NavButton:focus", f"border: 1px solid {t.selection}"),
             _rule(
                 "QPushButton#NavButton:disabled",
                 f"color: {t.ink_faint}",
@@ -286,7 +285,7 @@ def _shell(t: ThemeTokens, m: Metrics) -> str:
             ),
             _rule(
                 "QFrame#TopBar",
-                f"background: {t.surface}",
+                f"background: {t.sidebar}",
                 f"border-bottom: 1px solid {t.line_soft}",
             ),
             _rule(
@@ -316,7 +315,7 @@ def _shell(t: ThemeTokens, m: Metrics) -> str:
             # 外壳（UI-4）：内容圆角板与底部状态行。
             _rule(
                 "QFrame#ContentSheet",
-                f"background: {t.surface}",
+                f"background: {t.sidebar}",
                 f"border: 1px solid {t.line}",
                 f"border-radius: {m.radius_sheet}px",
             ),
@@ -327,10 +326,10 @@ def _shell(t: ThemeTokens, m: Metrics) -> str:
                 f"border-bottom: 1px solid {t.line}",
             ),
             _rule("QScrollArea#WorkspaceScroll", "background: transparent", "border: none"),
-            _rule("QWidget#WorkspaceBody", f"background: {t.paper_top}"),
+            _rule("QWidget#WorkspaceBody", f"background: {t.paper_bottom}"),
             _rule(
                 "QFrame#StatusLine",
-                f"background: {t.surface}",
+                f"background: {t.sidebar}",
                 f"border-top: 1px solid {t.line_soft}",
             ),
             _rule("QLabel#StatusText", f"color: {t.ink_muted}"),
@@ -370,13 +369,13 @@ def _controls(t: ThemeTokens, m: Metrics) -> str:
                 f"border-radius: {m.radius_control}px",
                 f"padding: 7px {m.space_8 + 2}px",
                 f"min-height: {max(20, round(m.font_body * 1.34))}px",
-                f"selection-background-color: {t.clay}",
-                f"selection-color: {t.on_accent}",
+                f"selection-background-color: {t.selection}",
+                f"selection-color: {t.on_selection}",
             ),
             _rule(
                 "QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus, "
                 "QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus",
-                f"border: 1px solid {t.clay}",
+                f"border: 1px solid {t.selection}",
             ),
             _rule(
                 "QLineEdit:disabled, QPlainTextEdit:disabled, QTextEdit:disabled, "
@@ -391,8 +390,8 @@ def _controls(t: ThemeTokens, m: Metrics) -> str:
                 "QComboBox QAbstractItemView",
                 f"background: {t.surface}",
                 f"border: 1px solid {t.line}",
-                f"selection-background-color: {t.clay}",
-                f"selection-color: {t.on_accent}",
+                f"selection-background-color: {t.selection}",
+                f"selection-color: {t.on_selection}",
             ),
             _rule(
                 "QSpinBox::up-button, QSpinBox::down-button, "
@@ -413,14 +412,14 @@ def _controls(t: ThemeTokens, m: Metrics) -> str:
             _rule(
                 "QPushButton:hover",
                 f"background: {t.surface_hover}",
-                f"border-color: {t.clay}",
+                f"border-color: {t.selection}",
             ),
             _rule(
                 "QPushButton:pressed",
                 f"background: {t.line_soft}",
-                f"border-color: {t.clay_pressed}",
+                f"border-color: {t.selection}",
             ),
-            _rule("QPushButton:focus", f"border: 1px solid {t.clay}"),
+            _rule("QPushButton:focus", f"border: 1px solid {t.selection}"),
             _rule(
                 "QPushButton:disabled",
                 f"color: {t.ink_faint}",
@@ -448,7 +447,7 @@ def _controls(t: ThemeTokens, m: Metrics) -> str:
             ),
             _rule(
                 "QPushButton#PrimaryButton:focus",
-                f"border: 1px solid {t.clay_pressed}",
+                f"border: 2px solid {t.selection}",
             ),
             _rule(
                 "QPushButton#PrimaryButton:disabled",
@@ -483,16 +482,16 @@ def _controls(t: ThemeTokens, m: Metrics) -> str:
             _rule(
                 "QPushButton#GhostButton:hover",
                 f"background: {t.surface_hover}",
-                f"border-color: {t.clay}",
+                f"border-color: {t.selection}",
                 f"color: {t.ink}",
             ),
             _rule(
                 "QPushButton#GhostButton:pressed",
                 f"background: {t.line_soft}",
-                f"border-color: {t.clay_pressed}",
+                f"border-color: {t.selection}",
             ),
             # ID 选择器优先级高于通用 :focus，必须单独补焦点环。
-            _rule("QPushButton#GhostButton:focus", f"border: 1px solid {t.clay}"),
+            _rule("QPushButton#GhostButton:focus", f"border: 1px solid {t.selection}"),
             _rule(
                 "QPushButton#GhostButton:disabled",
                 f"background: {t.surface}",
@@ -515,12 +514,41 @@ def _controls(t: ThemeTokens, m: Metrics) -> str:
             _rule("QPushButton#SegmentButton:pressed", f"background: {t.line_soft}"),
             _rule(
                 "QPushButton#SegmentButton:checked",
-                f"background: {t.accent_soft}",
-                f"border-color: {t.clay}",
-                f"color: {t.clay}",
+                f"background: {t.selection_soft}",
+                f"border-color: {t.selection}",
+                f"color: {t.selection}",
                 "font-weight: 600",
             ),
-            _rule("QPushButton#SegmentButton:focus", f"border: 1px solid {t.clay}"),
+            _rule("QPushButton#SegmentButton:focus", f"border: 1px solid {t.selection}"),
+            _rule(
+                "QPushButton#DangerButton:disabled, QPushButton#SegmentButton:disabled",
+                f"color: {t.ink_faint}",
+                f"background: {t.surface}",
+                f"border-color: {t.line_soft}",
+            ),
+            _rule(
+                "QToolButton",
+                f"background: {t.field}",
+                f"border: 1px solid {t.line}",
+                f"border-radius: {m.radius_control}px",
+                f"padding: {m.space_4}px {m.space_8}px",
+            ),
+            _rule("QToolButton:hover", f"background: {t.selection_soft}",
+                  f"border-color: {t.selection}"),
+            _rule("QToolButton:focus", f"border: 1px solid {t.selection}"),
+            _rule("QToolButton:checked", f"background: {t.selection_soft}",
+                  f"border-color: {t.selection}", f"color: {t.selection}"),
+            _rule("QToolButton:disabled", f"color: {t.ink_faint}",
+                  f"border-color: {t.line_soft}"),
+            _rule("QRadioButton", f"spacing: {m.space_8}px"),
+            _rule("QRadioButton::indicator", "width: 16px", "height: 16px",
+                  "border-radius: 8px", f"border: 1px solid {t.line}",
+                  f"background: {t.field}"),
+            _rule("QRadioButton::indicator:checked", f"background: {t.selection}",
+                  f"border: 3px solid {t.field}"),
+            _rule("QRadioButton::indicator:hover", f"border-color: {t.selection}"),
+            _rule("QCheckBox:focus, QRadioButton:focus", f"color: {t.selection}"),
+            _rule("QRadioButton:disabled", f"color: {t.ink_faint}"),
             _rule("QCheckBox", f"spacing: {m.space_8}px"),
             _rule(
                 "QCheckBox::indicator",
@@ -530,11 +558,11 @@ def _controls(t: ThemeTokens, m: Metrics) -> str:
                 f"border: 1px solid {t.line}",
                 f"background: {t.field}",
             ),
-            _rule("QCheckBox::indicator:hover", f"border-color: {t.clay}"),
+            _rule("QCheckBox::indicator:hover", f"border-color: {t.selection}"),
             _rule(
                 "QCheckBox::indicator:checked",
-                f"background: {t.clay}",
-                f"border-color: {t.clay}",
+                f"background: {t.selection}",
+                f"border-color: {t.selection}",
             ),
             _rule("QCheckBox:disabled", f"color: {t.ink_faint}"),
             _rule(
@@ -580,6 +608,11 @@ def _controls(t: ThemeTokens, m: Metrics) -> str:
 
 def _components(t: ThemeTokens, m: Metrics) -> str:
     """业务组件：卡片、磁贴、列表、表格、下载条、Toast、Chip。"""
+    # QSS 的进度文字只有一种颜色，不会随 chunk 自动反色。
+    # 保留冰蓝轮廓与填充范围，让同一段文字跨过已完成/未完成区仍可读。
+    data_fill = "rgba({}, {}, {}, 0.4)".format(
+        *(int(t.data[index:index + 2], 16) for index in (1, 3, 5))
+    )
     return "\n".join(
         [
             _rule(
@@ -607,6 +640,7 @@ def _components(t: ThemeTokens, m: Metrics) -> str:
             ),
             _rule(
                 "QLabel#StatValue",
+                f"color: {t.data}",
                 f"font-family: {TITLE_FAMILY}",
                 f"font-size: {m.font_display}pt",
                 f"font-weight: {m.title_weight}",
@@ -640,7 +674,7 @@ def _components(t: ThemeTokens, m: Metrics) -> str:
             ),
             _rule(
                 "QLabel#GuideStepNumber",
-                f"color: {t.clay}",
+                f"color: {t.selection}",
                 f"font-size: {m.font_small}pt",
                 "font-weight: 700",
             ),
@@ -669,9 +703,9 @@ def _components(t: ThemeTokens, m: Metrics) -> str:
                 "QToolButton#ObsAdvancedButton:hover",
                 f"background: {t.surface_hover}",
                 f"border-color: {t.line}",
-                f"color: {t.clay}",
+                f"color: {t.selection}",
             ),
-            _rule("QToolButton#ObsAdvancedButton:focus", f"border-color: {t.clay}"),
+            _rule("QToolButton#ObsAdvancedButton:focus", f"border-color: {t.selection}"),
             _rule(
                 "QPushButton#ToolTile",
                 "text-align: left",
@@ -683,9 +717,9 @@ def _components(t: ThemeTokens, m: Metrics) -> str:
             ),
             _rule(
                 "QPushButton#ToolTile:hover",
-                f"background: {t.accent_soft}",
-                f"border-color: {t.clay}",
-                f"color: {t.clay}",
+                f"background: {t.selection_soft}",
+                f"border-color: {t.selection}",
+                f"color: {t.selection}",
             ),
             _rule(
                 "QPushButton#SnippetCard",
@@ -697,15 +731,15 @@ def _components(t: ThemeTokens, m: Metrics) -> str:
             ),
             _rule(
                 "QPushButton#SnippetCard:hover",
-                f"background: {t.accent_soft}",
-                f"border-color: {t.clay}",
-                f"color: {t.clay}",
+                f"background: {t.selection_soft}",
+                f"border-color: {t.selection}",
+                f"color: {t.selection}",
             ),
             _rule(
                 "QPushButton#SnippetCard:checked",
-                f"background: {t.clay}",
-                f"border-color: {t.clay}",
-                f"color: {t.on_accent}",
+                f"background: {t.selection}",
+                f"border-color: {t.selection}",
+                f"color: {t.on_selection}",
                 "font-weight: 700",
             ),
             _rule(
@@ -759,15 +793,15 @@ def _components(t: ThemeTokens, m: Metrics) -> str:
             ),
             _rule(
                 'QPushButton#DownloadQueueButton[active="true"]',
-                f"background: {t.accent_soft}",
-                f"border: 1px solid {t.clay}",
-                f"color: {t.clay}",
+                f"background: {t.selection_soft}",
+                f"border: 1px solid {t.selection}",
+                f"color: {t.selection}",
                 "font-weight: 700",
             ),
             _rule(
                 "QPushButton#DownloadQueueButton:hover",
-                f"border-color: {t.clay}",
-                f"color: {t.clay}",
+                f"border-color: {t.selection}",
+                f"color: {t.selection}",
             ),
             _rule(
                 "QProgressBar#DownloadBar",
@@ -776,7 +810,7 @@ def _components(t: ThemeTokens, m: Metrics) -> str:
                 "border-radius: 4px",
                 "height: 8px",
             ),
-            _rule("QProgressBar#DownloadBar::chunk", f"background: {t.clay}", "border-radius: 3px"),
+            _rule("QProgressBar#DownloadBar::chunk", f"background: {t.data}", "border-radius: 3px"),
             _rule(
                 "QProgressBar#TaskProgress",
                 f"background: {t.field}",
@@ -786,7 +820,8 @@ def _components(t: ThemeTokens, m: Metrics) -> str:
                 f"font-size: {m.font_caption}pt",
                 "text-align: center",
             ),
-            _rule("QProgressBar#TaskProgress::chunk", f"background: {t.clay}", "border-radius: 5px"),
+            _rule("QProgressBar#TaskProgress::chunk", f"background: {data_fill}",
+                  f"border: 1px solid {t.data}", "border-radius: 5px"),
             _rule(
                 "QPushButton#TaskAction, QPushButton#TaskActionDanger",
                 "padding: 5px 10px",
@@ -796,7 +831,7 @@ def _components(t: ThemeTokens, m: Metrics) -> str:
             ),
             _rule(
                 "QPushButton#TaskAction",
-                f"color: {t.clay}",
+                f"color: {t.selection}",
                 f"border: 1px solid {t.line}",
             ),
             _rule(
@@ -807,13 +842,24 @@ def _components(t: ThemeTokens, m: Metrics) -> str:
             ),
             _rule(
                 "QPushButton#TaskAction:hover",
-                f"background: {t.accent_soft}",
-                f"border-color: {t.clay}",
+                f"background: {t.selection_soft}",
+                f"border-color: {t.selection}",
             ),
             _rule(
                 "QPushButton#TaskActionDanger:hover",
                 f"background: {t.danger_soft}",
                 f"border-color: {t.danger}",
+            ),
+            _rule(
+                "QPushButton#TaskAction:disabled, QPushButton#TaskActionDanger:disabled",
+                f"color: {t.ink_faint}",
+                f"background: {t.surface}",
+                f"border-color: {t.line_soft}",
+            ),
+            _rule(
+                "QPushButton#TaskAction:focus, QPushButton#TaskActionDanger:focus, "
+                "QPushButton#DangerButton:focus",
+                f"border: 1px solid {t.selection}",
             ),
             _rule(
                 "QFrame#UmmModRow",
@@ -830,7 +876,7 @@ def _components(t: ThemeTokens, m: Metrics) -> str:
             ),
             _rule(
                 "QLabel#FlowNumber",
-                f"color: {t.clay}",
+                f"color: {t.selection}",
                 f"font-family: {MONO_FAMILY}",
                 f"font-size: {m.font_small}pt",
                 "font-weight: 700",
@@ -847,8 +893,8 @@ def _components(t: ThemeTokens, m: Metrics) -> str:
             ),
             _rule(
                 "QPushButton#RecentRow:hover",
-                f"background: {t.accent_soft}",
-                f"color: {t.clay}",
+                f"background: {t.selection_soft}",
+                f"color: {t.selection}",
             ),
             _rule("QLabel#Muted", f"color: {t.ink_muted}"),
             _rule("QLabel#Faint", f"color: {t.ink_faint}", f"font-size: {m.font_small}pt"),
@@ -859,7 +905,7 @@ def _components(t: ThemeTokens, m: Metrics) -> str:
                 f"font-family: {MONO_FAMILY}",
                 f"font-size: {m.font_display}pt",
                 "font-weight: 700",
-                f"color: {t.clay}",
+                f"color: {t.data}",
             ),
             _rule(
                 "QTextEdit#Log",
@@ -878,8 +924,8 @@ def _components(t: ThemeTokens, m: Metrics) -> str:
                 f"border-radius: {m.radius_control}px",
                 f"alternate-background-color: {t.surface}",
                 f"color: {t.ink}",
-                f"selection-background-color: {t.clay}",
-                f"selection-color: {t.on_accent}",
+                f"selection-background-color: {t.selection}",
+                f"selection-color: {t.on_selection}",
             ),
             _rule(
                 "QListWidget::item, QListView::item, QTreeWidget::item, QTreeView::item",
@@ -895,8 +941,8 @@ def _components(t: ThemeTokens, m: Metrics) -> str:
             _rule(
                 "QListWidget::item:selected, QListView::item:selected, "
                 "QTreeWidget::item:selected, QTreeView::item:selected",
-                f"background: {t.clay}",
-                f"color: {t.on_accent}",
+                f"background: {t.selection}",
+                f"color: {t.on_selection}",
             ),
             _rule(
                 "QTableWidget",
@@ -906,14 +952,14 @@ def _components(t: ThemeTokens, m: Metrics) -> str:
                 f"gridline-color: {t.line_soft}",
                 f"alternate-background-color: {t.surface}",
                 f"color: {t.ink}",
-                f"selection-background-color: {t.clay}",
-                f"selection-color: {t.on_accent}",
+                f"selection-background-color: {t.selection}",
+                f"selection-color: {t.on_selection}",
             ),
             _rule("QTableWidget::item", "padding: 6px"),
             _rule(
                 "QTableWidget::item:selected",
-                f"background: {t.clay}",
-                f"color: {t.on_accent}",
+                f"background: {t.selection}",
+                f"color: {t.on_selection}",
             ),
             _rule(
                 "QTableWidget#DownloadTaskTable",
@@ -975,32 +1021,32 @@ def _components(t: ThemeTokens, m: Metrics) -> str:
             _rule(
                 "QLabel#Toast",
                 f"background: {t.surface}",
-                f"border: 1px solid {t.clay}",
+                f"border: 1px solid {t.selection}",
                 f"border-radius: {m.radius_card}px",
                 f"padding: {m.space_8 + 2}px {m.space_16}px",
                 "font-weight: 600",
             ),
             _rule(
                 "QPushButton#ToastAction",
-                f"background: {t.accent_soft}",
-                f"border: 1px solid {t.clay}",
+                f"background: {t.selection_soft}",
+                f"border: 1px solid {t.selection}",
                 f"border-radius: {m.radius_control}px",
-                f"color: {t.clay}",
+                f"color: {t.selection}",
                 f"padding: 5px {m.space_12}px",
                 "font-weight: 600",
             ),
             _rule(
                 "QPushButton#ToastAction:hover",
-                f"background: {t.clay}",
-                f"color: {t.on_accent}",
+                f"background: {t.selection}",
+                f"color: {t.on_selection}",
             ),
             _rule(
                 "QLabel#Chip",
-                f"background: {t.accent_soft}",
+                f"background: {t.selection_soft}",
                 f"border: 1px solid {t.line}",
                 f"border-radius: {m.radius_control}px",
                 "padding: 2px 8px",
-                f"color: {t.clay}",
+                f"color: {t.selection}",
                 f"font-size: {m.font_small}pt",
             ),
             _rule(
@@ -1040,7 +1086,8 @@ def _components(t: ThemeTokens, m: Metrics) -> str:
                 f"color: {t.ink}",
                 f"font-size: {m.font_small}pt",
             ),
-            _rule("QProgressBar::chunk", f"background: {t.clay}", "border-radius: 6px"),
+            _rule("QProgressBar::chunk", f"background: {data_fill}",
+                  f"border: 1px solid {t.data}", "border-radius: 6px"),
             _rule("QDialog#DownloadTasksDialog", f"background: {t.paper_top}"),
         ]
     )
@@ -1080,8 +1127,8 @@ def _states(t: ThemeTokens, m: Metrics) -> str:
             _rule('QLabel[busy="true"]', f"color: {t.ink_muted}"),
             _rule(
                 'QFrame#DropZone[dragging="true"], QFrame#CoverPicker[dragging="true"]',
-                f"border: 1px dashed {t.clay}",
-                f"background: {t.accent_soft}",
+                f"border: 1px dashed {t.selection}",
+                f"background: {t.selection_soft}",
             ),
         ]
     )
@@ -1128,9 +1175,9 @@ def build_qpalette(theme: str) -> Any:
     p.setColor(QPalette.ColorRole.Button, QColor(t.surface))
     p.setColor(QPalette.ColorRole.ButtonText, QColor(t.ink))
     p.setColor(QPalette.ColorRole.BrightText, QColor(t.on_accent))
-    p.setColor(QPalette.ColorRole.Highlight, QColor(t.clay))
-    p.setColor(QPalette.ColorRole.HighlightedText, QColor(t.on_accent))
-    p.setColor(QPalette.ColorRole.Link, QColor(t.clay))
+    p.setColor(QPalette.ColorRole.Highlight, QColor(t.selection))
+    p.setColor(QPalette.ColorRole.HighlightedText, QColor(t.on_selection))
+    p.setColor(QPalette.ColorRole.Link, QColor(t.selection))
     p.setColor(QPalette.ColorRole.PlaceholderText, QColor(t.ink_faint))
     disabled = QPalette.ColorGroup.Disabled
     p.setColor(disabled, QPalette.ColorRole.Text, QColor(t.ink_faint))

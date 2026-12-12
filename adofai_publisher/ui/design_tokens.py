@@ -3,7 +3,7 @@
 这里只放纯数据：语义色、尺寸、间距、字号、动效时长。
 不导入 Qt，不依赖任何运行环境，方便测试与其他 UI 模块直接引用。
 
-配色方向：暖灰纸感、陶土橙强调、
+配色方向：静夜星海与破晓、暖色主要操作、紫色选择与焦点、
 粗字重标题、1px 细边框、大留白。浅色与深色各一套。
 """
 
@@ -51,12 +51,18 @@ class ThemeTokens:
     ink_muted: str
     ink_faint: str
 
-    # 强调色（陶土橙）
+    # 暖色主要操作（字段名保留兼容）
     clay: str
     clay_hover: str
     clay_pressed: str
     on_accent: str
     accent_soft: str
+
+    # 紫色选择与焦点；实心选择文字使用独立对比色
+    selection: str
+    on_selection: str
+    selection_soft: str
+    data: str
 
     # 状态色与对应的浅背景
     success: str
@@ -143,67 +149,109 @@ class Metrics:
 
 LIGHT_TOKENS = ThemeTokens(
     name="light",
-    paper_top="#FAF7F1",
-    paper_bottom="#F1ECE2",
-    sidebar="#F4F0E8",
-    surface="#FFFDF9",
-    surface_hover="#F6F1E8",
-    field="#FFFDFA",
-    line="#E6DFD3",
-    line_soft="#EFEAE1",
-    ink="#2B2A26",
-    ink_muted="#6F6A60",
-    ink_faint="#756E62",
-    clay="#B85735",
-    clay_hover="#A94E2F",
-    clay_pressed="#9E4528",
+    paper_top="#F8F8FF",
+    paper_bottom="#EFF1FA",
+    sidebar="#F8F8FF",
+    surface="#FFFFFF",
+    surface_hover="#EEEBFE",
+    field="#F5F7FE",
+    line="#D6DBEF",
+    line_soft="#E4E7F5",
+    ink="#19213E",
+    ink_muted="#556386",
+    ink_faint="#647194",
+    clay="#AA461D",
+    clay_hover="#903613",
+    clay_pressed="#7E300F",
     on_accent="#FFFFFF",
-    accent_soft="rgba(184, 87, 53, 0.10)",
+    accent_soft="rgba(170, 70, 29, 0.10)",
+    selection="#6754AD",
+    on_selection="#FFFFFF",
+    selection_soft="#EEEBFE",
+    data="#215F9A",
     success="#3F7D58",
     success_soft="rgba(63, 125, 88, 0.12)",
     warning="#8B5B1C",
     warning_soft="rgba(166, 106, 31, 0.12)",
     danger="#B23A32",
     danger_soft="rgba(178, 58, 50, 0.12)",
-    cover_top="rgba(184, 87, 53, 0.45)",
-    cover_mid="rgba(184, 87, 53, 0.14)",
-    cover_bottom="rgba(241, 236, 226, 0.95)",
-    shadow="#E4DCCB",
+    cover_top="rgba(103, 84, 173, 0.24)",
+    cover_mid="rgba(33, 95, 154, 0.12)",
+    cover_bottom="rgba(239, 241, 250, 0.95)",
+    shadow="#CCD3EB",
 )
 
 DARK_TOKENS = ThemeTokens(
     name="dark",
-    paper_top="#262624",
-    paper_bottom="#1F1E1D",
-    sidebar="#232220",
-    surface="#30302E",
-    surface_hover="#3A3833",
-    field="#2B2A28",
-    line="#3E3A34",
-    line_soft="#34312C",
-    ink="#EDE8DF",
-    ink_muted="#A9A295",
-    ink_faint="#A39A8D",
-    clay="#E28A6C",
-    clay_hover="#CF6B4C",
-    clay_pressed="#C96B4E",
-    on_accent="#201510",
-    accent_soft="rgba(217, 119, 87, 0.16)",
+    paper_top="#101529",
+    paper_bottom="#0B1022",
+    sidebar="#101529",
+    surface="#161E36",
+    surface_hover="#292E53",
+    field="#0E152B",
+    line="#303B5B",
+    line_soft="#242E48",
+    ink="#F4F5FF",
+    ink_muted="#AFBBDB",
+    ink_faint="#97A6CD",
+    clay="#FFBC85",
+    clay_hover="#FFCEA6",
+    clay_pressed="#F4A66D",
+    on_accent="#331D18",
+    accent_soft="rgba(255, 188, 133, 0.16)",
+    selection="#C1B5FF",
+    on_selection="#0B1022",
+    selection_soft="#292E53",
+    data="#8EDAFF",
     success="#7FBF9A",
     success_soft="rgba(127, 191, 154, 0.14)",
     warning="#E0B36A",
     warning_soft="rgba(224, 179, 106, 0.14)",
     danger="#E08A82",
     danger_soft="rgba(224, 138, 130, 0.14)",
-    cover_top="rgba(217, 119, 87, 0.50)",
-    cover_mid="rgba(217, 119, 87, 0.16)",
-    cover_bottom="rgba(31, 30, 29, 0.95)",
-    shadow="#141312",
+    cover_top="rgba(193, 181, 255, 0.32)",
+    cover_mid="rgba(142, 218, 255, 0.16)",
+    cover_bottom="rgba(11, 16, 34, 0.95)",
+    shadow="#060A17",
 )
 
 TOKENS: dict[str, ThemeTokens] = {"light": LIGHT_TOKENS, "dark": DARK_TOKENS}
 
 METRICS = Metrics()
+
+
+@dataclass(frozen=True)
+class StudioTokens:
+    """已验收的星轨语义色，供全应用与发布作品区共用。"""
+
+    canvas: str
+    bar: str
+    surface: str
+    field: str
+    line: str
+    ink: str
+    muted: str
+    accent: str
+    on_accent: str
+    hover: str
+    pressed: str
+    violet: str
+    tint: str
+    ice: str
+
+
+STUDIO = {
+    "dark": StudioTokens(
+        "#0B1022", "#101529", "#161E36", "#0E152B", "#303B5B",
+        "#F4F5FF", "#AFBBDB", "#FFBC85", "#331D18", "#FFCEA6",
+        "#F4A66D", "#C1B5FF", "#292E53", "#8EDAFF",
+    ),
+    "light": StudioTokens(
+        "#EFF1FA", "#F8F8FF", "#FFFFFF", "#F5F7FE", "#D6DBEF",
+        "#19213E", "#556386", "#AA461D", "#FFFFFF", "#903613",
+        "#7E300F", "#6754AD", "#EEEBFE", "#215F9A",
+    ),
+}
 
 
 def tokens_for(theme: str | None) -> ThemeTokens:

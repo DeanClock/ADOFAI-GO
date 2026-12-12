@@ -81,8 +81,10 @@ from ..tuf_browse import (
     pgu_name,
     q_bucket_label,
 )
-from .theme import active_palette, active_theme, metrics, palette, role_font
+from .theme import active_palette, active_theme, metrics, palette, role_font, text_scale, theme_bus, tokens
 from .design_tokens import METRICS
+from .dialog_layout import DialogActionLayout, DialogLayoutController
+from .wrapped_label import WrappedLabel
 
 
 def _choice_combo() -> QComboBox:
@@ -455,7 +457,7 @@ class ChartCardDelegate(QStyledItemDelegate):
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         hover = bool(option.state & QStyle.StateFlag.State_MouseOver)
         bg = QColor(c["card_hover"] if selected or hover else c["card"])
-        border = QColor(c["accent"] if selected else c["border"])
+        border = QColor(tokens(self._theme).selection if selected else c["border"])
         painter.setBrush(bg)
         painter.setPen(QPen(border, 1))
         painter.drawRoundedRect(card, 10, 10)
@@ -914,7 +916,7 @@ class DifficultyRangeSlider(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         if self.hasFocus():
-            painter.setPen(QPen(QColor(c["accent"]), 1, Qt.PenStyle.DashLine))
+            painter.setPen(QPen(QColor(tokens(self._theme).selection), 1, Qt.PenStyle.DashLine))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRoundedRect(self.rect().adjusted(1, 1, -2, -2), 5, 5)
         if not self.isEnabled():
@@ -1435,8 +1437,10 @@ class ChartDetailDialog(QDialog):
         title_box.setSpacing(2)
         self._title_label = QLabel()
         self._title_label.setObjectName("PageTitle")
+        self._title_label.setWordWrap(True)
         self._subtitle_label = QLabel()
         self._subtitle_label.setObjectName("Muted")
+        self._subtitle_label.setWordWrap(True)
         title_box.addWidget(self._title_label)
         title_box.addWidget(self._subtitle_label)
         header.addLayout(title_box, 1)
@@ -1472,6 +1476,8 @@ class ChartDetailDialog(QDialog):
         self._apply_meta_hint()
 
         grid = QGridLayout()
+        self._metadata_grid = grid
+        self._metadata_cells = []
         grid.setHorizontalSpacing(16)
         grid.setVerticalSpacing(8)
         for index, (label_text, _value_text) in enumerate(self._row_values()):
@@ -1484,6 +1490,7 @@ class ChartDetailDialog(QDialog):
             if label_text == "合集":
                 self.collection_value = value
             self._row_labels[label_text] = value
+            self._metadata_cells.append((label, value))
             grid.addWidget(label, row, col * 2)
             grid.addWidget(value, row, col * 2 + 1)
         grid.setColumnStretch(1, 1)
@@ -1501,6 +1508,8 @@ class ChartDetailDialog(QDialog):
         if tags:
             layout.addWidget(QLabel("标签"))
             tag_grid = QGridLayout()
+            self._tag_grid = tag_grid
+            self._tag_chips = []
             tag_grid.setHorizontalSpacing(6)
             tag_grid.setVerticalSpacing(6)
             for index, tag in enumerate(sorted(tags, key=_tag_sort_key)):
@@ -1510,9 +1519,8 @@ class ChartDetailDialog(QDialog):
                 color = str(tag.get("color") or active_palette()["accent"])
                 score = tag.get("score")
                 text = name + (f"  {round(float(score) * 100)}%" if score is not None else "")
-                chip = QLabel(text)
-                chip.setFixedHeight(26)
-                chip.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+                chip = WrappedLabel(text)
+                self._tag_chips.append(chip)
                 chip.setStyleSheet(
                     f"background: {_qss_color(color, 26)};"
                     f"border: 1px solid {_qss_color(color, 96)};"
@@ -1524,7 +1532,7 @@ class ChartDetailDialog(QDialog):
             tag_grid.setColumnStretch(4, 1)
             layout.addLayout(tag_grid)
 
-        links = QHBoxLayout()
+        links = DialogActionLayout()
         if self.level.tuf_id:
             self._link_button(links, "打开 TUF 页面", f"https://tuforums.com/levels/{self.level.tuf_id}")
             analyze_button = QPushButton("分析在线谱面")
@@ -1546,7 +1554,6 @@ class ChartDetailDialog(QDialog):
             profile_button.setObjectName("GhostButton")
             profile_button.clicked.connect(lambda: self.profileRequested.emit(item.local_path))
             links.addWidget(profile_button)
-        links.addStretch(1)
         layout.addLayout(links)
 
         history_header = QHBoxLayout()
@@ -1607,7 +1614,7 @@ class ChartDetailDialog(QDialog):
             empty.setWordWrap(True)
             layout.addWidget(empty)
 
-        actions = QHBoxLayout()
+        actions = DialogActionLayout()
         if item.source == "local" and item.entry and item.entry.get("key"):
             remove = QPushButton("从谱面库移除")
             remove.setObjectName("DangerButton")
@@ -1629,8 +1636,8 @@ class ChartDetailDialog(QDialog):
                 "需要 ADOFAI GO Bridge；可在「05 模组」页一键安装，首次安装后重启一次游戏"
             )
             game_hint.setObjectName("Faint")
-            actions.addWidget(game_hint)
-        actions.addStretch(1)
+            game_hint.setWordWrap(True)
+            layout.addWidget(game_hint)
         if self.level.song or self.level.tuf_id:
             self.publish_button = QPushButton("用这张谱面去投稿")
             self.publish_button.setObjectName("PrimaryButton")
@@ -1649,6 +1656,36 @@ class ChartDetailDialog(QDialog):
         actions.addWidget(close)
         outer.addWidget(scroll, 1)
         outer.addLayout(actions)
+        self._dialog_layout = DialogLayoutController(self, header, history_header)
+        theme_bus().changed.connect(self._reflow_detail)
+        self._reflow_detail()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._reflow_detail()
+
+    def _reflow_detail(self):
+        if not hasattr(self, "_metadata_cells"):
+            return
+        columns = 1 if self.width() < 680 * text_scale() / 100 else 2
+        grid = self._metadata_grid
+        for label, value in self._metadata_cells:
+            grid.removeWidget(label)
+            grid.removeWidget(value)
+        for index, (label, value) in enumerate(self._metadata_cells):
+            row, col = divmod(index, columns)
+            grid.addWidget(label, row, col * 2)
+            grid.addWidget(value, row, col * 2 + 1)
+        grid.setColumnStretch(3, 1 if columns == 2 else 0)
+        if hasattr(self, "_tag_chips"):
+            tags = self._tag_grid
+            count = max(1, min(4, int(self.width() / (180 * text_scale() / 100))))
+            for chip in self._tag_chips:
+                tags.removeWidget(chip)
+            for index, chip in enumerate(self._tag_chips):
+                tags.addWidget(chip, index // count, index % count)
+            for col in range(5):
+                tags.setColumnStretch(col, 1 if col < count else 0)
 
     # --- 条目信息展示（支持不关窗刷新） -------------------------------------
 
@@ -2304,7 +2341,7 @@ class SubmissionQueueDialog(QDialog):
         self.empty.hide()
         layout.addWidget(self.empty, 1)
 
-        buttons = QHBoxLayout()
+        buttons = DialogActionLayout()
         self.refresh_button = QPushButton("刷新队列")
         self.refresh_button.setObjectName("GhostButton")
         self.refresh_button.clicked.connect(lambda: self.refreshRequested.emit())
@@ -2318,7 +2355,6 @@ class SubmissionQueueDialog(QDialog):
         close.setObjectName("GhostButton")
         close.clicked.connect(self.reject)
         buttons.addWidget(self.refresh_button)
-        buttons.addStretch(1)
         buttons.addWidget(self.detail_button)
         buttons.addWidget(self.publish_button)
         buttons.addWidget(close)
@@ -2436,7 +2472,7 @@ class ChartLibraryPage(QWidget):
         self.local_list.doItemsLayout()
         self.online_list.viewport().update()
         self.local_list.viewport().update()
-        self._reflow_local_filters()
+        self._reflow_controls()
 
     def refresh_theme(self) -> None:
         self.set_theme(active_theme())
@@ -2924,7 +2960,15 @@ class ChartLibraryPage(QWidget):
             self.online_list.viewport().update()
             self.local_list.viewport().update()
         for grid, controls, wide_columns, compact_columns in self._responsive_grids:
-            columns = compact_columns if self.width() < 900 else wide_columns
+            available = max(1, self.width() - 2 * metrics().page_pad_x - 28)
+            columns = 1
+            for candidate in range(wide_columns, 0, -1):
+                widths = [0] * candidate
+                for index, widget in enumerate(controls):
+                    widths[index % candidate] = max(widths[index % candidate], widget.minimumSizeHint().width(), widget.sizeHint().width())
+                if sum(widths) + max(0, grid.horizontalSpacing()) * (candidate - 1) <= available:
+                    columns = candidate
+                    break
             for widget in controls:
                 grid.removeWidget(widget)
             for index, widget in enumerate(controls):

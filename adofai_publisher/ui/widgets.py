@@ -83,6 +83,7 @@ from .chart_library import (
 from ..thumbnails import ThumbnailLoader, shared_thumbnail_loader
 from .interactions import animations_enabled, paint_check_mark, repolish, set_tone
 from .theme import active_palette, active_theme, palette, role_font
+from .dialog_layout import DialogLayoutController, scrollable_dialog_body
 
 
 def _qcolor(value: str) -> QColor:
@@ -1208,11 +1209,20 @@ class IssueList(QWidget):
         self.layout_box.setSpacing(5)
 
     def set_issues(self, issues: list[Issue]) -> None:
-        while self.layout_box.count():
-            item = self.layout_box.takeAt(0)
+        def clear_item(item):
             widget = item.widget()
             if widget is not None:
+                widget.hide()
                 widget.deleteLater()
+                return
+            layout = item.layout()
+            if layout is not None:
+                while layout.count():
+                    clear_item(layout.takeAt(0))
+                layout.deleteLater()
+
+        while self.layout_box.count():
+            clear_item(self.layout_box.takeAt(0))
         if not issues:
             label = QLabel("没有发现问题")
             label.setObjectName("Faint")
@@ -1788,6 +1798,7 @@ class LevelPickerDialog(QDialog):
         layout.addWidget(buttons)
 
         self._apply_filters()
+        self._dialog_layout = DialogLayoutController(self, filter_row)
 
     # -- 筛选 / 排序 --------------------------------------------------------
 
@@ -1964,10 +1975,11 @@ class SearchSyntaxDialog(QDialog):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("TUF 搜索语法")
-        self.setMinimumWidth(560)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(22, 20, 22, 18)
-        layout.setSpacing(12)
+        self.resize(640, 600)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(22, 20, 22, 18)
+        self.body_scroll, layout = scrollable_dialog_body(outer)
+        example_rows = []
 
         title = QLabel("TUF 搜索语法")
         title.setObjectName("CardTitle")
@@ -2025,11 +2037,11 @@ class SearchSyntaxDialog(QDialog):
         layout.addWidget(examples_title)
         for code_text, meaning in self.EXAMPLES:
             row = QHBoxLayout()
+            example_rows.append(row)
             row.setSpacing(12)
             code = QLabel(code_text)
             code.setObjectName("Mono")
             code.setWordWrap(True)
-            code.setMinimumWidth(230)
             text = QLabel(meaning)
             text.setObjectName("Muted")
             text.setWordWrap(True)
@@ -2048,7 +2060,8 @@ class SearchSyntaxDialog(QDialog):
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok)
         buttons.button(QDialogButtonBox.StandardButton.Ok).setText("知道了")
         buttons.accepted.connect(self.accept)
-        layout.addWidget(buttons)
+        outer.addWidget(buttons)
+        self._dialog_layout = DialogLayoutController(self, *example_rows)
 
 
 class ClickableLabel(QLabel):

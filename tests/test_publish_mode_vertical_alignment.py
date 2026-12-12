@@ -10,6 +10,7 @@ from PySide6.QtCore import QPoint, QRect
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QWidget
 
 from adofai_publisher.config import Settings
+from adofai_publisher.main import _load_fonts
 from adofai_publisher.ui.main_window import MainWindow
 from adofai_publisher.ui.pages import WorkspacePage, _CenteredFlowLayout
 from adofai_publisher.ui.theme import active_theme, apply_appearance
@@ -18,7 +19,10 @@ from adofai_publisher.ui.theme import active_theme, apply_appearance
 @pytest.fixture
 def app(tmp_path, monkeypatch):
     monkeypatch.setenv("ADOFAI_TUF_HOME", str(tmp_path / "isolated-profile"))
-    return QApplication.instance() or QApplication([])
+    app = QApplication.instance() or QApplication([])
+    app.setStyle("Fusion")
+    _load_fonts()
+    return app
 
 
 @pytest.fixture
@@ -97,19 +101,19 @@ def _assert_publish_mode_geometry(
 
 
 @pytest.mark.parametrize(
-    ("width", "height", "scale", "scrolls", "wraps"),
+    ("width", "height", "scale", "scrolls"),
     (
-        (1280, 720, 100, False, False),
-        (1280, 500, 100, True, False),
-        (800, 720, 100, True, False),
-        (520, 720, 100, True, True),
-        (1280, 720, 200, False, False),
-        (800, 720, 200, True, True),
-        (520, 720, 200, True, True),
+        (1280, 720, 100, False),
+        (1280, 500, 100, True),
+        (800, 720, 100, True),
+        (520, 720, 100, True),
+        (1280, 720, 200, False),
+        (800, 720, 200, True),
+        (520, 720, 200, True),
     ),
 )
 def test_publish_mode_vertical_alignment_across_widths_and_text_scales(
-    appearance, tmp_path, width, height, scale, scrolls, wraps
+    appearance, tmp_path, width, height, scale, scrolls
 ):
     app = appearance
     apply_appearance(
@@ -123,6 +127,13 @@ def test_publish_mode_vertical_alignment_across_widths_and_text_scales(
         app.processEvents()
         page._adapt_layout()
         app.processEvents()
+        layout = page.step_one.layout()
+        # 换行取决于实际字体度量；正式字体加载前后不能共用固定宽度断言。
+        margins = layout.contentsMargins()
+        available_width = layout.geometry().width() - margins.left() - margins.right()
+        single_row_width = sum(layout.itemAt(i).sizeHint().width() for i in range(5))
+        single_row_width += 3 * 10 + round(80 * scale / 100)
+        wraps = single_row_width > available_width + 1
         _assert_publish_mode_geometry(page, scrolls=scrolls, wraps=wraps)
     finally:
         page.close()
@@ -154,6 +165,55 @@ def test_centered_flow_redistributes_extra_height_symmetrically(appearance):
     host.close()
     host.deleteLater()
     app.processEvents()
+
+
+@pytest.mark.parametrize("theme", ("dark", "light"))
+@pytest.mark.parametrize("scale", (100, 125, 200))
+@pytest.mark.parametrize("size", ((1280, 860), (960, 640)))
+def test_publish_mode_groups_have_space_or_separate_rows(
+    appearance, tmp_path, theme, scale, size
+):
+    app = appearance
+    apply_appearance({"theme": theme, "text_scale": scale, "reduce_motion": True}, app)
+    page = WorkspacePage(Settings(tmp_path / "settings.json"))
+    try:
+        page.resize(*size)
+        page.show()
+        app.processEvents()
+        page._adapt_layout()
+        app.processEvents()
+        _assert_publish_mode_geometry(page)
+        modes = [_mapped_rect(button, page) for button in (
+            page.mode_dual_button, page.mode_bili_button
+        )]
+        actions = [_mapped_rect(button, page) for button in (
+            page.resume_draft_button, page.recent_entries_button
+        )]
+        if abs(modes[-1].center().y() - actions[0].center().y()) <= 1:
+            assert actions[0].left() - modes[-1].right() - 1 >= round(80 * scale / 100)
+        else:
+            assert actions[0].top() > max(rect.bottom() for rect in modes)
+        # 常用操作仍作为完整一组换行，保持原有组内间距。
+        assert abs(actions[0].center().y() - actions[1].center().y()) <= 1
+        assert actions[1].left() - actions[0].right() - 1 == 10
+        assert page.stack_scroll.horizontalScrollBar().maximum() == 0
+        assert page.back_button.size() == page.next_button.size()
+        if size == (960, 640):
+            # 组间距计入窄窗适配，恢复宽度后仍重新计算布局。
+            page.resize(1280, 860)
+            app.processEvents()
+            page._adapt_layout()
+            app.processEvents()
+            _assert_publish_mode_geometry(page)
+            page.resize(*size)
+            app.processEvents()
+            page._adapt_layout()
+            app.processEvents()
+            _assert_publish_mode_geometry(page)
+    finally:
+        page.close()
+        page.deleteLater()
+        app.processEvents()
 
 
 @pytest.mark.parametrize("scale", (100, 200))

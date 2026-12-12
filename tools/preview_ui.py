@@ -11,6 +11,44 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
+def _sample_cover(path: Path) -> None:
+    """固定构图和随机种子，便于对照不同版本的封面缩放。"""
+    import math
+    import random
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtGui import QColor, QImage, QLinearGradient, QPainter, QPen, QPolygonF
+
+    rng = random.Random(180)
+    image = QImage(1280, 720, QImage.Format.Format_RGB32)
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    sky = QLinearGradient(0, 0, 0, 720)
+    for stop, color in [(0, "#171646"), (.42, "#8566b7"), (.68, "#ff927d"), (1, "#fddca2")]:
+        sky.setColorAt(stop, QColor(color))
+    painter.fillRect(image.rect(), sky)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor("#fff5d6"))
+    for _ in range(310):
+        r = rng.uniform(.5, 2.4)
+        painter.drawEllipse(QPointF(rng.randrange(1280), rng.randrange(420)), r, r)
+    painter.drawEllipse(QPointF(815, 337), 169, 169)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.setPen(QPen(QColor("#cffffeff"), 3))
+    painter.translate(815, 337)
+    painter.rotate(-22)
+    painter.drawEllipse(QPointF(), 432, 74)
+    painter.resetTransform()
+    painter.setPen(Qt.PenStyle.NoPen)
+    for i, color in enumerate(("#9160a2", "#593b86", "#322966", "#16163c")):
+        painter.setBrush(QColor(color))
+        ridge = [QPointF(x, 364 + 75*i + 92*math.sin(x/187+i*.52)
+                         + 38*math.sin(x/56+i) + rng.uniform(-14, 14)) for x in range(0, 1300, 16)]
+        painter.drawPolygon(QPolygonF([QPointF(0, 720), *ridge, QPointF(1280, 720)]))
+    painter.end()
+    if not image.save(str(path)):
+        raise OSError(path)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--page", default="home")
@@ -22,16 +60,24 @@ def main() -> int:
     parser.add_argument("--size", default="1280x860")
     parser.add_argument(
         "--scenario",
-        choices=("upload-login-cancel", "archive-import", "batch-stop", "disk-organize", "binding-ambiguity", "download-retry", "beta-recovery", "scan-cancel", "data-backup", "preflight"),
+        choices=("upload-login-cancel", "archive-import", "batch-stop", "disk-organize", "binding-ambiguity", "download-retry", "beta-recovery", "scan-cancel", "data-backup", "preflight", "continuation"),
         default="",
         help="离线合成反馈验收场景",
     )
     parser.add_argument("--capture-dir", type=Path, help="离屏采集页面截图后退出")
+    parser.add_argument("--sample-cover", action="store_true", help="使用合成曲绘")
+    parser.add_argument("--publish-overflow", action="store_true", help="用长简介与额外词条检查发布区滚动")
+    parser.add_argument("--capture-current", action="store_true", help="仅采集当前页")
+    parser.add_argument("--motion", action="store_true", help="可见窗口预览交互动效")
     args = parser.parse_args()
     profile = Path(tempfile.mkdtemp(prefix="adofai-ui-preview-"))
     os.environ["ADOFAI_TUF_HOME"] = str(profile)
     os.environ["ADOFAI_NO_AUTOLOGIN"] = "1"
-    os.environ["ADOFAI_REDUCE_MOTION"] = "1"
+    motion = args.motion and not args.capture_dir
+    if motion:
+        os.environ.pop("ADOFAI_REDUCE_MOTION", None)
+    else:
+        os.environ["ADOFAI_REDUCE_MOTION"] = "1"
     os.environ["ADOFAI_THUMBNAILS"] = "0"
     if args.capture_dir:
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
@@ -143,8 +189,14 @@ def main() -> int:
         samples = create_samples(profile)
     settings.update({"theme": args.theme, "text_scale": args.text_scale,
                      "auto_check_updates": False, "restore_last_draft": False,
-                     "game_hotkey_enabled": False, "reduce_motion": True,
+                     "game_hotkey_enabled": False, "reduce_motion": not motion,
                      "umm_game_dir": str(profile / "synthetic-game")})
+    if args.publish_overflow:
+        from adofai_publisher.copy_snippets import default_copy_snippets
+
+        settings.set("copy_snippets", default_copy_snippets() + [
+            {"group": "自定义", "text": f"合成词条 {n:02d}"} for n in range(1, 61)
+        ])
     apply_appearance(settings, app)
     install_interactions(app)
     if args.scenario == "beta-recovery":
@@ -156,6 +208,8 @@ def main() -> int:
     window.umm.dir_input.setReadOnly(True)
     window.umm.installer_dir_input.setReadOnly(True)
     window.setWindowTitle("ADOFAI GO · 隔离源码验收")
+    if args.scenario == "continuation":
+        window.setWindowTitle("ADOFAI GO · 待续办隔离验收")
     level = LevelInfo(tuf_id=900001, song="示例谱面 · Warm Orbit", artist="示例曲师",
                       charter="示例谱师", difficulty="P10", bpm=180, duration_ms=120000)
     video_path = profile / "示例视频.mp4"
@@ -169,14 +223,64 @@ def main() -> int:
     draft = Draft(video_path=str(video_path), level=level, tags=tags,
                   feeling_rating=feeling_rating,
                   title="【冰与火之舞】示例谱面 P10 通关", description="仅用于界面检查的合成文案。")
+    if args.sample_cover:
+        cover = profile / "Warm Orbit.png"
+        _sample_cover(cover)
+        draft.cover_path = str(cover)
+    if args.publish_overflow:
+        draft.description = "\n".join(f"第 {n:02d} 行 · 合成简介，仅用于检查滚动。" for n in range(1, 41))
     window.workspace.load_draft(draft)
     window.draft = draft
-    initial_records = () if args.scenario == "beta-recovery" else ("draft", "bili_only", "failed")
+    initial_records = () if args.scenario == "beta-recovery" else (
+        ("draft", "bili_uploaded", "failed", "bili_only", "submitted", "submitted")
+        if args.scenario == "continuation"
+        else ("draft", "bili_only", "failed")
+    )
     for index, status in enumerate(initial_records):
-        window.db.add({"song": f"示例投稿 {index + 1} · Warm Orbit",
-                       "title": "仅用于界面检查的合成记录", "status": status,
-                       "difficulty": "P10", "accuracy": "99.50%",
-                       "last_error": "示例失败原因：离线验收未执行上传。" if status == "failed" else ""})
+        record = {
+            "song": f"示例投稿 {index + 1} · Warm Orbit",
+            "title": "仅用于界面检查的合成记录",
+            "status": status,
+            "difficulty": "P10",
+            "accuracy": "99.50%",
+            "last_error": "示例失败原因：离线验收未执行上传。" if status == "failed" else "",
+        }
+        if args.scenario == "continuation":
+            if status in {"bili_uploaded", "bili_only", "submitted"}:
+                record["bvid"] = f"BVsynthetic{index + 1:02d}"
+            if status == "submitted":
+                record["tuf_record_id"] = f"synthetic-{index + 1:02d}"
+                record["review_status"] = "approved" if index == 5 else "pending"
+        window.db.add(record)
+    if args.scenario == "continuation":
+        from adofai_publisher.download_tasks import (
+            STATUS_CANCELLED,
+            STATUS_COMPLETED,
+            STATUS_FAILED,
+            STATUS_PENDING,
+        )
+
+        for index, status in enumerate(
+            (STATUS_PENDING, STATUS_FAILED, STATUS_CANCELLED, STATUS_COMPLETED),
+            start=1,
+        ):
+            task_level = LevelInfo(
+                tuf_id=910000 + index,
+                song=f"合成下载任务 {index}",
+                difficulty="P10",
+            )
+            task = window._download_queue.add(task_level)
+            if status == STATUS_FAILED:
+                window._download_queue.mark_failed(task.task_id, "合成网络中断")
+            elif status == STATUS_CANCELLED:
+                window._download_queue.mark_cancelled(task.task_id, "合成任务取消")
+            elif status == STATUS_COMPLETED:
+                completed_chart = profile / "completed-synthetic.adofai"
+                completed_chart.write_text('{"angleData":[0,90],"settings":{}}', encoding="utf-8")
+                window._download_queue.mark_completed(
+                    task.task_id, str(completed_chart)
+                )
+        window._sync_download_ui()
     window._refresh_history()
     if not args.scenario:
         for index in range(8):
@@ -189,6 +293,23 @@ def main() -> int:
     window.resize(width, height)
     window.show()
     window.open_page(args.page, args.tab, stage=args.stage)
+    if args.scenario == "continuation" and args.page == "home":
+        def locate_continuation():
+            from PySide6.QtWidgets import QScrollArea
+
+            area = window.home.findChild(QScrollArea)
+            if area is not None:
+                area.ensureWidgetVisible(window.home.continuation_card, 0, 12)
+
+        QTimer.singleShot(0, window, locate_continuation)
+    if args.publish_overflow and args.page == "workspace" and args.stage == "publish":
+        window.setWindowTitle("ADOFAI GO · 文案与发布 · 滚动验收")
+
+        def show_editor():
+            page = window.workspace
+            page.stack_scroll.verticalScrollBar().setValue(page.publish_stage.y() + page.step_four.y() - 4)
+
+        QTimer.singleShot(0, window, show_editor)
     window.status_line.show_message("隔离源码验收 · 合成资料 · 联网与投稿已禁用")
     if args.local_mod:
         from PySide6.QtCore import Qt
@@ -209,7 +330,7 @@ def main() -> int:
             print(f"验收样本：{samples}", flush=True)
 
         QTimer.singleShot(500, locate_card)
-    if args.scenario and args.scenario != "preflight":
+    if args.scenario and args.scenario not in ("preflight", "continuation"):
         from tools.preview_feedback import FeedbackPreview
 
         controller = FeedbackPreview
@@ -239,11 +360,22 @@ def main() -> int:
     try:
         if args.capture_dir:
             args.capture_dir.mkdir(parents=True, exist_ok=True)
+            if args.capture_current:
+                for _ in range(12):
+                    app.processEvents()
+                output = args.capture_dir / "workspace-publish.png"
+                if window.size().toTuple() != (width, height) or not window.grab().save(str(output)):
+                    raise RuntimeError((window.size(), output))
+                return 0
             for page, tab, stage in (("home", "", ""), ("workspace", "", "video"),
                                      ("workspace", "", "performance"), ("workspace", "", "publish"),
                                      ("preview", "", ""), ("history", "", ""),
-                                     ("library", "local", ""), ("umm", "", ""),
-                                     ("settings", "appearance", ""), ("styleguide", "", "")):
+                                     ("library", "local", ""), ("library", "online", ""),
+                                     ("umm", "", ""), ("umm", "tools", ""),
+                                     ("settings", "appearance", ""), ("settings", "publishing", ""),
+                                     ("settings", "accounts", ""), ("settings", "game", ""),
+                                     ("settings", "obs", ""), ("settings", "data", ""), ("settings", "about", ""),
+                                     ("styleguide", "", "")):
                 window.open_page(page, tab, stage=stage)
                 for _ in range(5):
                     app.processEvents()

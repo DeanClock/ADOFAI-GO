@@ -35,6 +35,14 @@ def workspace(app, tmp_path):
     app.processEvents()
 
 
+def _publish_content_height(page):
+    """常驻作品区与滚动区共同组成发布内容的可用高度。"""
+    height = page.stack_scroll.viewport().height()
+    if page.copy_preview.isVisible() and not page.stack_inner.isAncestorOf(page.copy_preview):
+        height += page.copy_preview.height()
+    return height
+
+
 def test_stage_navigation_explains_missing_inputs_inline(workspace, app):
     page = workspace
     assert page.current_stage == "video"
@@ -65,12 +73,12 @@ def test_old_step_arguments_select_new_stage_and_region_without_publishing(works
         assert page.current_stage == stage
         assert page.step_one.isVisible()
     assert page.publish_review.isVisible()
-    assert not page.step_four.isVisible()
+    assert page.step_four.isVisible()
     assert uploaded.count() == submitted.count() == 0
     assert not page.open_stage("unknown")
 
 
-def test_compact_editor_preview_switch_preserves_selection_and_final_snapshot(workspace, app):
+def test_legacy_publish_view_preserves_selection_and_final_snapshot(workspace, app):
     page = workspace
     page.open_step_argument("copy")
     page.title_input.setText("前半 后半")
@@ -81,6 +89,8 @@ def test_compact_editor_preview_switch_preserves_selection_and_final_snapshot(wo
     page.set_publish_view("edit")
     app.processEvents()
     assert page.title_input.selectedText() == "前半"
+    assert page.step_four.isVisible() and page.publish_review.isVisible()
+    assert page.copy_preview.isVisible()
     assert page.copy_preview.preview_title.text() == page._snapshot().title
     page.title_input.setText("修改后的最终标题")
     assert page.publish_panel.summary_values["title"].text() == "修改后的最终标题"
@@ -112,7 +122,8 @@ def test_stacked_media_and_publish_controls_fit_compact_width(workspace, app):
         assert all(row.direction() == QBoxLayout.Direction.TopToBottom for row in page._responsive_rows)
         assert page.stack_inner.minimumSizeHint().width() <= page.stack_scroll.viewport().width()
     assert page.step_four.isVisible()
-    assert page.publish_view_buttons.isVisible()
+    switches = getattr(page, "publish_view_buttons", None)
+    assert switches is None or not switches.isVisible()
     assert page.publish_check_summary.isVisible()
     page.publish_jump_button.click()
     app.processEvents()
@@ -134,7 +145,7 @@ def test_workspace_compacts_steps_and_keeps_navigation_at_bottom(workspace, app)
         page.next_button.size(),
     )
     assert page.height() - button_rect.bottom() <= 3
-    assert page.stack_scroll.viewport().height() >= 500
+    assert _publish_content_height(page) >= 500
 
 
 @pytest.mark.parametrize(
@@ -197,6 +208,22 @@ def test_main_window_workspace_controls_share_size_and_status_spacing(app, tmp_p
 
     monkeypatch.setenv("ADOFAI_TUF_HOME", str(tmp_path / "isolated-main-window"))
     monkeypatch.setenv("ADOFAI_NO_AUTOLOGIN", "1")
+    # 此用例验收1100×720布局；固定合成屏幕，避免offscreen默认800px
+    # 屏幕的窗口恢复定时器在完整测试序列中把验收窗口缩小。
+    from adofai_publisher.ui.window_placement import Rect
+    monkeypatch.setattr(MainWindow, "_screen_rects", lambda self: ([Rect(0, 0, 1920, 1080)], 0))
+    # 与正式启动一致：原生控件的sizeHint也必须使用应用正文字族，
+    # 不能继承前一用例或Qt默认的系统字体（仅QSS无法重置原生度量）。
+    from PySide6.QtGui import QFont, QFontDatabase
+    from adofai_publisher.main import _load_fonts
+    original_font = app.font()
+    original_style = app.style().objectName()
+    app.setStyle("Fusion")
+    _load_fonts()
+    families = set(QFontDatabase.families())
+    family = next((name for name in ("Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI")
+                   if name in families), "Segoe UI")
+    app.setFont(QFont(family, 10))
     settings = Settings(tmp_path / "main-window-settings.json")
     settings.set("auto_check_updates", False)
     window = MainWindow(settings)
@@ -204,14 +231,18 @@ def test_main_window_workspace_controls_share_size_and_status_spacing(app, tmp_p
         window.resize(1100, 720)
         window.open_page("workspace", stage="publish")
         window.show()
-        app.processEvents()
+        # 等待窗口恢复与排队的响应式重排完成，验收最终布局。
+        for _ in range(10):
+            app.processEvents()
 
         page = window.workspace
+        assert window._top_bar_compact
+        assert window._top_bar_layout.contentsMargins().top() == 4
         assert page.back_button.size() == page.next_button.size()
         assert page.back_button.size().width() == 96
         assert page.back_button.size().height() == 36
         assert page.step_bar.height() < 54
-        assert page.stack_scroll.viewport().height() >= 550, (
+        assert _publish_content_height(page) >= 550, (
             f"初始可编辑区过小：window={window.size()}, page={page.size()}, "
             f"viewport={page.stack_scroll.viewport().size()}, "
             f"status={window.status_line.height()}/{window.status_line.minimumHeight()}"
@@ -264,7 +295,7 @@ def test_main_window_workspace_controls_share_size_and_status_spacing(app, tmp_p
                 log_metrics.horizontalAdvance(window.status_line.log_button.text()) + 16
             )
             if scale == 200:
-                assert page.stack_scroll.viewport().height() >= 400
+                assert _publish_content_height(page) >= 400
             next_rect = QRect(page.next_button.mapTo(window, QPoint()), page.next_button.size())
             text_rect = QRect(
                 window.status_line.text_label.mapTo(window, QPoint()),
@@ -279,16 +310,17 @@ def test_main_window_workspace_controls_share_size_and_status_spacing(app, tmp_p
         workspace_status_height = window.status_line.height()
         window.open_page("home")
         app.processEvents()
+        assert not window._top_bar_compact
+        assert window._top_bar_layout.contentsMargins().top() == 14
         assert window.status_line.height() > workspace_status_height
     finally:
         window.close()
         app.processEvents()
+        app.setFont(original_font)
+        app.setStyle(original_style)
 
 
-def test_default_publish_stage_starts_at_editor_and_snippets_then_jump_is_explicit(workspace, app):
-    from PySide6.QtCore import QPoint, QRect
-    from PySide6.QtWidgets import QLabel
-
+def test_default_publish_stage_starts_at_work_then_jump_is_explicit(workspace, app):
     page = workspace
     page.resize(1080, 820)
     page.open_stage("publish")
@@ -297,26 +329,18 @@ def test_default_publish_stage_starts_at_editor_and_snippets_then_jump_is_explic
     assert page.stack_scroll.verticalScrollBar().value() == 0
     assert page.step_four.isVisible()
     assert page.publish_review.isVisible()
-    snippet_title = next(
-        label for label in page.snippet_card.findChildren(QLabel)
-        if label.objectName() == "CardTitle"
-    )
-    for widget in (page.title_input, snippet_title):
-        rect = QRect(widget.mapTo(viewport, QPoint()), widget.size())
-        assert rect.intersects(viewport.rect())
-    copy_card = page.title_input.parentWidget()
-    copy_rect = QRect(copy_card.mapTo(page.step_four, QPoint()), copy_card.size())
-    preview_rect = QRect(page.preview_card.mapTo(page.step_four, QPoint()), page.preview_card.size())
-    assert page.preview_card.parentWidget() is page.step_four
-    assert preview_rect.top() > copy_rect.bottom()
-    page.stack_scroll.ensureWidgetVisible(page.copy_preview.preview_title)
-    app.processEvents()
-    assert page.stack_scroll.verticalScrollBar().value() > 0
-    preview_title_rect = QRect(
-        page.copy_preview.preview_title.mapTo(viewport, QPoint()),
-        page.copy_preview.preview_title.size(),
-    )
-    assert preview_title_rect.intersects(viewport.rect())
+    for widget in (page.copy_preview.cover_image, page.copy_preview.preview_title):
+        rect = QRect(widget.mapTo(page, QPoint()), widget.size())
+        assert rect.intersects(page.rect())
+    assert page.publish_stage.isAncestorOf(page.copy_preview)
+    assert not page.step_four.isAncestorOf(page.copy_preview)
+    assert page.copy_preview.mapTo(page, QPoint()).y() < page.step_four.mapTo(page, QPoint()).y()
+    assert page.publish_review.isAncestorOf(page.snippet_card)
+    assert all(page.copy_preview.checklist.isAncestorOf(value) for value in page.copy_preview.tuf_values.values())
+    assert page.publish_stage.isAncestorOf(page.copy_preview.details)
+    assert page.publish_stage.isAncestorOf(page.copy_preview.checklist)
+    assert not page.step_four.isAncestorOf(page.copy_preview.details)
+    assert not page.publish_review.isAncestorOf(page.copy_preview.checklist)
     page.stack_scroll.verticalScrollBar().setValue(0)
     assert page.step_five.parentWidget() is page.publish_stage
     assert not page.publish_review.isAncestorOf(page.publish_panel)
@@ -402,9 +426,11 @@ def test_large_text_keeps_workspace_and_settings_content_within_viewport(app, tm
         app.processEvents()
         assert workspace.step_one.parentWidget() is workspace.stack_inner
         assert workspace.step_header.parentWidget() is workspace.stack_inner
-        assert workspace.stack_scroll.viewport().height() >= 250
+        assert _publish_content_height(workspace) >= 250
         from PySide6.QtCore import QPoint, QRect
         viewport = workspace.stack_scroll.viewport()
+        workspace.stack_scroll.ensureWidgetVisible(workspace.title_input, 0, 0)
+        app.processEvents()
         title_rect = QRect(workspace.title_input.mapTo(viewport, QPoint()), workspace.title_input.size())
         assert title_rect.intersects(viewport.rect())
         assert workspace.publish_check_summary.isVisible()
@@ -576,7 +602,12 @@ def test_history_selection_details_enter_and_persistent_failure(app):
     page.set_records(records)
     app.processEvents()
     assert "合成失败原因" in page.detail_text.toPlainText()
-    assert not page.detail_card.isVisible()
+    assert page.detail_card.isVisible()
+    assert page.history_columns.direction() == QBoxLayout.Direction.TopToBottom
+    assert page.detail_card.mapTo(page, QPoint()).y() > page.table.mapTo(page, QPoint()).y() + page.table.height()
+    page.history_scroll.ensureWidgetVisible(page.detail_load_button, 0, 0)
+    app.processEvents()
+    assert QRect(page.detail_load_button.mapTo(page.history_scroll.viewport(), QPoint()), page.detail_load_button.size()).intersects(page.history_scroll.viewport().rect())
     assert page.show_details_button.isEnabled()
     loaded = QSignalSpy(page.loadRequested)
     QTest.keyClick(page.table, Qt.Key.Key_Return)

@@ -11,7 +11,8 @@ from PySide6.QtGui import QCloseEvent
 
 from adofai_publisher.config import Settings
 from adofai_publisher.ui.main_window import MainWindow, NAV_ITEMS
-from adofai_publisher.ui.theme import active_theme
+from adofai_publisher.ui.theme import active_theme, tokens
+from adofai_publisher.ui.design_tokens import STUDIO
 
 
 @pytest.fixture
@@ -30,6 +31,22 @@ def window(tmp_path, monkeypatch):
     yield result
     result.deleteLater()
     app.processEvents()
+
+
+def test_stellar_shell_stays_consistent_across_pages(window):
+    chrome = (window._top_bar, window.status_line, window.sidebar)
+    original = [w.styleSheet() for w in chrome]
+    for destination in ("preview", "workspace", "home"):
+        window.open_page("workspace", stage="publish")
+        QApplication.processEvents()
+        assert tokens().paper_bottom == STUDIO[active_theme()].canvas
+        assert tokens().sidebar == STUDIO[active_theme()].bar
+        assert [w.styleSheet() for w in chrome] == original
+        window.open_page(destination, stage="video" if destination == "workspace" else "")
+        QApplication.processEvents()
+        assert tokens().paper_bottom == STUDIO[active_theme()].canvas
+        assert tokens().sidebar == STUDIO[active_theme()].bar
+        assert [w.styleSheet() for w in chrome] == original
 
 
 def test_stage_argument_parses_both_forms(monkeypatch):

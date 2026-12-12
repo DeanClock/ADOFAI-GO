@@ -82,7 +82,8 @@ def test_umm_manager_actions_share_row_and_result_uses_vacated_space(
     page = UmmPage(Settings(tmp_path / "settings.json"))
     page.resize(1100, 800)
     page.show()
-    app.processEvents()
+    for _ in range(10):
+        app.processEvents()
 
     advanced = _widget_rect(page.manager_advanced_button, page)
     install = _widget_rect(page.install_umm_button, page)

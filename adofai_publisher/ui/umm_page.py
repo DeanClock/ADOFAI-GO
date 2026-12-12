@@ -44,7 +44,10 @@ from ..umm import (
     umm_installer_needs_download,
     umm_installer_source,
 )
-from .theme import metrics
+from .theme import metrics, text_scale, theme_bus
+from .publish_studio import CardViewport
+from .wrapped_label import WrappedLabel
+from .dialog_layout import DialogLayoutController
 from .widgets import Card, ChoiceCombo, Disclosure
 
 
@@ -81,9 +84,9 @@ class _ModsCard(Card):
     def __init__(self, viewport: QWidget) -> None:
         super().__init__()
         self._viewport = viewport
-        viewport.installEventFilter(self)
         self.setAcceptDrops(True)
-        header = QHBoxLayout()
+        header = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self.header = header
         title = QLabel("已安装模组")
         title.setObjectName("CardTitle")
         header.addWidget(title)
@@ -101,12 +104,6 @@ class _ModsCard(Card):
         hint.setObjectName("CardHint")
         hint.setWordWrap(True)
         self.body.addWidget(hint)
-
-    def eventFilter(self, watched: Any, event: QEvent) -> bool:
-        if event.type() == QEvent.Type.Resize and watched is self._viewport:
-            # 同页其他卡片的最小宽度可能大于视口，不能把安装反馈挤到屏幕外。
-            self.setFixedWidth(max(1, event.size().width() - 2 * metrics().page_pad_x))
-        return super().eventFilter(watched, event)
 
     def _source(self, event: Any) -> str:
         if not self.install_button.isEnabled() or not event.possibleActions() & Qt.DropAction.CopyAction:
@@ -138,7 +135,7 @@ class _BridgeDetailLabel(QLabel):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._full_text = ""
-        self.setWordWrap(False)
+        self.setWordWrap(True)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
 
     def setText(self, text: str) -> None:
@@ -151,12 +148,7 @@ class _BridgeDetailLabel(QLabel):
         self._update_elided_text()
 
     def _update_elided_text(self) -> None:
-        visible = self.fontMetrics().elidedText(
-            self._full_text,
-            Qt.TextElideMode.ElideRight,
-            max(0, self.contentsRect().width()),
-        )
-        super().setText(visible)
+        super().setText(self._full_text)
 
 
 class UmmPage(QWidget):
@@ -265,7 +257,7 @@ class UmmPage(QWidget):
 
         manager_card = Card("Unity Mod Manager")
         status_row = QHBoxLayout()
-        self.manager_status = QLabel("未检测")
+        self.manager_status = WrappedLabel("未检测")
         self.manager_status.setObjectName("Muted")
         status_row.addWidget(self.manager_status, 1)
         self.manager_advanced_button = QPushButton("高级安装与更新")
@@ -496,8 +488,10 @@ class UmmPage(QWidget):
         self.mods_grid.setHorizontalSpacing(10)
         self.mods_grid.setVerticalSpacing(10)
         self.mods_grid.setColumnStretch(1, 1)
-        mods_card.body.addLayout(self.mods_grid)
-        outer.addWidget(mods_card, 0, Qt.AlignmentFlag.AlignLeft)
+        self.mods_viewport = CardViewport("已安装模组列表", 280)
+        self.mods_viewport.body.addLayout(self.mods_grid)
+        mods_card.body.addWidget(self.mods_viewport)
+        outer.addWidget(mods_card)
         outer.addStretch(1)
 
         tools_content = QWidget()
@@ -560,7 +554,9 @@ class UmmPage(QWidget):
         self.tools_card.body.addLayout(filter_row)
         self.tools_list = QVBoxLayout()
         self.tools_list.setSpacing(8)
-        self.tools_card.body.addLayout(self.tools_list)
+        self.tools_viewport = CardViewport("在线资源列表", 320)
+        self.tools_viewport.body.addLayout(self.tools_list)
+        self.tools_card.body.addWidget(self.tools_viewport)
         self.tools_empty = QLabel("登录后点「刷新列表」加载在线资源。")
         self.tools_empty.setObjectName("ChartEmpty")
         self.tools_card.body.addWidget(self.tools_empty)
@@ -585,12 +581,14 @@ class UmmPage(QWidget):
         for adaptive_row in (tab_row, dir_row, detect_row, status_row, update_row,
                              local_row, installer_row, source_row, bridge_row,
                              bridge_actions, hotkey_row, tools_head, search_row,
-                             filter_row):
+                             filter_row, mods_card.header):
             self._make_adaptive(adaptive_row)
+        self._row_controller = DialogLayoutController(self, dir_row, status_row, installer_row, tools_head)
+        theme_bus().changed.connect(self._reflow_layouts)
 
     def _make_adaptive(self, row: QBoxLayout) -> None:
         self._adaptive_layouts.append(row)
-        row.setDirection(QBoxLayout.Direction.TopToBottom if self.width() < 900
+        row.setDirection(QBoxLayout.Direction.TopToBottom if self.width() < 900 * text_scale() / 100
                          else QBoxLayout.Direction.LeftToRight)
 
     @staticmethod
@@ -605,12 +603,19 @@ class UmmPage(QWidget):
 
     def resizeEvent(self, event: Any) -> None:
         super().resizeEvent(event)
-        direction = (QBoxLayout.Direction.TopToBottom if self.width() < 900
+        self._reflow_layouts()
+
+    def _reflow_layouts(self) -> None:
+        direction = (QBoxLayout.Direction.TopToBottom if self.width() < 900 * text_scale() / 100
                      else QBoxLayout.Direction.LeftToRight)
         for row in self._adaptive_layouts:
             row.setDirection(direction)
         for row in self._rows.values():
             row["layout"].setDirection(direction)
+        for name in ("mods_viewport", "tools_viewport"):
+            viewport = getattr(self, name, None)
+            if viewport is not None:
+                viewport.setFixedHeight(viewport.sizeHint().height())
 
     def _read_dir(self) -> str:
         return self.dir_input.text().strip()
@@ -989,11 +994,11 @@ class UmmPage(QWidget):
         row.setSpacing(10)
         info_box = QVBoxLayout()
         info_box.setSpacing(2)
-        name = QLabel(str(item.get("display_name") or item.get("slug") or ""))
+        name = WrappedLabel(str(item.get("display_name") or item.get("slug") or ""))
         name.setObjectName("Value")
         name.setTextFormat(Qt.TextFormat.PlainText)
         summary = str(item.get("summary") or "")
-        meta = QLabel(summary or "—")
+        meta = WrappedLabel(summary or "—")
         meta.setTextFormat(Qt.TextFormat.PlainText)
         meta.setObjectName("Muted")
         meta.setWordWrap(True)
@@ -1016,6 +1021,7 @@ class UmmPage(QWidget):
         detail.setEnabled(not self._tools_download_busy)
         detail.clicked.connect(lambda _=False, data=item: self._open_tool_detail(data))
         row.addWidget(detail)
+        frame._row_layout = DialogLayoutController(frame, row)
         return frame
 
     def _open_tool_detail(self, item: dict[str, Any]) -> None:
@@ -1501,7 +1507,7 @@ class UmmPage(QWidget):
             row.addWidget(install)
             buttons.append(install)
         self.mods_grid.addWidget(frame, index, 0, 1, 4)
-        row.setDirection(QBoxLayout.Direction.TopToBottom if self.width() < 900
+        row.setDirection(QBoxLayout.Direction.TopToBottom if self.width() < 900 * text_scale() / 100
                          else QBoxLayout.Direction.LeftToRight)
         self._rows[mod["id"]] = {"frame": frame, "buttons": buttons,
                                 "layout": row, "result": result_label}

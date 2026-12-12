@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .dialog_layout import DialogActionLayout, DialogLayoutController
 from .theme import active_theme
 
 
@@ -56,7 +57,7 @@ class CollectionManagerDialog(QDialog):
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
 
-        actions = QHBoxLayout()
+        actions = DialogActionLayout()
         self.create_button = QPushButton("新建合集")
         self.create_button.setObjectName("PrimaryButton")
         self.create_button.clicked.connect(self._create)
@@ -69,7 +70,6 @@ class CollectionManagerDialog(QDialog):
         actions.addWidget(self.create_button)
         actions.addWidget(self.rename_button)
         actions.addWidget(self.dissolve_button)
-        actions.addStretch(1)
         close = QPushButton("关闭")
         close.setObjectName("GhostButton")
         close.clicked.connect(self.accept)
@@ -77,6 +77,7 @@ class CollectionManagerDialog(QDialog):
         layout.addLayout(actions)
 
         self.set_collections(collections)
+        self._dialog_layout = DialogLayoutController(self)
 
     def set_collections(self, collections: list[tuple[str, int]]) -> None:
         selected = self._selected_name()

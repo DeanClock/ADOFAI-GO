@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from .disk_organizer import SelectionCheckDelegate
+from .dialog_layout import DialogActionLayout, DialogLayoutController
 from .theme import active_theme, palette
 from .widgets import ChoiceCombo
 
@@ -159,7 +160,6 @@ class OrganizeHistoryDialog(QDialog):
         self.detail_search = QLineEdit()
         self.detail_search.setPlaceholderText("在当前记录中搜索谱面或路径")
         self.detail_search.setClearButtonEnabled(True)
-        self.detail_search.setMinimumWidth(280)
         self.detail_search.textChanged.connect(self._show_details)
         detail_top.addWidget(self.detail_title, 1)
         detail_top.addWidget(self.detail_search)
@@ -204,7 +204,7 @@ class OrganizeHistoryDialog(QDialog):
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
 
-        actions = QHBoxLayout()
+        actions = DialogActionLayout()
         self.refresh_button = QPushButton("刷新历史")
         self.refresh_button.setObjectName("GhostButton")
         self.refresh_button.clicked.connect(self.refreshRequested.emit)
@@ -225,12 +225,14 @@ class OrganizeHistoryDialog(QDialog):
         actions.addWidget(self.clear_selection_button)
         actions.addWidget(self.undo_items_button)
         actions.addWidget(self.undo_button)
-        actions.addStretch(1)
         close = QPushButton("关闭")
         close.setObjectName("GhostButton")
         close.clicked.connect(self.accept)
         actions.addWidget(close)
         layout.addLayout(actions)
+        self._dialog_layout = DialogLayoutController(
+            self, filters, detail_top, tables=(self.records_table, self.detail_table),
+        )
 
     def set_records(
         self,

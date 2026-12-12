@@ -568,7 +568,7 @@ def _rule_block(qss: str, selector: str) -> str:
 
 
 def test_ghost_button_has_visible_border_and_focus_ring():
-    """GhostButton 不能再是透明底的裸文字；焦点态要有自己的 clay 描边。"""
+    """GhostButton 不能再是透明底的裸文字；焦点态要有自己的紫色描边。"""
     for theme in ("light", "dark"):
         qss = build_qss(theme)
         t = tokens_for(theme)
@@ -579,7 +579,7 @@ def test_ghost_button_has_visible_border_and_focus_ring():
         assert "border-color: transparent" not in body
 
         focus = _rule_block(qss, "QPushButton#GhostButton:focus")
-        assert f"border: 1px solid {t.clay}" in focus
+        assert f"border: 1px solid {t.selection}" in focus
 
         hover = _rule_block(qss, "QPushButton#GhostButton:hover")
         assert f"background: {t.surface_hover}" in hover

@@ -139,6 +139,7 @@ def test_preview_cancel_fit_strength_and_opaque_content(tmp_path, app):
     root.show()
     app.processEvents()
     default_pixel = root.grab().toImage().pixelColor(100, 10)
+    base_pixel = root.grab().toImage().pixelColor(100, 100)
     root.set_preview(path, "contain", 100)
     app.processEvents()
     assert root.grab().toImage().pixelColor(100, 10) == default_pixel
@@ -147,7 +148,9 @@ def test_preview_cancel_fit_strength_and_opaque_content(tmp_path, app):
     assert root.grab().toImage().pixelColor(100, 10).name() == "#ff0000"
     root.set_preview(path, "cover", 20)
     mixed = root.grab().toImage().pixelColor(100, 100)
-    assert 60 < mixed.red() < 100 and 15 < mixed.green() < 45
+    # 以未叠加的主题底色核对 20% 图片，不依赖某一套背景颜色。
+    for actual, base, overlay in zip(mixed.getRgb()[:3], base_pixel.getRgb()[:3], (255, 0, 0)):
+        assert actual == pytest.approx(base * .8 + overlay * .2, abs=2)
     root.set_appearance({})  # 取消预览，恢复原背景，不触发任何设置写入。
     assert root.grab().toImage().pixelColor(100, 10) == default_pixel
     root.set_preview(path, "cover", 100)

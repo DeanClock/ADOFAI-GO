@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..level_organizer import STATUS_LABELS, OrganizePlan
+from .dialog_layout import DialogActionLayout, DialogLayoutController
 from .theme import active_theme, palette
 from .widgets import ChoiceCombo
 
@@ -272,7 +273,7 @@ class DiskOrganizerDialog(QDialog):
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
 
-        actions = QHBoxLayout()
+        actions = DialogActionLayout()
         self.refresh_button = QPushButton("刷新预览")
         self.refresh_button.setObjectName("GhostButton")
         self.refresh_button.clicked.connect(self.refreshRequested.emit)
@@ -297,12 +298,12 @@ class DiskOrganizerDialog(QDialog):
         actions.addWidget(self.apply_button)
         actions.addWidget(self.undo_button)
         actions.addWidget(self.history_button)
-        actions.addStretch(1)
         close = QPushButton("关闭")
         close.setObjectName("GhostButton")
         close.clicked.connect(self.reject)
         actions.addWidget(close)
         layout.addLayout(actions)
+        self._dialog_layout = DialogLayoutController(self, root_row, filters, tables=(self.table,))
 
     def set_plan(self, plan: OrganizePlan) -> None:
         self._plan = plan

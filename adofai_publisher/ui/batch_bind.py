@@ -34,6 +34,7 @@ from ..batch_match import (
 )
 from ..level_paths import entry_band
 from ..models import LevelInfo
+from .dialog_layout import DialogActionLayout, DialogLayoutController
 from .theme import active_theme, palette
 
 
@@ -85,11 +86,9 @@ class BatchBindDialog(QDialog):
         toolbar = QHBoxLayout()
         self.search_button = QPushButton("自动搜索全部候选")
         self.search_button.setObjectName("PrimaryButton")
-        self.search_button.setFixedWidth(170)
         self.search_button.clicked.connect(self._start_search)
         self.stop_button = QPushButton("停止搜索")
         self.stop_button.setObjectName("GhostButton")
-        self.stop_button.setFixedWidth(96)
         self.stop_button.setEnabled(False)
         self.stop_button.clicked.connect(self._stop_search)
         self.progress = QProgressBar()
@@ -125,11 +124,11 @@ class BatchBindDialog(QDialog):
         self.table.itemChanged.connect(self._update_bind_button)
         layout.addWidget(self.table, 1)
 
-        footer = QHBoxLayout()
+        footer = DialogActionLayout()
         self.summary = QLabel("")
         self.summary.setObjectName("Faint")
-        footer.addWidget(self.summary)
-        footer.addStretch(1)
+        self.summary.setWordWrap(True)
+        layout.addWidget(self.summary)
         self.bind_button = QPushButton("绑定已勾选 (0)")
         self.bind_button.setObjectName("PrimaryButton")
         self.bind_button.setEnabled(False)
@@ -140,6 +139,7 @@ class BatchBindDialog(QDialog):
         footer.addWidget(self.bind_button)
         footer.addWidget(close)
         layout.addLayout(footer)
+        self._dialog_layout = DialogLayoutController(self, toolbar, tables=(self.table,))
 
     def _fill_rows(self) -> None:
         self.table.setRowCount(len(self._entries))

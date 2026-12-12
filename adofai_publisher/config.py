@@ -136,6 +136,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # 仅保留已完成的更新包元数据；退出不等于同意安装。
     "pending_update": {},
     "publish_mode": "dual",
+    "home_continuation_dismissed": [],
     # 主窗口位置：[x, y, width, height]，启动时校验后再恢复；空表示还没保存过。
     "window_rect": [],
     "window_maximized": False,

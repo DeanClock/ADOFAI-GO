@@ -4,6 +4,7 @@ from datetime import datetime
 from typing import Any
 
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QFrame,
     QBoxLayout,
@@ -22,8 +23,12 @@ from PySide6.QtWidgets import (
 
 from .chart_library import ChartItem
 from .appearance import BackgroundWidget
-from .theme import metrics
+from ..continuation import ContinuationItem
+from ..download_tasks import ACTIVE_STATUSES, STATUS_CANCELLING, STATUS_PENDING
+from .theme import metrics, text_scale, theme_bus
 from .widgets import Card
+from .wrapped_label import WrappedLabel
+from .home_observatory import ObservatoryArt, LibraryOrbit, HomeEntryDelegate
 
 
 class _HomeHeroBackground(BackgroundWidget):
@@ -51,6 +56,10 @@ def _greeting() -> str:
 class HomePage(QWidget):
     resumeDraftRequested = Signal()
     newDraftRequested = Signal()
+    continuationRequested = Signal(object)
+    continuationCancelRequested = Signal(object)
+    continuationRemoveRequested = Signal(object)
+    continuationRestoreRequested = Signal()
     queueRequested = Signal()
     analyzeRequested = Signal()
     browseTufRequested = Signal()
@@ -87,14 +96,30 @@ class HomePage(QWidget):
 
         self.hero = _HomeHeroBackground()
         hero_backdrop = QVBoxLayout(self.hero)
-        hero_backdrop.setContentsMargins(20, 20, 20, 20)
+        hero_backdrop.setContentsMargins(0, 20, 0, 20)
         self.hero_surface = QFrame()
         self.hero_surface.setObjectName("Card")
         hero_backdrop.addWidget(self.hero_surface)
-        hero = QVBoxLayout(self.hero_surface)
-        hero.setContentsMargins(18, 16, 18, 16)
+        hero_grid = QGridLayout(self.hero_surface)
+        self._hero_grid = hero_grid
+        hero_grid.setContentsMargins(22, 20, 22, 20)
+        hero_grid.setHorizontalSpacing(26)
+        hero_grid.setVerticalSpacing(18)
+        hero_content = QWidget()
+        self._hero_content = hero_content
+        hero = QVBoxLayout(hero_content)
+        hero.setContentsMargins(0, 0, 0, 0)
+        hero.setSpacing(14)
+        hero_grid.addWidget(hero_content, 0, 0)
+        self.observatory = ObservatoryArt()
+        hero_grid.addWidget(self.observatory, 0, 1)
+        hero_grid.setColumnStretch(0, 3)
+        hero_grid.setColumnStretch(1, 2)
         hero_text = QVBoxLayout()
-        hero_text.setSpacing(3)
+        hero_text.setSpacing(6)
+        eyebrow = QLabel("S T E L L A R   /   星轨观测台")
+        eyebrow.setObjectName("CardHint")
+        hero_text.addWidget(eyebrow)
         greeting = QLabel(_greeting())
         greeting.setObjectName("HomeGreeting")
         subtitle = QLabel("ADOFAI GO · 找谱、整理、投稿，一个地方搞定。")
@@ -104,6 +129,23 @@ class HomePage(QWidget):
         hero_text.addWidget(greeting)
         hero_text.addWidget(subtitle)
         hero.addLayout(hero_text)
+        library = QHBoxLayout()
+        library.setSpacing(16)
+        self.library_orbit = LibraryOrbit()
+        library.addWidget(self.library_orbit)
+        library_details = QVBoxLayout()
+        library_details.setSpacing(5)
+        self.library_heading = WrappedLabel("已匹配 TUF 编号")
+        self.library_heading.setObjectName("CardTitle")
+        self.library_summary = WrappedLabel("还没有本地谱面，先导入喜欢的作品。")
+        self.library_summary.setObjectName("CardHint")
+        self.library_unmatched = WrappedLabel("匹配 TUF 后可查看待投稿队列。")
+        self.library_unmatched.setObjectName("Muted")
+        library_details.addWidget(self.library_heading)
+        library_details.addWidget(self.library_summary)
+        library_details.addWidget(self.library_unmatched)
+        library.addLayout(library_details, 1)
+        hero.addLayout(library)
         hero_actions = QBoxLayout(QBoxLayout.Direction.LeftToRight)
         self._hero_actions = hero_actions
         self.resume_draft_button = QPushButton("继续当前投稿")
@@ -240,6 +282,54 @@ class HomePage(QWidget):
             stats.addWidget(frame, 0, len(self._stat_frames) - 1)
         layout.addLayout(stats)
 
+        self.continuation_card = Card(
+            "待续办",
+            "选中后打开或移除；Enter / 双击打开。移除保留草稿、历史和谱面文件。",
+        )
+        self.continuation_list = QListWidget()
+        self.continuation_list.setObjectName("HomeList")
+        self.continuation_list.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.continuation_list.setVerticalScrollMode(
+            QListWidget.ScrollMode.ScrollPerPixel
+        )
+        self.continuation_list.setWordWrap(True)
+        self.continuation_list.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.continuation_list.setItemDelegate(
+            HomeEntryDelegate(self.continuation_list)
+        )
+        self.continuation_list.itemActivated.connect(self._continue_selected_item)
+        self.continuation_list.currentItemChanged.connect(self._update_continuation_actions)
+        self.continuation_empty = QLabel("当前没有待续办任务。")
+        self.continuation_empty.setObjectName("Muted")
+        self.continuation_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.continuation_card.body.addWidget(self.continuation_list)
+        self.continuation_card.body.addWidget(self.continuation_empty)
+        self._continuation_actions = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self.continuation_open_button = QPushButton("打开")
+        self.continuation_cancel_button = QPushButton("取消下载")
+        self.continuation_remove_button = QPushButton("从待续办移除")
+        self.continuation_restore_button = QPushButton("恢复已移除项")
+        for button in (self.continuation_open_button, self.continuation_cancel_button,
+                       self.continuation_remove_button, self.continuation_restore_button):
+            self._continuation_actions.addWidget(button)
+        self.continuation_open_button.clicked.connect(self._open_selected_continuation)
+        self.continuation_cancel_button.clicked.connect(
+            lambda: self._emit_continuation_action(self.continuationCancelRequested))
+        self.continuation_remove_button.clicked.connect(self._remove_selected_continuation)
+        self.continuation_restore_button.clicked.connect(self.continuationRestoreRequested.emit)
+        self.continuation_restore_button.setEnabled(False)
+        self.continuation_card.body.addLayout(self._continuation_actions)
+        self.continuation_action_hint = WrappedLabel("先选择一项待续办任务。")
+        self.continuation_action_hint.setObjectName("Muted")
+        self.continuation_card.body.addWidget(self.continuation_action_hint)
+        self._continuation_delete_shortcut = QShortcut(QKeySequence("Delete"), self.continuation_list)
+        self._continuation_delete_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+        self._continuation_delete_shortcut.activated.connect(self._remove_selected_continuation)
+        layout.addWidget(self.continuation_card)
+        self.set_continuation_items([])
+
         tools = Card("快捷工具", "投稿、谱面与游戏的常用入口。")
         tool_grid = QGridLayout()
         self._tool_grid = tool_grid
@@ -307,7 +397,8 @@ class HomePage(QWidget):
         self._recent_layout = recent
         recent.setSpacing(12)
 
-        records_card = Card("最近投稿", "按 Enter 或双击载入到工作台。")
+        records_card = Card("投稿足迹", "最近投稿 · 按 Enter 或双击载入到工作台。")
+        self.records_card = records_card
         self.recent_records = QListWidget()
         self.recent_records.setObjectName("HomeList")
         self.recent_records.setMinimumHeight(210)
@@ -316,11 +407,14 @@ class HomePage(QWidget):
         )
         self.recent_records.setWordWrap(True)
         self.recent_records.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.recent_records.setItemDelegate(HomeEntryDelegate(self.recent_records))
+        self.recent_records.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
         self.recent_records.itemActivated.connect(self._open_record)
         records_card.body.addWidget(self.recent_records, 1)
         recent.addWidget(records_card, 1)
 
-        charts_card = Card("最近谱面", "按 Enter 或双击查看详情。")
+        charts_card = Card("最近入库", "最近谱面 · 按 Enter 或双击查看详情。")
+        self.charts_card = charts_card
         self.recent_charts = QListWidget()
         self.recent_charts.setObjectName("HomeList")
         self.recent_charts.setMinimumHeight(210)
@@ -329,6 +423,8 @@ class HomePage(QWidget):
         )
         self.recent_charts.setWordWrap(True)
         self.recent_charts.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.recent_charts.setItemDelegate(HomeEntryDelegate(self.recent_charts))
+        self.recent_charts.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
         self.recent_charts.itemActivated.connect(self._open_chart)
         charts_card.body.addWidget(self.recent_charts, 1)
         recent.addWidget(charts_card, 1)
@@ -338,6 +434,8 @@ class HomePage(QWidget):
         layout.addWidget(self.guide_toggle, 0, Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(self.guide_card)
         layout.addStretch(1)
+        theme_bus().changed.connect(self._reflow_layouts)
+        self._reflow_layouts()
 
     def set_has_draft(self, has_draft: bool) -> None:
         self.resume_draft_button.setEnabled(bool(has_draft))
@@ -350,6 +448,7 @@ class HomePage(QWidget):
 
     def set_appearance(self, settings: Any) -> None:
         self.hero.set_appearance(settings)
+        self.observatory.set_appearance(settings)
 
     def _toggle_guide(self, expanded: bool) -> None:
         self.guide_card.setVisible(expanded)
@@ -357,26 +456,107 @@ class HomePage(QWidget):
 
     def resizeEvent(self, event: Any) -> None:
         super().resizeEvent(event)
-        direction = (QBoxLayout.Direction.TopToBottom if self.width() < 900
+        self._reflow_layouts()
+
+    def _reflow_layouts(self) -> None:
+        compact = self.width() < 900 * text_scale() / 100
+        direction = (QBoxLayout.Direction.TopToBottom if compact
                      else QBoxLayout.Direction.LeftToRight)
         self._recent_layout.setDirection(direction)
         self._guide_steps.setDirection(direction)
         self._guide_actions.setDirection(direction)
         self._hero_actions.setDirection(direction)
-        columns = 2 if self.width() < 900 else 4
+        self._continuation_actions.setDirection(direction)
+        self._hero_grid.removeWidget(self.observatory)
+        if compact:
+            self._hero_grid.addWidget(self.observatory, 1, 0)
+        else:
+            self._hero_grid.addWidget(self.observatory, 0, 1)
+        self._hero_grid.setColumnStretch(0, 1 if compact else 3)
+        self._hero_grid.setColumnStretch(1, 0 if compact else 2)
+        columns = 1 if self.width() < 530 * text_scale() / 100 else (2 if compact else 4)
         for frame in self._stat_frames:
             self._stats_layout.removeWidget(frame)
         for index, frame in enumerate(self._stat_frames):
             self._stats_layout.addWidget(frame, index // columns, index % columns)
         for column in range(4):
             self._stats_layout.setColumnStretch(column, 1 if column < columns else 0)
-        tool_columns = 1 if self.width() < 900 else 3
+        tool_columns = 1 if compact else 3
         for group in self._tool_groups:
             self._tool_grid.removeWidget(group)
         for index, group in enumerate(self._tool_groups):
             self._tool_grid.addWidget(group, index // tool_columns, index % tool_columns)
         for column in range(3):
             self._tool_grid.setColumnStretch(column, 1 if column < tool_columns else 0)
+        for view in (self.recent_records, self.recent_charts):
+            view.setFixedHeight(round(210 * text_scale() / 100))
+            view.doItemsLayout()
+        self.continuation_list.setFixedHeight(round(176 * text_scale() / 100))
+        self.continuation_empty.setFixedHeight(round(176 * text_scale() / 100))
+
+    def set_continuation_items(
+        self, items: list[ContinuationItem] | tuple[ContinuationItem, ...]
+    ) -> None:
+        selected = self._selected_continuation()
+        self.continuation_list.clear()
+        for index, entry in enumerate(items, start=1):
+            title = str(entry.title or "待续办任务")
+            detail = "  ·  ".join(
+                part for part in (str(entry.status or ""), str(entry.detail or ""))
+                if part
+            )
+            item = QListWidgetItem(f"{title}\n{detail}")
+            item.setData(Qt.ItemDataRole.UserRole, entry)
+            item.setData(
+                Qt.ItemDataRole.UserRole + 1,
+                (title, detail, f"{index:02}"),
+            )
+            item.setToolTip(f"{title}\n{detail}")
+            self.continuation_list.addItem(item)
+            if selected is not None and selected.key == entry.key:
+                self.continuation_list.setCurrentItem(item)
+        has_items = bool(items)
+        self.continuation_list.setVisible(has_items)
+        self.continuation_empty.setVisible(not has_items)
+        self._update_continuation_actions()
+
+    def set_continuation_removed_count(self, count: int) -> None:
+        self.continuation_restore_button.setEnabled(count > 0)
+        self.continuation_restore_button.setText(f"恢复已移除项（{count}）" if count else "恢复已移除项")
+
+    def _selected_continuation(self) -> ContinuationItem | None:
+        item = self.continuation_list.currentItem()
+        entry = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+        return entry if isinstance(entry, ContinuationItem) else None
+
+    def _update_continuation_actions(self, *_args: Any) -> None:
+        entry = self._selected_continuation()
+        unfinished = bool(entry and entry.kind == "download" and
+                          entry.download_status in {*ACTIVE_STATUSES, STATUS_PENDING})
+        self.continuation_open_button.setEnabled(entry is not None)
+        self.continuation_cancel_button.setEnabled(unfinished and entry.download_status != STATUS_CANCELLING)
+        self.continuation_remove_button.setEnabled(entry is not None and not unfinished)
+        self.continuation_action_hint.setText(
+            "请先取消下载，等任务停止后再移除。" if unfinished else
+            "移除仅隐藏待续办项，可随时恢复；不会删除草稿、投稿历史或谱面。" if entry else
+            "先选择一项待续办任务。")
+
+    def _emit_continuation_action(self, signal: Any) -> None:
+        entry = self._selected_continuation()
+        if entry is not None:
+            signal.emit(entry)
+
+    def _open_selected_continuation(self) -> None:
+        self._emit_continuation_action(self.continuationRequested)
+
+    def _remove_selected_continuation(self) -> None:
+        if self.continuation_remove_button.isEnabled():
+            self._emit_continuation_action(self.continuationRemoveRequested)
+
+    def _continue_selected_item(self, item: QListWidgetItem) -> None:
+        entry = item.data(Qt.ItemDataRole.UserRole)
+        if isinstance(entry, ContinuationItem):
+            self.continuationRequested.emit(entry)
 
     def _tool_button(self, text: str, tip: str) -> QPushButton:
         button = QPushButton(text)
@@ -418,26 +598,41 @@ class HomePage(QWidget):
         collection_count: int,
         recent_records: list[dict[str, Any]],
         recent_charts: list[ChartItem],
+        continuation_items: list[ContinuationItem] | tuple[ContinuationItem, ...] = (),
     ) -> None:
+        self.set_continuation_items(continuation_items)
         self.stat_values["local"].setText(str(local_count))
         self.stat_hints["local"].setText(f"已匹配 {matched_count}")
         self.stat_values["pending"].setText(str(pending_count))
         self.stat_values["submitted"].setText(str(submitted_count))
         self.stat_values["collections"].setText(str(collection_count))
         self.pending_chip.setText(f"待投稿 {pending_count} 张")
+        self.library_orbit.set_counts(local_count, matched_count)
+        local = self.library_orbit.local
+        matched = self.library_orbit.matched
+        self.library_summary.setText(
+            f"{matched} 个独立编号 · {local} 张本地谱面" if local
+            else "还没有本地谱面，先导入喜欢的作品。"
+        )
+        self.library_unmatched.setText(
+            f"待投稿 {pending_count} 张 · 合集 {collection_count} 个" if local
+            else "匹配 TUF 后可查看待投稿队列。"
+        )
         self.queue_tool.setText(
             f"待投稿队列 · {pending_count}" if pending_count else "待投稿队列"
         )
 
         self.recent_records.clear()
         if recent_records:
-            for record in recent_records[:5]:
+            for index, record in enumerate(recent_records):
                 title = str(record.get("title") or record.get("song") or "未命名投稿")
                 created = str(record.get("created_at") or "")[:16].replace("T", " ")
                 bvid = str(record.get("bvid") or "")
-                text = f"{created}  ·  {title}" + (f"  ·  {bvid}" if bvid else "")
+                meta = "  ·  ".join(part for part in (created, bvid) if part)
+                text = title + (f"\n{meta}" if meta else "")
                 item = QListWidgetItem(text)
                 item.setData(Qt.ItemDataRole.UserRole, record)
+                item.setData(Qt.ItemDataRole.UserRole + 1, (title, meta, f"{index + 1:02}"))
                 item.setToolTip(title)
                 self.recent_records.addItem(item)
         else:
@@ -445,16 +640,19 @@ class HomePage(QWidget):
 
         self.recent_charts.clear()
         if recent_charts:
-            for chart in recent_charts[:5]:
+            for index, chart in enumerate(recent_charts):
                 level = chart.level
                 badge = level.difficulty or "未评级"
                 tuf = f"#{level.tuf_id}" if level.tuf_id else "未匹配"
                 collection = str((chart.entry or {}).get("collection") or "")
-                text = f"{level.song or '(未命名谱面)'}  ·  {badge}  ·  {tuf}"
+                title = level.song or "(未命名谱面)"
+                meta = f"{badge}  ·  {tuf}"
                 if collection:
-                    text += f"  ·  {collection}"
+                    meta += f"  ·  {collection}"
+                text = f"{title}\n{meta}"
                 item = QListWidgetItem(text)
                 item.setData(Qt.ItemDataRole.UserRole, chart)
+                item.setData(Qt.ItemDataRole.UserRole + 1, (title, meta, f"{index + 1:02}"))
                 item.setToolTip(chart.local_path)
                 self.recent_charts.addItem(item)
         else:

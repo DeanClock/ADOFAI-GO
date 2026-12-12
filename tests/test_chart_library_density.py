@@ -243,4 +243,8 @@ def test_online_filters_reflow_without_overlap_at_narrow_window(library_window, 
         "filter": library.stack.widget(0).findChild(QFrame, "FilterPanel").size(),
         "grid": filter_grid.geometry(),
     }
-    assert filter_grid.rowCount() == 2
+    # 列数按当前字号下的真实控件宽度计算；窄窗允许多排而不压缩标签。
+    positions = [filter_grid.getItemPosition(filter_grid.indexOf(control))
+                 for control in controls]
+    columns = max(column for _, column, _, _ in positions) + 1
+    assert max(row for row, _, _, _ in positions) + 1 == (len(controls) + columns - 1) // columns

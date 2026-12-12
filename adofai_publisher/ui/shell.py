@@ -42,7 +42,15 @@ from ..config import log_dir
 from ..resources import icon_path
 from .icons import line_icon
 from .interactions import animations_enabled
-from .theme import active_theme, metrics, palette, role_font, theme_bus
+from .theme import active_theme, metrics, palette, role_font, theme_bus, tokens
+
+
+def _navigation_palette() -> dict[str, str]:
+    """导航选择与焦点沿用星轨紫，主要操作仍保留全局暖色。"""
+    t = tokens()
+    return dict(palette(active_theme()), accent=t.selection,
+                accent_strong=t.selection, accent_soft=t.selection_soft)
+
 
 def _qcolor(value: str) -> QColor:
     """palette 里有 QSS 的 ``rgba(...)`` 写法，QColor 不认，需要手动解析。"""
@@ -144,7 +152,7 @@ class NavItem(QAbstractButton):
         super().keyPressEvent(event)
 
     def paintEvent(self, event) -> None:  # type: ignore[override]
-        colors = palette(active_theme())
+        colors = _navigation_palette()
         rect = self.rect()
         checked = self.isChecked()
         hovered = self.underMouse()
@@ -321,6 +329,12 @@ class SideBar(QWidget):
         layout.addWidget(hint)
         self._hint = hint
 
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        from .stellar_sky import paint_horizon
+
+        paint_horizon(self)
+
     def is_compact(self) -> bool:
         return self._compact
 
@@ -371,7 +385,7 @@ class SideBar(QWidget):
         self.update()
 
     def _refresh_toggle_theme(self) -> None:
-        colors = palette(active_theme())
+        colors = _navigation_palette()
         radius = metrics().radius_control
         self.toggle_button.setStyleSheet(
             "QPushButton#SidebarToggle {"
