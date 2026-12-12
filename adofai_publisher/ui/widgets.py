@@ -67,6 +67,7 @@ from ..models import (
 from ..compliance import Issue
 from ..config import cover_sync_dir
 from ..level_paths import classify_difficulty
+from ..preflight import PreflightItem
 from ..levellookup import (
     ADVANCED_ID_FIELDS,
     ADVANCED_NUMERIC_FIELDS,
@@ -1217,6 +1218,96 @@ class IssueList(QWidget):
             text.setStyleSheet(f"color: {color};")
             row.addWidget(dot, 0, Qt.AlignmentFlag.AlignTop)
             row.addWidget(text, 1)
+            self.layout_box.addLayout(row)
+
+
+class PreflightList(QWidget):
+    """投稿前检查清单：每项显示状态、说明与可选的定位按钮。"""
+
+    fixRequested = Signal(str)
+
+    LEVELS = {
+        "error": ("bad", "必须处理"),
+        "warn": ("warn", "建议处理"),
+        "ok": ("ok", "已就绪"),
+        "info": ("info", "说明"),
+    }
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.layout_box = QVBoxLayout(self)
+        self.layout_box.setContentsMargins(0, 0, 0, 0)
+        self.layout_box.setSpacing(9)
+        self._items: list[PreflightItem] = []
+
+    @property
+    def items(self) -> list[PreflightItem]:
+        return list(self._items)
+
+    def set_items(self, items: list[PreflightItem]) -> None:
+        def clear_item(item) -> None:
+            widget = item.widget()
+            if widget is not None:
+                widget.hide()
+                widget.deleteLater()
+                return
+            layout = item.layout()
+            if layout is None:
+                return
+            while layout.count():
+                clear_item(layout.takeAt(0))
+            layout.deleteLater()
+
+        while self.layout_box.count():
+            clear_item(self.layout_box.takeAt(0))
+        self._items = list(items)
+        if not items:
+            empty = QLabel("暂无可检查内容")
+            empty.setObjectName("Faint")
+            self.layout_box.addWidget(empty)
+            return
+        status_metrics = QFontMetrics(self.font())
+        status_width = max(
+            84,
+            max(status_metrics.horizontalAdvance(text) for _, text in self.LEVELS.values()) + 28,
+        )
+        for index, item in enumerate(items):
+            if index:
+                self.layout_box.addWidget(Divider())
+            row = QHBoxLayout()
+            row.setSpacing(10)
+            row.setContentsMargins(0, 0, 0, 0)
+
+            level, status_text = self.LEVELS.get(item.state, ("info", "说明"))
+            status = chip(status_text, level)
+            status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            status.setFixedWidth(status_width)
+            row.addWidget(status, 0, Qt.AlignmentFlag.AlignTop)
+
+            text_box = QVBoxLayout()
+            text_box.setSpacing(2)
+            title = QLabel(item.title)
+            title_font = title.font()
+            title_font.setBold(True)
+            title.setFont(title_font)
+            title.setWordWrap(True)
+            detail = QLabel(item.detail)
+            detail.setObjectName("CardHint")
+            detail.setWordWrap(True)
+            text_box.addWidget(title)
+            if item.detail:
+                text_box.addWidget(detail)
+            row.addLayout(text_box, 1)
+
+            if item.target:
+                fix = QPushButton(item.action or "去处理")
+                fix.setObjectName("GhostButton")
+                fix.setCursor(Qt.CursorShape.PointingHandCursor)
+                fix.setAccessibleName(f"{item.title}：{fix.text()}")
+                fix.clicked.connect(
+                    lambda _checked=False, target=item.target: self.fixRequested.emit(target)
+                )
+                row.addWidget(fix, 0, Qt.AlignmentFlag.AlignTop)
             self.layout_box.addLayout(row)
 
 

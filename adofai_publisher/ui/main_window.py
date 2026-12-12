@@ -590,6 +590,7 @@ class MainWindow(QMainWindow):
         self.publish_panel.manualCancelRequested.connect(self._on_manual_cancel)
         self.workspace.historyRequested.connect(lambda: self._navigate("history"))
         self.workspace.draftRestoreRequested.connect(self._resume_saved_draft)
+        self.workspace.loginCheckRequested.connect(self._check_login)
         self.workspace.openBiliRequested.connect(
             lambda: QDesktopServices.openUrl(
                 QUrl("https://member.bilibili.com/platform/upload/video/frame")
@@ -3086,6 +3087,7 @@ class MainWindow(QMainWindow):
         tuf_error = str(data.get("tuf_error") or "")
         self._set_account_chips(bili, tuf, data.get("tuf_name", ""), tuf_error)
         self.publish_panel.set_accounts(bili, tuf, tuf_error)
+        self.workspace.set_account_state(bili, tuf, tuf_error)
         self.settings_page.set_login_status(bili, tuf)
         if bili and tuf:
             self.toast.show_message("双站登录态正常", "ok")
@@ -3168,6 +3170,7 @@ class MainWindow(QMainWindow):
         tuf = bool(data.get("tuf"))
         self._set_account_chips(bili, tuf)
         self.publish_panel.set_accounts(bili, tuf)
+        self.workspace.set_account_state(bili, tuf)
         self.settings_page.set_login_status(bili, tuf)
         self.toast.show_message("双站登录完成", "ok")
 
@@ -3888,6 +3891,7 @@ class MainWindow(QMainWindow):
             return
         self._set_account_chips(False, False)
         self.publish_panel.set_accounts(False, False)
+        self.workspace.set_account_state(False, False)
         self.settings_page.set_login_status(False, False)
         self.toast.show_message("登录数据已清除，下次使用需要重新登录", "ok")
 

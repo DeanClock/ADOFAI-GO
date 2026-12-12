@@ -21,7 +21,7 @@ def main() -> int:
     parser.add_argument("--size", default="1280x860")
     parser.add_argument(
         "--scenario",
-        choices=("upload-login-cancel", "archive-import", "batch-stop", "disk-organize", "binding-ambiguity", "download-retry", "beta-recovery", "scan-cancel", "data-backup"),
+        choices=("upload-login-cancel", "archive-import", "batch-stop", "disk-organize", "binding-ambiguity", "download-retry", "beta-recovery", "scan-cancel", "data-backup", "preflight"),
         default="",
         help="离线合成反馈验收场景",
     )
@@ -145,7 +145,16 @@ def main() -> int:
     window.setWindowTitle("ADOFAI GO · 隔离源码验收")
     level = LevelInfo(tuf_id=900001, song="示例谱面 · Warm Orbit", artist="示例曲师",
                       charter="示例谱师", difficulty="P10", bpm=180, duration_ms=120000)
-    draft = Draft(video_path=str(profile / "示例视频.mp4"), level=level,
+    video_path = profile / "示例视频.mp4"
+    tags: list[str] = []
+    feeling_rating = ""
+    if args.scenario == "preflight":
+        video_path = profile / "合成通关视频.mp4"
+        video_path.write_bytes(b"synthetic video placeholder")
+        # 故意留下成绩与标签缺项，方便在可见窗口里逐项点「去处理」。
+        feeling_rating = ""
+    draft = Draft(video_path=str(video_path), level=level, tags=tags,
+                  feeling_rating=feeling_rating,
                   title="【冰与火之舞】示例谱面 P10 通关", description="仅用于界面检查的合成文案。")
     window.workspace.load_draft(draft)
     window.draft = draft
@@ -168,7 +177,7 @@ def main() -> int:
     window.show()
     window.open_page(args.page, args.tab, stage=args.stage)
     window.status_line.show_message("隔离源码验收 · 合成资料 · 联网与投稿已禁用")
-    if args.scenario:
+    if args.scenario and args.scenario != "preflight":
         from tools.preview_feedback import FeedbackPreview
 
         controller = FeedbackPreview

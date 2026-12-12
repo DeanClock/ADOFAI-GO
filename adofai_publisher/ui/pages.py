@@ -55,6 +55,8 @@ from ..models import (
     judgement_hit_count,
     judgement_sum,
 )
+from ..preflight import build_preflight, preflight_counts
+from ..publish_progress import publish_progress
 from ..self_update import pick_exe_asset
 from ..tuf_review import (
     REVIEW_CHIP_OBJECTS,
@@ -74,6 +76,7 @@ from .widgets import (
     IssueList,
     JudgementGrid,
     LevelPickerDialog,
+    PreflightList,
     SearchSyntaxDialog,
     StepBar,
     chip,
@@ -242,6 +245,7 @@ class WorkspacePage(QWidget):
     openBiliRequested = Signal()
     historyRequested = Signal()
     draftRestoreRequested = Signal()
+    loginCheckRequested = Signal()
 
     def __init__(self, settings: Settings, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -258,6 +262,9 @@ class WorkspacePage(QWidget):
         self._copy_selections = {}
         self._responsive_rows: list[QBoxLayout] = []
         self._publish_view = "edit"
+        saved_mode = str(settings.get("publish_mode") or "dual")
+        self._publish_mode_value = "bili_only" if saved_mode == "bili_only" else "dual"
+        self._account_state: tuple[bool | None, bool | None, str] = (None, None, "")
 
         root = QVBoxLayout(self)
         self._root_layout = root
@@ -721,7 +728,16 @@ class WorkspacePage(QWidget):
         layout.setContentsMargins(0, 4, 0, 0)
         layout.setSpacing(14)
 
-        check_card = Card("提交前检查", "红色必须修，黄色建议修。")
+        check_card = Card(
+            "提交前检查",
+            "先处理必须项，再核对建议项；每项可直接跳到对应位置。",
+        )
+        self.preflight_list = PreflightList()
+        self.preflight_list.fixRequested.connect(self._handle_preflight_fix)
+        check_card.body.addWidget(self.preflight_list)
+        check_card.body.addWidget(hline())
+        detail_label = _label("详细校验", "Muted")
+        check_card.body.addWidget(detail_label)
         self.issue_list = IssueList()
         check_card.body.addWidget(self.issue_list)
         layout.addWidget(check_card)
@@ -1098,6 +1114,7 @@ class WorkspacePage(QWidget):
 
     def _on_video_selected(self, path: str) -> None:
         self.draft.video_path = path
+        self._refresh_check()
         self.changed.emit()
 
     def _on_cover_selected(self, path: str) -> None:
@@ -1318,32 +1335,94 @@ class WorkspacePage(QWidget):
         self._refresh_preview()
         if not hasattr(self, "issue_list"):
             return
+        snapshot = self._snapshot()
         issues = check_draft(
-            self._snapshot(),
+            snapshot,
             banned_words=self.settings.get("banned_words"),
             check_video_file=True,
             publish_mode=self._publish_mode(),
         )
         self.issue_list.set_issues(issues)
+        bili_login, tuf_login, tuf_error = self._account_state
+        preflight = build_preflight(
+            snapshot,
+            issues,
+            publish_mode=self._publish_mode(),
+            bili_login=bili_login,
+            tuf_login=tuf_login,
+            tuf_error=tuf_error,
+        )
+        if hasattr(self, "preflight_list"):
+            self.preflight_list.set_items(preflight)
         if hasattr(self, "publish_check_summary"):
-            errors = sum(issue.is_error for issue in issues)
-            warnings = sum(issue.is_warning for issue in issues)
+            errors, warnings, ready = preflight_counts(preflight)
             self.publish_check_summary.setText(
-                f"发布前检查：{errors} 项必须补全 · {warnings} 项建议"
+                f"发布前检查：{errors} 项必须处理 · {warnings} 项建议 · {ready} 项已就绪"
                 if errors or warnings
-                else "发布前检查：已通过，执行发布前请核对预览。"
+                else f"发布前检查：{ready} 项已就绪，执行发布前请核对预览。"
             )
             set_tone(self.publish_check_summary, "warn" if errors or warnings else "ok")
 
+    def set_account_state(
+        self,
+        bili: bool | None,
+        tuf: bool | None,
+        tuf_error: str = "",
+    ) -> None:
+        """同步最近一次登录检查结果，未知状态用 ``None``。"""
+        self._account_state = (
+            None if bili is None else bool(bili),
+            None if tuf is None else bool(tuf),
+            str(tuf_error or ""),
+        )
+        self._refresh_check()
+
+    def _handle_preflight_fix(self, target: str) -> bool:
+        """定位检查项对应的编辑区域；登录项只触发现有检查动作。"""
+        if target == "video":
+            self.open_stage("video")
+            self.stack_scroll.ensureWidgetVisible(self.drop_zone, 0, 12)
+            self.drop_zone.setFocus(Qt.FocusReason.OtherFocusReason)
+        elif target == "cover":
+            self.open_stage("video")
+            self.stack_scroll.ensureWidgetVisible(self.cover_picker, 0, 12)
+            self.cover_picker.setFocus(Qt.FocusReason.OtherFocusReason)
+        elif target == "level":
+            self.open_stage("performance")
+            self.stack_scroll.ensureWidgetVisible(self.search_input, 0, 12)
+            self.search_input.setFocus(Qt.FocusReason.OtherFocusReason)
+        elif target == "performance" or target.startswith("performance:"):
+            self.open_stage("performance")
+            field = target.partition(":")[2]
+            widget = self.feeling_input if field == "feeling" else self.judgement_grid
+            self.stack_scroll.ensureWidgetVisible(widget, 0, 12)
+            widget.setFocus(Qt.FocusReason.OtherFocusReason)
+        elif target == "copy" or target.startswith("copy:"):
+            self.open_stage("publish")
+            self.set_publish_view("edit")
+            field = target.partition(":")[2]
+            widget = {
+                "title": self.title_input,
+                "description": self.desc_input,
+                "tags": self.tags_input,
+            }.get(field, self.title_input)
+            self.stack_scroll.ensureWidgetVisible(widget, 0, 12)
+            widget.setFocus(Qt.FocusReason.OtherFocusReason)
+        elif target == "login":
+            self.loginCheckRequested.emit()
+        else:
+            return False
+        return True
+
     def _publish_mode(self) -> str:
-        mode = str(self.settings.get("publish_mode") or "dual")
-        return "bili_only" if mode == "bili_only" else "dual"
+        return self._publish_mode_value
 
     def _set_publish_mode(self, mode: str) -> None:
         self.set_publish_mode(mode, persist=True)
 
     def set_publish_mode(self, mode: str, persist: bool = False) -> None:
         mode = "bili_only" if mode == "bili_only" else "dual"
+        self._publish_mode_value = mode
         bili_only = mode == "bili_only"
         if persist:
             self.settings.set("publish_mode", mode)
@@ -1760,6 +1839,9 @@ class PublishPanel(QWidget):
         status_row.addWidget(self.review_chip)
         status_row.addWidget(self.account_status)
         self.action_card.body.addLayout(status_row)
+        self.next_step_label = _label("", "CardHint")
+        self.next_step_label.setWordWrap(True)
+        self.action_card.body.addWidget(self.next_step_label)
 
         button_row = FlowLayout(h_spacing=8, v_spacing=6)
         self.upload_button = QPushButton("上传到 B 站")
@@ -1822,6 +1904,20 @@ class PublishPanel(QWidget):
         self._mode = "dual"
         self._apply_mode(str(settings.get("publish_mode") or "dual"))
 
+    def _update_progress(self) -> None:
+        if not hasattr(self, "next_step_label"):
+            return
+        draft = self._draft
+        if draft is None:
+            draft = Draft(
+                bvid=self._bvid,
+                tuf_record_id=self._tuf_record_id,
+            )
+        progress = publish_progress(draft, self._mode)
+        prefix = "已完成：" if progress.done else "下一步："
+        self.next_step_label.setText(f"{prefix}{progress.next_action}。{progress.detail}")
+        set_tone(self.next_step_label, "ok" if progress.done else "warn")
+
     def publish_mode(self) -> str:
         return self._mode
 
@@ -1877,6 +1973,8 @@ class PublishPanel(QWidget):
 
     def set_bvid(self, bvid: str) -> None:
         self._bvid = bvid or ""
+        if self._draft is not None:
+            self._draft.bvid = self._bvid
         self.bv_input.setText(self._bvid)
         if self._bvid:
             self.bili_status.setText(f"B 站：{self._bvid}")
@@ -1888,6 +1986,7 @@ class PublishPanel(QWidget):
             not self._busy and bool(self._bvid) and self._mode == "dual"
         )
         self._repolish(self.bili_status)
+        self._update_progress()
 
     def set_tuf_ok(self, record_id: str = "") -> None:
         self.tuf_status.setText(f"TUF：已提交 {record_id}".strip())
@@ -1895,7 +1994,10 @@ class PublishPanel(QWidget):
         self._repolish(self.tuf_status)
         if record_id:
             self._tuf_record_id = str(record_id)
+            if self._draft is not None:
+                self._draft.tuf_record_id = self._tuf_record_id
         self._update_review_visibility()
+        self._update_progress()
 
     def set_review(
         self, status: str, checked_at: str = "", message: str = ""
@@ -1914,7 +2016,10 @@ class PublishPanel(QWidget):
             tips.append(f"审核说明：{message}")
         self.review_chip.setToolTip("\n".join(tips) or "还没有同步过审核状态")
         self._repolish(self.review_chip)
+        if self._draft is not None:
+            self._draft.review_status = status or ""
         self._update_review_visibility()
+        self._update_progress()
 
     def _update_review_visibility(self) -> None:
         self.review_refresh_button.setVisible(bool(self._tuf_record_id))
@@ -1944,9 +2049,12 @@ class PublishPanel(QWidget):
         )
         if busy:
             self.stage_label.setText(f"正在{kind}…")
+            self.next_step_label.setText(f"当前：正在{kind}…")
+            set_tone(self.next_step_label, "warn")
         else:
             self.stage_label.setText("就绪")
             self.clear_manual_pending()
+            self._update_progress()
 
     def set_manual_pending(self, message: str) -> None:
         """后台把某一步交给浏览器里的用户：显示提示与「我已完成 / 取消」。"""

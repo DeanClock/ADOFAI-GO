@@ -25,6 +25,8 @@ adofai_publisher/
   models.py            # Draft / LevelInfo / 判定字段与权重
   accuracy.py          # 精准度计算
   compliance.py        # 标题、简介、标签、物量等合规预检
+  preflight.py         # 投稿前检查清单聚合与可定位动作
+  publish_progress.py  # 从 BV、TUF 记录与审核状态推导下一步
   config.py            # 设置、默认值与数据目录
   histdb.py            # 历史记录 JSON 数据库
   levellookup.py       # TUF 谱面查询与谱面安装
@@ -143,6 +145,7 @@ python run.py --page styleguide    # 隐藏样张页，集中展示全部控件�
 .\tools\preview_ui.cmd --scenario download-retry
 .\tools\preview_ui.cmd --scenario beta-recovery
 .\tools\preview_ui.cmd --scenario scan-cancel
+.\tools\preview_ui.cmd --page workspace --stage publish --scenario preflight
 .\tools\preview_data_backup.cmd
 .\tools\preview_combo_popup.cmd
 ```
@@ -175,6 +178,9 @@ python run.py --page styleguide    # 隐藏样张页，集中展示全部控件�
 该场景运行真实 `LevelScanWorker` 和谱面扫描器，仅在当前预览进程为每张谱面增加 40ms
 有界延时以便操作；72 张目录谱面和 24 个 ZIP 均在本次新建的临时目录中，不访问真实谱面。
 也可直接双击 `tools\preview_scan_cancel.cmd` 打开该场景。
+投稿前检查场景进入工作台第三阶段：合成视频与谱面已就绪，体感难度和标签故意留空。
+应看到「成绩数据」必须项和「标题与文案」建议项；点「去处理」会跳到对应阶段或具体缺项输入框，
+「账号登录」可触发离线提示。切换「仅 B 站」后，TUF 谱面与成绩两项应消失。
 数据备份场景进入「设置 → 数据安全」，依次点击「预览备份内容」「导出数据备份…」。
 确认后文件选择器固定到本次临时目录，导出后点击「核对已导出的合成备份」核对 ZIP、
 敏感字段排除及跳过清单。输入均为合成资料，不读取真实 home 或登录 profile。
@@ -337,6 +343,8 @@ v0.17.25 时全量测试全部通过（含 1–2 项按本机资源自动跳过�
 - Bridge 谱面开打、UMM 安装与 mod 管理、OBS 录制辅助
 - 软件更新检查、应用内下载与 SHA256 校验
 - 工作台三阶段流程与旧步骤参数兼容、页面导航、`--page` / `--stage` 参数与 UI 构建
+- 投稿前检查清单的分组、状态、定位动作与登录态同步
+- 发布进度提示：BV → TUF → 审核状态与仅 B 站模式
 - 交互层光标/Toast/步骤条、页面主题一致性与外壳（侧边栏、切页、状态行、样张页）
 
 想看所有控件的状态，可运行 `python run.py --page styleguide` 打开隐藏的样张页。
