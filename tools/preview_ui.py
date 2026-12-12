@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--page", default="home")
+    parser.add_argument("--local-mod", action="store_true", help="仅向临时游戏目录安装本地模组")
     parser.add_argument("--tab", default="")
     parser.add_argument("--stage", default="")
     parser.add_argument("--theme", choices=("dark", "light"), default="dark")
@@ -100,8 +101,15 @@ def main() -> int:
         def _start_worker(self, worker, on_finished=None, on_failed=None,
                           on_cancelled=None, on_thread_finished=None,
                           uses_browser_profile=False):
+            from adofai_publisher.workers import UmmActionWorker
+
             feedback = getattr(self, "_feedback", None)
-            if feedback is not None and feedback.allows(worker):
+            local_demo = (
+                args.local_mod and isinstance(worker, UmmActionWorker)
+                and worker.action == "install_local_mod"
+                and Path(worker.payload["game_dir"]) == profile / "synthetic-game"
+            )
+            if local_demo or (feedback is not None and feedback.allows(worker)):
                 return super()._start_worker(
                     worker, on_finished=on_finished, on_failed=on_failed,
                     on_cancelled=on_cancelled, on_thread_finished=on_thread_finished,
@@ -128,6 +136,11 @@ def main() -> int:
     _load_fonts()
     settings = Settings(profile / "settings.json")
     (profile / "synthetic-game").mkdir()
+    if args.local_mod:
+        from tools.preview_local_mod import create_samples
+
+        (profile / "synthetic-game" / umm_module.GAME_EXE).touch()
+        samples = create_samples(profile)
     settings.update({"theme": args.theme, "text_scale": args.text_scale,
                      "auto_check_updates": False, "restore_last_draft": False,
                      "game_hotkey_enabled": False, "reduce_motion": True,
@@ -177,6 +190,25 @@ def main() -> int:
     window.show()
     window.open_page(args.page, args.tab, stage=args.stage)
     window.status_line.show_message("隔离源码验收 · 合成资料 · 联网与投稿已禁用")
+    if args.local_mod:
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QPushButton
+
+        card = window.umm.mods_card
+        samples_button = QPushButton("打开验收样本（临时目录）")
+        samples_button.clicked.connect(lambda: os.startfile(str(samples)))
+        card.body.insertWidget(2, samples_button, 0, Qt.AlignmentFlag.AlignLeft)
+        window.setWindowTitle("ADOFAI GO · 本地模组隔离验收")
+
+        def locate_card():
+            area = window.umm.stack.widget(0)
+            bar = area.verticalScrollBar()
+            bar.setValue(bar.maximum())
+            button = card.install_button
+            print(f"安装入口完整可见：{button.visibleRegion().boundingRect() == button.rect()}", flush=True)
+            print(f"验收样本：{samples}", flush=True)
+
+        QTimer.singleShot(500, locate_card)
     if args.scenario and args.scenario != "preflight":
         from tools.preview_feedback import FeedbackPreview
 

@@ -1118,31 +1118,49 @@ class ThemedCheckBox(QCheckBox):
 
 
 class ChoiceCombo(QComboBox):
-    """全局下拉框：弹层留在所属窗口内，且只占一个栏目条的高度。"""
+    """全局下拉框：多行弹层留在所属窗口与屏幕可用区域内。"""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setMaxVisibleItems(1)
+        self.setMaxVisibleItems(8)
+        self.setStyleSheet("QComboBox { combobox-popup: 0; }")
         self.view().setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
 
     def showPopup(self) -> None:  # type: ignore[override]
-        # 在原生弹层真正 show 前限定高度，避免 QComboBoxPrivateContainer
-        # 先按屏幕调整了一个高度，随后又被缩小时访问失效的列表项。
-        self.view().parentWidget().setMaximumHeight(self.height())
-        super().showPopup()
-        popup = self.view().window()
         owner = self.window()
+        bounds = QRect(owner.mapToGlobal(QPoint(0, 0)), owner.size())
+        screen = self.screen()
+        if screen is not None:
+            bounds = bounds.intersected(screen.availableGeometry())
+        if bounds.isEmpty():
+            return
+        view = self.view()
+        view.ensurePolished()
+        visible_rows = min(max(1, self.count()), self.maxVisibleItems())
+        row_heights = [
+            max(view.sizeHintForRow(row), self.fontMetrics().height())
+            for row in range(visible_rows)
+        ]
+        desired_height = sum(row_heights) + 2 * view.frameWidth()
+        below = self.mapToGlobal(QPoint(0, self.height())).y()
+        above = self.mapToGlobal(QPoint(0, 0)).y()
+        space_below = max(0, bounds.bottom() - below + 1)
+        space_above = max(0, above - bounds.top())
+        height = max(1, min(desired_height, max(space_below, space_above), bounds.height()))
+        container = view.parentWidget()
+        container.setMinimumSize(0, 0)
+        container.setMaximumSize(16777215, height)
+        super().showPopup()
+        popup = view.window()
         if popup is not owner and popup.isWindow():
-            # Qt 默认按屏幕空间展开完整列表，可能越过当前对话框和主窗口。
-            # 收缩后仍可滚动查看，避免长列表遮住窗口外或系统任务栏。
-            bounds = QRect(owner.mapToGlobal(QPoint(0, 0)), owner.size())
             width = min(self.width(), bounds.width())
-            height = min(self.height(), bounds.height())
             origin = self.mapToGlobal(QPoint(0, self.height()))
             x = min(max(origin.x(), bounds.left()), bounds.right() - width + 1)
-            y = min(max(origin.y(), bounds.top()), bounds.bottom() - height + 1)
+            y = below if space_below >= height else above - height
+            y = min(max(y, bounds.top()), bounds.bottom() - height + 1)
             popup.setGeometry(x, y, width, height)
             popup.setFixedSize(width, height)
+            view.scrollTo(view.currentIndex())
 
         self.view().setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         self.view().setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)

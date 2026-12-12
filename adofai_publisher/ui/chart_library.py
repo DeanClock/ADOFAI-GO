@@ -2698,7 +2698,7 @@ class ChartLibraryPage(QWidget):
         for text, signal in (
             ("刷新", self.refreshRequested),
             ("导入本地目录", self.importRequested),
-            ("批量绑定", self.batchBindRequested),
+            ("批量匹配TUF编号", self.batchBindRequested),
             ("合集管理", self.manageCollectionsRequested),
             ("磁盘整理", self.diskOrganizeRequested),
             ("整理历史", self.organizeHistoryRequested),

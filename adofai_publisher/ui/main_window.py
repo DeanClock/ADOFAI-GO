@@ -3980,6 +3980,8 @@ class MainWindow(QMainWindow):
             return "UMM 已卸载"
         if action == "install_local_update":
             return "本地更新包已安装"
+        if action == "install_local_mod":
+            return "本地模组已安装"
         if action == "install_mod":
             return f"{name} 已安装"
         if action == "uninstall_mod":

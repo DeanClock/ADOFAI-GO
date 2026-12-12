@@ -4,7 +4,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, Qt, QTimer, Signal
 from PySide6.QtGui import QFontMetrics, QResizeEvent
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QMessageBox,
     QProgressBar,
     QPushButton,
@@ -52,6 +53,7 @@ ACTION_LABELS = {
     "uninstall_umm": "正在卸载 UMM…",
     "install_local_update": "正在解压本地更新包…",
     "install_mod": "正在安装模组…",
+    "install_local_mod": "正在检查并安装本地模组…",
     "uninstall_mod": "正在卸载模组…",
     "set_mod_enabled": "正在切换模组状态…",
     "install_bridge": "正在安装 Bridge…",
@@ -64,12 +66,72 @@ ACTION_ERROR_TITLES = {
     "uninstall_umm": "卸载失败",
     "install_local_update": "安装失败",
     "install_mod": "安装失败",
+    "install_local_mod": "本地模组安装失败",
     "uninstall_mod": "卸载失败",
     "set_mod_enabled": "操作失败",
     "install_bridge": "安装失败",
     "repair_bridge": "修复失败",
     "uninstall_bridge": "卸载失败",
 }
+
+
+class _ModsCard(Card):
+    sourceDropped = Signal(str)
+
+    def __init__(self, viewport: QWidget) -> None:
+        super().__init__()
+        self._viewport = viewport
+        viewport.installEventFilter(self)
+        self.setAcceptDrops(True)
+        header = QHBoxLayout()
+        title = QLabel("已安装模组")
+        title.setObjectName("CardTitle")
+        header.addWidget(title)
+        header.setSpacing(16)
+        self.install_button = QPushButton("安装本地mod")
+        self.install_button.setObjectName("PrimaryButton")
+        self.install_button.setStyleSheet("QPushButton { padding-right: 28px; }")
+        header.addWidget(self.install_button)
+        header.addStretch()
+        self.body.addLayout(header)
+        hint = QLabel(
+            "点击「安装本地mod」，或将一个 UMM 模组 ZIP 包或文件夹拖到这里。"
+            "启用和禁用状态保存在 UMM 的 Params.xml 中。安装或切换状态后，请重启游戏。"
+        )
+        hint.setObjectName("CardHint")
+        hint.setWordWrap(True)
+        self.body.addWidget(hint)
+
+    def eventFilter(self, watched: Any, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.Resize and watched is self._viewport:
+            # 同页其他卡片的最小宽度可能大于视口，不能把安装反馈挤到屏幕外。
+            self.setFixedWidth(max(1, event.size().width() - 2 * metrics().page_pad_x))
+        return super().eventFilter(watched, event)
+
+    def _source(self, event: Any) -> str:
+        if not self.install_button.isEnabled() or not event.possibleActions() & Qt.DropAction.CopyAction:
+            return ""
+        urls = event.mimeData().urls()
+        if len(urls) != 1 or not urls[0].isLocalFile() or urls[0].host():
+            return ""
+        return urls[0].toLocalFile()
+
+    def dragEnterEvent(self, event: Any) -> None:
+        if self._source(event):
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event: Any) -> None:
+        source = self._source(event)
+        if not source:
+            event.ignore()
+            return
+        event.setDropAction(Qt.DropAction.CopyAction)
+        event.accept()
+        # 先结束系统拖放，再打开确认框，避免阻塞资源管理器。
+        QTimer.singleShot(0, self, lambda: self.sourceDropped.emit(source))
 
 
 class _BridgeDetailLabel(QLabel):
@@ -421,19 +483,21 @@ class UmmPage(QWidget):
         self.bridge_result = self._result_label(bridge_card.body)
         outer.addWidget(bridge_card)
 
-        mods_card = Card(
-            "已安装模组",
-            "点击「安装」把压缩包解压到 Mods 目录；已安装的模组可以启用 / 禁用 / 卸载。"
-            "启用状态写入 UMM 的 Params.xml，切换后需重启游戏才会生效。",
-        )
+        mods_card = _ModsCard(area.viewport())
+        menu = QMenu(mods_card.install_button)
+        menu.addAction("选择 ZIP 压缩包…", lambda: self._pick_local_mod(False))
+        menu.addAction("选择模组文件夹…", lambda: self._pick_local_mod(True))
+        mods_card.install_button.setMenu(menu)
+        mods_card.sourceDropped.connect(self._confirm_local_mod)
         self.mods_card = mods_card
         self.mods_result = self._result_label(mods_card.body)
+        self.mods_result.setTextFormat(Qt.TextFormat.PlainText)
         self.mods_grid = QGridLayout()
         self.mods_grid.setHorizontalSpacing(10)
         self.mods_grid.setVerticalSpacing(10)
         self.mods_grid.setColumnStretch(1, 1)
         mods_card.body.addLayout(self.mods_grid)
-        outer.addWidget(mods_card)
+        outer.addWidget(mods_card, 0, Qt.AlignmentFlag.AlignLeft)
         outer.addStretch(1)
 
         tools_content = QWidget()
@@ -1146,7 +1210,7 @@ class UmmPage(QWidget):
         self._rows.clear()
         self._clear_grid()
         if not mods:
-            empty = QLabel("未找到可用模组，请确认安装器目录里有 ADOFAI 子目录。")
+            empty = QLabel("暂无模组。点击「安装本地mod」或将模组拖到这里。")
             empty.setObjectName("ChartEmpty")
             self.mods_grid.addWidget(empty, 0, 0)
             return
@@ -1398,10 +1462,12 @@ class UmmPage(QWidget):
         info_box = QVBoxLayout()
         info_box.setSpacing(2)
         name_label = QLabel(str(mod.get("display_name") or mod.get("id") or ""))
+        name_label.setTextFormat(Qt.TextFormat.PlainText)
         name_label.setObjectName("Value")
         name_label.setWordWrap(True)
         name_label.setToolTip(str(mod.get("description") or ""))
         meta = QLabel(self._mod_meta(mod))
+        meta.setTextFormat(Qt.TextFormat.PlainText)
         meta.setObjectName("Muted")
         meta.setWordWrap(True)
         info_box.addWidget(name_label)
@@ -1446,13 +1512,47 @@ class UmmPage(QWidget):
         version = str(mod.get("version") or "")
         author = str(mod.get("author") or "")
         if version:
-            parts.append(f"v{version}")
+            parts.append(version if version.lower().startswith("v") else f"v{version}")
         if author:
             parts.append(author)
         description = str(mod.get("description") or "")
         if description:
             parts.append(description)
         return " · ".join(parts)
+
+    def _pick_local_mod(self, folder: bool) -> None:
+        if folder:
+            path = QFileDialog.getExistingDirectory(
+                self, "选择模组文件夹", "", QFileDialog.Option.ShowDirsOnly | QFileDialog.Option.DontResolveSymlinks
+            )
+        else:
+            path, _ = QFileDialog.getOpenFileName(
+                self, "选择模组压缩包", "", "模组 ZIP 压缩包 (*.zip)", options=QFileDialog.Option.DontResolveSymlinks
+            )
+        if path:
+            self._confirm_local_mod(path)
+
+    def _confirm_local_mod(self, path: str) -> None:
+        if self._action_busy:
+            return
+        game = self._read_dir()
+        if not game or not Path(game).is_absolute():
+            self._show_message("请先设置游戏目录", "在本页顶部选择 ADOFAI 游戏所在的文件夹。", "warn")
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("安装本地模组")
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(f"来源：{path}\n安装到：{Path(game) / 'Mods'}")
+        box.setInformativeText(
+            "模组会在游戏中运行代码。结构检查无法保证代码安全或版本兼容。"
+            "请先退出游戏，仅安装来自可信作者、适用于 ADOFAI 的 UMM 模组。"
+        )
+        install = box.addButton("信任并安装", QMessageBox.ButtonRole.AcceptRole)
+        box.setDefaultButton(box.addButton(QMessageBox.StandardButton.Cancel))
+        box.exec()
+        if box.clickedButton() == install and not self._action_busy:
+            self.mods_result.hide()
+            self._request_action("install_local_mod", {"source_path": path, "game_dir": game})
 
     def _install_mod(self, mod: dict[str, Any]) -> None:
         archives = mod.get("archives") or []
@@ -1534,6 +1634,7 @@ class UmmPage(QWidget):
             self.install_umm_button,
             self.uninstall_umm_button,
             self.local_install_button,
+            self.mods_card.install_button,
             self.bridge_install_button,
             self.bridge_repair_button,
             self.bridge_uninstall_button,
@@ -1581,6 +1682,12 @@ class UmmPage(QWidget):
                 f"已解压到：{result}\n\n现在点「一键安装 UMM」即可安装到游戏目录。",
                 "ok",
             )
+        elif action == "install_local_mod":
+            self._feedback_target = self.mods_result
+            warnings = result.get("warnings") or []
+            self._show_message(
+                f"{result['id']} 已安装", "\n".join(["启用后重启游戏生效。", *warnings]), "ok"
+            )
         elif action == "install_mod":
             self._show_message(
                 f"{name} 已安装",
@@ -1615,6 +1722,10 @@ class UmmPage(QWidget):
 
     def show_action_error(self, action: str, message: str) -> None:
         title = ACTION_ERROR_TITLES.get(action, "操作失败")
+        if action == "install_local_mod":
+            self.mods_result.setText(f"{title} · {message}")
+            self.mods_result.show()
+            return
         if action == "install_umm" and message.startswith(UMM_DOWNLOAD_ERROR_PREFIX):
             # 一键安装的自动下载失败：和真正的安装失败区分开。
             title = "下载失败"

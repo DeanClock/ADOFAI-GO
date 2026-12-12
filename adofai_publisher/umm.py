@@ -2265,8 +2265,8 @@ def uninstall_umm(settings: Settings) -> None:
 def _read_info_json(directory: Path) -> dict[str, Any]:
     info = directory / "Info.json"
     try:
-        raw = json.loads(info.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        raw = json.loads(info.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
         return {}
     return raw if isinstance(raw, dict) else {}
 

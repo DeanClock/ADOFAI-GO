@@ -50,7 +50,7 @@ def main() -> int:
     dialog.show()
     dialog.version_combo.setFocus()
     print(f"临时验收目录：{profile}", flush=True)
-    print("已打开合成资源详情；点击“请选择版本…”检查单行弹层与滚动。", flush=True)
+    print("已打开合成资源详情；点击“请选择版本…”检查八项弹层与滚动。", flush=True)
     return app.exec()
 
 

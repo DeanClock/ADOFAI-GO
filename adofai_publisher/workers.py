@@ -515,6 +515,14 @@ class UmmActionWorker(QObject):
             return None
         if action == "install_local_update":
             return str(install_local_update())
+        if action == "install_local_mod":
+            from copy import deepcopy
+            from .local_mod import install_local_mod
+
+            # 用户确认后即固定目标，后台操作不跟随页面中后续的目录切换。
+            settings = deepcopy(self.settings)
+            settings.set("umm_game_dir", payload["game_dir"])
+            return install_local_mod(settings, Path(payload["source_path"]))
         mod_id = str(payload.get("mod_id") or "")
         if action in ("install_mod", "uninstall_mod", "set_mod_enabled") and not mod_id:
             raise UmmError("缺少模组标识，请刷新模组列表后重试")
