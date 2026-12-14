@@ -60,7 +60,7 @@ def main() -> int:
     parser.add_argument("--size", default="1280x860")
     parser.add_argument(
         "--scenario",
-        choices=("upload-login-cancel", "archive-import", "batch-stop", "disk-organize", "binding-ambiguity", "download-retry", "beta-recovery", "scan-cancel", "data-backup", "preflight", "continuation"),
+        choices=("upload-login-cancel", "archive-import", "batch-stop", "disk-organize", "binding-ambiguity", "download-retry", "beta-recovery", "scan-cancel", "data-backup", "preflight", "continuation", "task-navigation"),
         default="",
         help="离线合成反馈验收场景",
     )
@@ -106,7 +106,39 @@ def main() -> int:
     umm_page.UmmPage._auto_detect_dir = lambda self: None
     umm_page.UmmPage._browse_dir = lambda self: None
 
+    demo_workers = ()
+    if args.scenario == "task-navigation":
+        from adofai_publisher.ui import main_window as ui
+
+        class DemoDownload(ui.UpdateDownloadWorker):
+            def run(self):
+                self.progress.emit(42, 100)
+                self._cancel_event.wait(600)
+                self.cancelled.emit("合成下载已取消")
+
+        class DemoList(ui.TufSubmissionListWorker):
+            def _read(self):
+                self._stop.wait(12)
+                return self._result()
+
+        class DemoReview(ui.TufReviewSyncWorker):
+            def run(self):
+                self.finished.emit({"updates": [], "checked": 1})
+
+        demo_workers = (DemoDownload, DemoList, DemoReview)
+        ui.UpdateDownloadWorker, ui.TufSubmissionListWorker, ui.TufReviewSyncWorker = demo_workers
+
     class PreviewWindow(MainWindow):
+        def _check_update(self, repo, *, silent=False):
+            if args.scenario != "task-navigation":
+                return super()._check_update(repo, silent=silent)
+            self._update_result = {
+                "latest": "v99.0.0", "has_update": True,
+                "body": "离线合成更新：切换页面再返回，进度应保持 42%，仍可取消。",
+                "assets": [{"name": "ADOFAI-GO-v99.0.0.exe", "url": "https://example.invalid/demo.exe"}],
+            }
+            self.settings_page.show_update_result(self._update_result)
+
         def _preview_notice(self, *args, **kwargs):
             self.status_line.show_message("离线源码预览：登录、联网、投稿、游戏与 OBS 操作已禁用。")
 
@@ -155,7 +187,7 @@ def main() -> int:
                 and worker.action == "install_local_mod"
                 and Path(worker.payload["game_dir"]) == profile / "synthetic-game"
             )
-            if local_demo or (feedback is not None and feedback.allows(worker)):
+            if isinstance(worker, demo_workers) or local_demo or (feedback is not None and feedback.allows(worker)):
                 return super()._start_worker(
                     worker, on_finished=on_finished, on_failed=on_failed,
                     on_cancelled=on_cancelled, on_thread_finished=on_thread_finished,
@@ -289,6 +321,8 @@ def main() -> int:
                     task.task_id, str(completed_chart)
                 )
         window._sync_download_ui()
+    if args.scenario == "task-navigation":
+        window.db.add({"title": "合成审核记录", "status": "submitted", "tuf_record_id": "synthetic"})
     window._refresh_history()
     if not args.scenario:
         for index in range(8):
@@ -301,6 +335,14 @@ def main() -> int:
     window.resize(width, height)
     window.show()
     window.open_page(args.page, args.tab, stage=args.stage)
+    if args.scenario == "task-navigation":
+        window.setWindowTitle("ADOFAI GO · 更新与投稿记录隔离验收")
+        window._check_update("")
+        if args.capture_dir:
+            window.settings_page.set_update_download_started()
+            window.settings_page.set_update_download_progress(42, 100)
+        else:
+            window._start_update_download()
     if args.scenario == "continuation" and args.page == "home":
         def locate_continuation():
             from PySide6.QtWidgets import QScrollArea
@@ -338,7 +380,7 @@ def main() -> int:
             print(f"验收样本：{samples}", flush=True)
 
         QTimer.singleShot(500, locate_card)
-    if args.scenario and args.scenario not in ("preflight", "continuation"):
+    if args.scenario and args.scenario not in ("preflight", "continuation", "task-navigation"):
         from tools.preview_feedback import FeedbackPreview
 
         controller = FeedbackPreview

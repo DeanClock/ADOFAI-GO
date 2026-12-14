@@ -256,6 +256,7 @@ class MainWindow(QMainWindow):
         self._batch_token: object | None = None
         self._organize_previews: dict[DiskOrganizerDialog, tuple[object, LevelOrganizePreviewWorker]] = {}
         self._tuf_list_dialog: Any = None
+        self._tuf_list_worker: TufSubmissionListWorker | None = None
         # 最近一次浏览器/登录失败原文，设置页「复制诊断信息」会带上（脱敏后）。
         self._last_login_error = ""
         self._meta_loading = False
@@ -3785,6 +3786,7 @@ class MainWindow(QMainWindow):
         if self._tuf_list_dialog is None:
             dialog = TufSubmissionListDialog(self)
             dialog.refreshRequested.connect(self._reload_tuf_submission_list)
+            dialog.finished.connect(self._cancel_tuf_submission_list)
             self._tuf_list_dialog = dialog
         self._tuf_list_dialog.set_loading()
         self._tuf_list_dialog.show()
@@ -3811,14 +3813,35 @@ class MainWindow(QMainWindow):
         self.history.tuf_list_button.setEnabled(False)
         self.status_line.show_message("正在读取 TUF 投稿记录…")
         worker = TufSubmissionListWorker(self.settings)
-        worker.log.connect(self._on_browser_log)
+        self._tuf_list_worker = worker
+
+        def ready(data: dict[str, Any]) -> None:
+            if self._tuf_list_worker is worker:
+                self._on_tuf_submission_list(data)
+
+        def failed(message: str) -> None:
+            if self._tuf_list_worker is worker:
+                self._on_tuf_submission_list_failed(message)
+
+        def stopped() -> None:
+            self._tuf_list_worker = None
+            self._on_browser_job_finished()
+
         self._start_worker(
             worker,
-            on_finished=self._on_tuf_submission_list,
-            on_failed=self._on_tuf_submission_list_failed,
-            on_thread_finished=self._on_browser_job_finished,
+            on_finished=ready,
+            on_failed=failed,
+            on_thread_finished=stopped,
             uses_browser_profile=True,
         )
+
+    def _cancel_tuf_submission_list(self, _result: int) -> None:
+        worker = self._tuf_list_worker
+        if worker is not None:
+            # 丢弃已排队的旧结果，但浏览器占用必须等线程退出后再释放。
+            self._tuf_list_worker = None
+            worker.cancel()
+            self.status_line.show_message("已取消读取 TUF 投稿记录")
 
     def _on_tuf_submission_list(self, data: dict[str, Any]) -> None:
         local_ids = {

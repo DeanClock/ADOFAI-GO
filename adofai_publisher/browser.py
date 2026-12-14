@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import platform
 import re
@@ -192,7 +193,8 @@ def _launch_kwargs(profile: str, channel: str, headless: bool, no_viewport: bool
 
 
 def launch_context(playwright: Any, settings: Settings, headless: bool = False,
-                   *, cancel_event: threading.Event | None = None) -> Any:
+                   *, cancel_event: threading.Event | None = None,
+                   runner: asyncio.Runner | None = None) -> Any:
     def check_cancelled() -> None:
         if cancel_event is not None and cancel_event.is_set():
             raise RuntimeError("登录已取消")
@@ -215,6 +217,8 @@ def launch_context(playwright: Any, settings: Settings, headless: bool = False,
             kwargs = _launch_kwargs(profile, candidate, headless, use_no_viewport)
             try:
                 context = playwright.chromium.launch_persistent_context(**kwargs)
+                if runner is not None:
+                    context = runner.run(context)
             except TypeError as exc:
                 if use_no_viewport and "no_viewport" in str(exc):
                     logger.warning(

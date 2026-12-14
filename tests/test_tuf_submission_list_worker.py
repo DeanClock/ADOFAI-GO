@@ -1,7 +1,7 @@
 """TufSubmissionListWorker：分状态读取、登录态、分页与字段诊断。"""
 
-import sys
-import types
+import asyncio
+import threading
 
 from adofai_publisher import workers as workers_module
 from adofai_publisher.config import Settings
@@ -9,11 +9,11 @@ from adofai_publisher.tuf_submitter import ReviewListResult
 
 
 class _FakePlaywright:
-    def __enter__(self):
-        return object()
+    async def start(self):
+        return self
 
-    def __exit__(self, *_exc):
-        return False
+    async def stop(self):
+        pass
 
 
 class _FakeBrowserContext:
@@ -21,17 +21,12 @@ class _FakeBrowserContext:
         self.request = object()
         self.closed = False
 
-    def close(self):
+    async def close(self):
         self.closed = True
 
 
 def _install_fake_playwright(monkeypatch):
-    fake_sync = types.ModuleType("playwright.sync_api")
-    fake_sync.sync_playwright = lambda: _FakePlaywright()
-    fake_package = types.ModuleType("playwright")
-    fake_package.sync_api = fake_sync
-    monkeypatch.setitem(sys.modules, "playwright", fake_package)
-    monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_sync)
+    monkeypatch.setattr("playwright.async_api.async_playwright", _FakePlaywright)
     monkeypatch.setattr(
         workers_module, "launch_context", lambda *_a, **_k: _FakeBrowserContext()
     )
@@ -54,6 +49,52 @@ class _FakeClient:
         self.list_calls.append(kwargs)
         key = (kwargs.get("status"), kwargs.get("page"))
         return self.pages.get(key, ReviewListResult(True, 200))
+
+
+def test_cancel_inflight_page_stops_requests_and_closes_before_terminal(monkeypatch, tmp_path):
+    _install_fake_playwright(monkeypatch)
+    worker = workers_module.TufSubmissionListWorker(Settings(tmp_path / "settings.json"))
+    context = _FakeBrowserContext()
+    calls, events = [], []
+
+    class Response:
+        status = 200
+        headers = {}
+
+        async def body(self):
+            return b'{"user":{"id":"demo"}}'
+
+    class Requests:
+        async def get(self, url, **kwargs):
+            calls.append(url)
+            if len(calls) == 1:
+                return Response()
+            threading.Timer(0.05, worker.cancel).start()
+            try:
+                await asyncio.sleep(4)
+                events.append("unexpected timeout")
+            finally:
+                events.append("request stopped")
+            raise AssertionError("未能打断请求")
+
+    context.request = Requests()
+    monkeypatch.setattr(workers_module, "launch_context", lambda *a, **kw: context)
+    worker.finished.connect(lambda _: events.append("finished"))
+    worker.failed.connect(lambda _: events.append("failed"))
+    worker.cancelled.connect(lambda _: events.append(("cancelled", context.closed)))
+    worker.run()
+    assert len(calls) == 2 and "submissions" in calls[1]
+    assert events == ["request stopped", ("cancelled", True)]
+
+
+def test_cancel_before_launch_never_opens_browser(tmp_path, monkeypatch):
+    worker = workers_module.TufSubmissionListWorker(Settings(tmp_path / "settings.json"))
+    launches, cancelled = [], []
+    monkeypatch.setattr(workers_module, "launch_context", lambda *a, **kw: launches.append(1))
+    worker.cancelled.connect(cancelled.append)
+    worker.cancel()
+    worker.run()
+    assert not launches and len(cancelled) == 1
 
 
 def _run(monkeypatch, tmp_path):

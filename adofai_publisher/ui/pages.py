@@ -2991,15 +2991,17 @@ class SettingsPage(QWidget):
             bool(self.settings.get("auto_check_updates", True))
         )
         self.update_repo_input.setText(str(self.settings.get("update_repo") or ""))
-        self.update_notes.hide()
-        self.update_notes_scroll.hide()
-        self.update_download_button.hide()
-        self.update_install_button.hide()
-        self._reset_update_download_ui()
-        if not str(self.settings.get("update_repo") or "").strip():
-            self.set_update_status("未配置更新仓库", None)
-        else:
-            self.set_update_status("已配置更新仓库，点击「检查更新」", None)
+        # 外层页面隐藏不代表下载结束。进度区由下载开始和终态显式切换。
+        if self.update_progress_panel.isHidden():
+            self.update_notes.hide()
+            self.update_notes_scroll.hide()
+            self.update_download_button.hide()
+            self.update_install_button.hide()
+            self._reset_update_download_ui()
+            if not str(self.settings.get("update_repo") or "").strip():
+                self.set_update_status("未配置更新仓库", None)
+            else:
+                self.set_update_status("已配置更新仓库，点击「检查更新」", None)
         self.set_obs_advanced_visible(self._obs_advanced_should_expand())
         self._baseline = self._snapshot()
         self._refresh_dirty_hint()

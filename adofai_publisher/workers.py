@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
@@ -9,6 +10,7 @@ import traceback
 from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -2464,6 +2466,36 @@ class TufReviewSyncWorker(QObject):
         return updates, checked, failed
 
 
+class _SubmissionRequests:
+    """为同步 TufClient 提供可中断的 GET，所有 Playwright 操作留在所属线程。"""
+
+    def __init__(self, runner: asyncio.Runner, request: Any, stop: threading.Event):
+        self.runner = runner
+        self.request = request
+        self.stop = stop
+
+    def get(self, url: str, **kwargs: Any) -> Any:
+        _check_login_cancelled(self.stop)
+        return self.runner.run(self._get(url, **kwargs))
+
+    async def _get(self, url: str, **kwargs: Any) -> Any:
+        async def read() -> Any:
+            response = await self.request.get(url, **kwargs)
+            body = await response.body()
+            return SimpleNamespace(status=response.status, headers=response.headers, body=lambda: body)
+
+        task = asyncio.create_task(read())
+        try:
+            while not task.done():
+                _check_login_cancelled(self.stop)
+                await asyncio.wait({task}, timeout=0.05)
+            return task.result()
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+
 class TufSubmissionListWorker(QObject):
     """只读读取 TUF 服务器上当前账号的 pass 投稿列表。
 
@@ -2472,6 +2504,7 @@ class TufSubmissionListWorker(QObject):
 
     finished = Signal(dict)
     failed = Signal(str)
+    cancelled = Signal(str)
     log = Signal(str)
 
     MAX_PAGES = 5
@@ -2482,39 +2515,52 @@ class TufSubmissionListWorker(QObject):
     def __init__(self, settings: Settings) -> None:
         super().__init__()
         self.settings = settings
+        self._stop = threading.Event()
+
+    def cancel(self) -> None:
+        self._stop.set()
 
     def run(self) -> None:
         try:
-            from playwright.sync_api import sync_playwright
-
-            self.log.emit("正在读取 TUF 投稿记录…")
-            with sync_playwright() as pw:
-                context = launch_context(pw, self.settings, headless=True)
-                try:
-                    client = TufClient(timeout=20.0, request_context=context.request)
-                    session = client.refresh_session()
-                    if not (session.get("user") or {}):
-                        retryable = bool(session.get("retryable"))
-                        self.finished.emit(
-                            self._result(
-                                auth_error=not retryable,
-                                retryable=retryable,
-                                message=(
-                                    "TUF 服务暂不可用，请稍后重试"
-                                    if retryable
-                                    else "TUF 未登录，请先登录后再查看投稿记录"
-                                ),
-                            )
-                        )
-                        return
-                    self.finished.emit(self._collect(client))
-                finally:
-                    try:
-                        context.close()
-                    except Exception:
-                        pass
+            data = self._read()
         except Exception:
-            self.failed.emit("读取 TUF 投稿记录异常：\n" + traceback.format_exc(limit=3))
+            if not self._stop.is_set():
+                self.failed.emit("读取 TUF 投稿记录异常：\n" + traceback.format_exc(limit=3))
+                return
+        if self._stop.is_set():
+            self.cancelled.emit("已取消读取 TUF 投稿记录")
+        else:
+            self.finished.emit(data)
+
+    def _read(self) -> dict[str, Any]:
+        _check_login_cancelled(self._stop)
+        from playwright.async_api import async_playwright
+
+        self.log.emit("正在读取 TUF 投稿记录…")
+        with asyncio.Runner() as runner:
+            pw = runner.run(async_playwright().start())
+            try:
+                context = launch_context(pw, self.settings, headless=True,
+                                         cancel_event=self._stop, runner=runner)
+                try:
+                    _check_login_cancelled(self._stop)
+                    requests = _SubmissionRequests(runner, context.request, self._stop)
+                    client = TufClient(timeout=20.0, request_context=requests, cancel_event=self._stop)
+                    session = client.refresh_session()
+                    _check_login_cancelled(self._stop)
+                    if session.get("user"):
+                        return self._collect(client)
+                    retryable = bool(session.get("retryable"))
+                    return self._result(
+                        auth_error=not retryable,
+                        retryable=retryable,
+                        message=("TUF 服务暂不可用，请稍后重试" if retryable
+                                 else "TUF 未登录，请先登录后再查看投稿记录"),
+                    )
+                finally:
+                    runner.run(context.close())
+            finally:
+                runner.run(pw.stop())
 
     @staticmethod
     def _result(
@@ -2556,6 +2602,7 @@ class TufSubmissionListWorker(QObject):
         for status in self.STATUSES:
             status_fetched = 0
             for page in range(1, self.MAX_PAGES + 1):
+                _check_login_cancelled(self._stop)
                 result = client.list_submissions(
                     kind="pass",
                     status=status,
