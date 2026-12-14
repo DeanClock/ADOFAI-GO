@@ -32,7 +32,7 @@ class DataBackupPreview(QObject):
         self.verify_button = QPushButton("核对已导出的合成备份")
         self.verify_button.clicked.connect(self.verify)
         self.window.settings_page.data_safety_card.body.addWidget(self.verify_button)
-        self.restore_note = QLabel("待恢复内容：浅色主题、空谱面索引。恢复后此处显示现状备份核对结果。")
+        self.restore_note = QLabel("可单独勾选「下载任务记录」，恢复后核对新队列再次保存的结果。")
         self.restore_note.setWordWrap(True)
         self.window.settings_page.data_safety_card.body.addWidget(self.restore_note)
         original = QFileDialog.getSaveFileName
@@ -55,7 +55,11 @@ class DataBackupPreview(QObject):
         (self.source / "draft.json").write_text(json.dumps(self.window.draft.to_dict()), encoding="utf-8")
         (self.source / "records.json").write_text((profile / "records.json").read_text(encoding="utf-8"), encoding="utf-8")
         (self.source / "level_library.json").write_text('{"version":1,"schema_version":4,"collections":[],"entries":{}}', encoding="utf-8")
-        (self.source / "download_queue.json").write_text('{"version":1,"tasks":[],"order":[],"max_active":2}', encoding="utf-8")
+        from adofai_publisher.download_tasks import DownloadQueue, save_queue
+        from adofai_publisher.models import LevelInfo
+        queue = DownloadQueue()
+        self.expected_task = queue.add(LevelInfo(tuf_id=900002, song="恢复后的合成任务"))
+        save_queue(queue, self.source / "download_queue.json")
         from adofai_publisher.data_backup import export_backup
         export_backup(self.archive, self.source)
         self.restore_source.write_text(json.dumps(self.window.settings._data), encoding="utf-8")
@@ -71,7 +75,10 @@ class DataBackupPreview(QObject):
         history = self.profile / "organize_history"
         history.mkdir(exist_ok=True)
         (history / "organize-synthetic.json").write_text('{"version":3,"mode":"organize","status":"applied","items":[]}', encoding="utf-8")
-        (self.profile / "download_queue.json").write_text('{"version":1,"tasks":[],"order":[],"max_active":2}', encoding="utf-8")
+        from adofai_publisher.models import LevelInfo
+        self.window._download_queue.add(LevelInfo(tuf_id=900001, song="恢复前的合成任务"))
+        self.window._save_download_queue()
+        self.window._sync_download_ui()
 
     def verify(self) -> str:
         path = self.archive
@@ -117,7 +124,16 @@ class DataBackupPreview(QObject):
 
     def _restore_and_verify(self, plan, selected):
         ok, message = self._original_restore(plan, selected)
-        if ok:
+        if ok and "download_queue.json" in selected:
+            from adofai_publisher.download_tasks import load_queue
+            self.window._save_download_queue()
+            tasks = load_queue().tasks()
+            if [task.task_id for task in tasks] != [self.expected_task.task_id]:
+                return False, "合成下载队列再次保存后核对失败。"
+            result = "下载队列核对通过：再次保存后只保留「恢复后的合成任务」。"
+            self.restore_note.setText(result)
+            message = result + "\n" + message
+        if ok and {"settings.json", "level_library.json"} <= selected:
             self.verify_restore()
         return ok, message
 

@@ -361,7 +361,7 @@ def test_find_submit_block_reads_declaration_required_toast():
 def test_find_submit_block_ignores_hidden_toast():
     page = FakePage()
     page.locator = lambda selector: (
-        FakeNodes([FakeNode(self.body_text())])
+        FakeNodes([FakeNode(page.body_text())])
         if selector == "body"
         else FakeNodes([FakeNode("请先确认封面", visible=False)])
     )

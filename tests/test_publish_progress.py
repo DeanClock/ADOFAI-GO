@@ -52,6 +52,13 @@ def test_approved_and_declined_have_distinct_next_steps():
     assert not declined.done
 
 
+def test_submitted_without_record_id_does_not_prompt_resubmission():
+    draft = Draft(status="submitted", bvid="BVsynthetic", tuf_record_id="  ")
+    assert publish_progress(draft).done
+    draft.review_status = "declined"
+    assert publish_progress(draft).next_action == "查看审核结果"
+
+
 def test_unknown_review_status_falls_back_to_refresh():
     step = publish_progress(
         Draft(

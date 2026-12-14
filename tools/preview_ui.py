@@ -232,7 +232,7 @@ def main() -> int:
     window.workspace.load_draft(draft)
     window.draft = draft
     initial_records = () if args.scenario == "beta-recovery" else (
-        ("draft", "bili_uploaded", "failed", "bili_only", "submitted", "submitted")
+        ("draft", "bili_uploaded", "failed", "bili_only", "submitted", "submitted", "submitted", "bili_only")
         if args.scenario == "continuation"
         else ("draft", "bili_only", "failed")
     )
@@ -248,7 +248,15 @@ def main() -> int:
         if args.scenario == "continuation":
             if status in {"bili_uploaded", "bili_only", "submitted"}:
                 record["bvid"] = f"BVsynthetic{index + 1:02d}"
-            if status == "submitted":
+            record["title"] = record["song"]
+            if index == 1:
+                record.update(speed=1.25, feeling_rating="G12")
+            if index == 7:
+                record["bvid"] = ""
+                record["title"] = record["song"] = "示例投稿 8 · 仅 B 站（待补 BV）"
+            if status == "submitted" and index == 6:
+                record["title"] = record["song"] = "示例投稿 7 · 双投成功（未返回编号）"
+            elif status == "submitted":
                 record["tuf_record_id"] = f"synthetic-{index + 1:02d}"
                 record["review_status"] = "approved" if index == 5 else "pending"
         window.db.add(record)

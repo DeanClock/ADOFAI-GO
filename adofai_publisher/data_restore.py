@@ -203,6 +203,8 @@ def restore_backup(plan: dict[str, Any], selected: set[str], root: Path | str | 
             payload = (json.dumps(item["value"], ensure_ascii=False, indent=2) + "\n").encode("utf-8")
             _write_atomic(root / item["path"], payload)
             completed.append(item["path"])
+        receipt = {"restored": completed, "safety_backup": str(safety), "created_at": datetime.now().astimezone().isoformat(timespec="seconds")}
+        (safety / "restore-result.json").write_text(json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception:
         rollback_errors = []
         for name, original in snapshots.items():
@@ -216,6 +218,4 @@ def restore_backup(plan: dict[str, Any], selected: set[str], root: Path | str | 
         if rollback_errors:
             raise OSError("恢复写入失败，部分文件未能回滚；现状备份仍在：" + "；".join(rollback_errors))
         raise OSError("恢复写入失败，已回滚所选文件；恢复前备份已保留。")
-    receipt = {"restored": completed, "safety_backup": str(safety), "created_at": datetime.now().astimezone().isoformat(timespec="seconds")}
-    (safety / "restore-result.json").write_text(json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf-8")
     return receipt

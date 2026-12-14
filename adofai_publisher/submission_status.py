@@ -17,6 +17,11 @@ TUF_SUBMITTED_STATUS = "submitted"
 KEEP_STATUSES = frozenset({"submitted", "bili_only"})
 
 
+def needs_bvid(status: str, bvid: str) -> bool:
+    """B 站已确认投稿，仍需用户从稿件管理补填 BV 号。"""
+    return status in ("bili_uploaded", "bili_only") and not str(bvid or "").strip()
+
+
 def is_tuf_submitted(record: Mapping[str, Any] | None) -> bool:
     """记录是否代表 TUF 已投稿。
 

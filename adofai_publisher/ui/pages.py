@@ -57,6 +57,7 @@ from ..models import (
 )
 from ..preflight import build_preflight, preflight_counts
 from ..publish_progress import publish_progress
+from ..submission_status import needs_bvid
 from ..self_update import pick_exe_asset
 from ..tuf_review import (
     REVIEW_CHIP_OBJECTS,
@@ -2129,7 +2130,8 @@ class PublishPanel(QWidget):
             self.bili_status.setText(f"B 站：{self._bvid}")
             self.bili_status.setObjectName("ChipOk")
         else:
-            self.bili_status.setText("B 站：等待上传")
+            waiting = self._draft is not None and needs_bvid(self._draft.status, self._bvid)
+            self.bili_status.setText("B 站：已投稿，待补 BV" if waiting else "B 站：等待上传")
             self.bili_status.setObjectName("ChipWarn")
         self.tuf_button.setEnabled(
             not self._busy and bool(self._bvid) and self._mode == "dual"

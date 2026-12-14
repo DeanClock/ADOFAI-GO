@@ -46,6 +46,11 @@ jobs:
       - name: 安装依赖
         run: python -m pip install -r requirements-dev.txt
 
+      - name: 检查未定义变量
+        run: |
+          python -m pip install ruff==0.14.10
+          python -m ruff check --select F821 adofai_publisher tests tools run.py
+
       - name: 运行测试
         env:
           ADOFAI_TUF_HOME: ${{ runner.temp }}/tuf-home

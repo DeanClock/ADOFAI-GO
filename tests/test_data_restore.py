@@ -43,6 +43,25 @@ def test_restore_selected_files_preserves_sensitive_current_values(tmp_path):
     assert json.loads((Path(result["safety_backup"]) / "settings.json").read_text(encoding="utf-8"))["obs_password"] == "current-secret"
 
 
+def test_receipt_failure_rolls_back_restored_files(tmp_path, monkeypatch):
+    plan = inspect_backup(_valid_archive(tmp_path))
+    home = tmp_path / "home"
+    home.mkdir()
+    original = home / "records.json"
+    original.write_bytes(b'{"records":[]}')
+    write = Path.write_text
+
+    def fail_receipt(path, *args, **kwargs):
+        if path.name == "restore-result.json":
+            raise OSError("synthetic")
+        return write(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", fail_receipt)
+    with pytest.raises(OSError, match="已回滚"):
+        restore_backup(plan, {"records.json"}, home)
+    assert original.read_bytes() == b'{"records":[]}'
+
+
 def test_restore_rejects_tampered_content_before_writes(tmp_path):
     archive = _valid_archive(tmp_path)
     tampered = tmp_path / "tampered.zip"

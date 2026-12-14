@@ -8,6 +8,7 @@ import threading
 import time
 from pathlib import Path
 from copy import deepcopy
+from dataclasses import replace
 from typing import Any
 
 from PySide6.QtCore import QEvent, Qt, QThread, QTimer, QUrl
@@ -697,16 +698,24 @@ class MainWindow(QMainWindow):
         from ..data_restore import restore_backup
         from ..download_tasks import DownloadQueue
         from ..models import Draft
-        from ..config import draft_path, settings_path
+        from ..config import settings_path
         from ..wizard_state import load_draft
         self._prune_jobs()
         if (self._download_queue.active_tasks() or self._download_save_timer.isActive()
                 or self._download_threads or any(thread.isRunning() for thread in self._jobs)):
             return False, "后台任务仍在运行，请先等待任务结束，再恢复数据。"
-        if "download_queue.json" in selected and self._download_save_timer.isActive():
-            self._save_download_queue()
         try:
+            # 先从已校验的恢复计划构造队列，避免写盘后再解析失败。
+            restored_queue = None
+            if "download_queue.json" in selected:
+                value = next(item["value"] for item in plan["items"]
+                             if item["path"] == "download_queue.json")
+                restored_queue = DownloadQueue.from_dict(value, max_active=2)
             result = restore_backup(plan, selected)
+            if restored_queue is not None:
+                self._download_queue = restored_queue
+                self._sync_download_ui()
+                self._refresh_home_continuations()
             if "settings.json" in selected:
                 restored_settings = Settings(settings_path())
                 for key in ("obs_password", "adofaitools_token", "pending_update"):
@@ -729,9 +738,6 @@ class MainWindow(QMainWindow):
                 self.draft = load_draft() or Draft()
                 self.workspace.load_draft(self.draft)
                 self._refresh_home()
-            if "download_queue.json" in selected:
-                self._download_queue = DownloadQueue.from_dict(json.loads((base_dir() / "download_queue.json").read_text(encoding="utf-8")), max_active=2)
-                self._sync_download_ui()
         except Exception as exc:
             logging.getLogger("adofai").exception("受控恢复失败")
             return False, f"恢复未完成：{exc}\n已保留恢复前的数据备份，请检查提示后重试。"
@@ -921,7 +927,8 @@ class MainWindow(QMainWindow):
     def _on_draft_changed(self) -> None:
         self.draft = self.workspace.collect()
         self.home.set_has_draft(bool(self.draft.video_path or self.draft.level or self.draft.title))
-        self._refresh_home_continuations()
+        if self.stack.currentWidget() is self.home:
+            self._refresh_home_continuations()
         if self.settings.get("restore_last_draft"):
             self._save_timer.start()
 
@@ -3430,7 +3437,7 @@ class MainWindow(QMainWindow):
         self.status_line.show_message("正在取消上传…")
 
     def _on_upload_finished(self, data: dict[str, Any]) -> None:
-        bvid = str(data.get("bvid") or "")
+        bvid = str(data.get("bvid") or "").strip()
         self.publish_panel.set_progress(100)
         bili_only = self._publish_mode() == "bili_only"
         status = next_status_after_bvid("draft", self._publish_mode())
@@ -3448,6 +3455,9 @@ class MainWindow(QMainWindow):
                 else "B 站投稿完成，下一步提交 TUF"
             )
         else:
+            # 重新投稿时不能沿用上一条视频的 BV 号。
+            self.draft.bvid = ""
+            self.workspace.update_bvid("")
             self.publish_panel.append_log(
                 "× 页面已确认投稿成功，但没有抓到 BV 号：等待补填 BV，"
                 "请到 B 站稿件管理页复制 BV 后点“保存 BV”。"
@@ -3457,6 +3467,7 @@ class MainWindow(QMainWindow):
             )
             self.status_line.show_message("B 站投稿完成，等待补填 BV 号")
         self.draft.status = status
+        self.publish_panel.set_draft(self.draft)
         draft_saved = self._persist_draft()
         saved = self._save_upload_record(status)
         if draft_saved is False or saved is None:
@@ -3591,6 +3602,7 @@ class MainWindow(QMainWindow):
                 self.draft.review_checked_at,
                 self.draft.review_message,
             )
+        self.publish_panel.set_draft(self.draft)
         self.publish_panel.set_tuf_ok(record_id)
         self.publish_panel.append_log(f"√ TUF 提交成功 {record_id}".strip())
         draft_saved = self._persist_draft()
@@ -3844,6 +3856,25 @@ class MainWindow(QMainWindow):
 
     def _load_record(self, record: dict[str, Any]) -> None:
         draft = self._draft_from_record(record)
+        current = replace(self.draft, updated_at="")
+        empty = Draft(partition=self.settings.get("default_partition") or "单机游戏")
+        if current != draft and current != empty:
+            box = QMessageBox(self)
+            box.setWindowTitle("载入历史投稿")
+            box.setText("载入后，当前草稿会被替换。要先把当前内容另存到投稿历史吗？")
+            save = box.addButton("另存并载入", QMessageBox.ButtonRole.AcceptRole)
+            discard = box.addButton("放弃并载入", QMessageBox.ButtonRole.DestructiveRole)
+            cancel = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(cancel)
+            box.setEscapeButton(cancel)
+            box.exec()
+            if box.clickedButton() is save:
+                snapshot = draft_to_record(current, format_accuracy(current.judgements))
+                if not self._write_history("add", snapshot)[0]:
+                    return
+                self._refresh_history()
+            elif box.clickedButton() is not discard:
+                return
         self.draft = draft
         self._current_history_id = record.get("id", "")
         self.workspace.load_draft(draft)
@@ -3881,6 +3912,7 @@ class MainWindow(QMainWindow):
         )
         return Draft(
             video_path=record.get("video_path", ""),
+            chart_path=record.get("chart_path", ""),
             cover_path=record.get("cover_path", ""),
             # 旧记录没有这个键，按空串处理，副槽留空即可。
             cover_path_43=record.get("cover_path_43", ""),

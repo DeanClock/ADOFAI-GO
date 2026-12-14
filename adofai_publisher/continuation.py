@@ -18,7 +18,7 @@ from .download_tasks import (
 )
 from .models import Draft
 from .publish_progress import publish_progress
-from .submission_status import is_tuf_submitted
+from .submission_status import is_tuf_submitted, needs_bvid
 from .tuf_review import normalize_review_status
 
 
@@ -93,6 +93,9 @@ def _draft_signature(draft: Draft) -> tuple[Any, ...]:
         _text(draft.tuf_record_id),
         _level_values(draft),
         _freeze(draft.judgements),
+        draft.speed,
+        _text(draft.feeling_rating),
+        _text(draft.chart_path),
         _text(draft.partition),
         _text(draft.creative_declaration),
         _text(draft.review_status),
@@ -133,6 +136,9 @@ def _record_signature(record: dict[str, Any]) -> tuple[Any, ...]:
         _text(record.get("tuf_record_id")),
         level,
         _freeze(record.get("judgements") or {}),
+        record.get("speed", 1.0),
+        _text(record.get("feeling_rating")),
+        _text(record.get("chart_path")),
         _text(record.get("partition") or "单机游戏"),
         _text(record.get("creative_declaration") or "内容无需标注"),
         _text(record.get("review_status")),
@@ -170,7 +176,9 @@ def _draft_from_record(record: dict[str, Any]) -> Draft:
     )
 
 
-def _record_status_label(status: str, review_status: Any = "") -> str:
+def _record_status_label(status: str, review_status: Any, bvid: str) -> str:
+    if needs_bvid(status, bvid):
+        return "已投稿，待补 BV"
     if status == "draft":
         return "草稿"
     if status == "failed":
@@ -225,7 +233,7 @@ def _draft_item(draft: Draft, current_history_id: str, publish_mode: str) -> Con
     progress = publish_progress(draft, mode)
     if progress.done:
         return None
-    status = _record_status_label(draft.status, draft.review_status)
+    status = _record_status_label(draft.status, draft.review_status, draft.bvid)
     detail = _record_detail(record_like, progress.detail)
     record_id = _text(current_history_id)
     return ContinuationItem(
@@ -298,7 +306,7 @@ def build_continuations(
             progress = publish_progress(record_draft, "dual")
             if progress.done:
                 continue
-        elif status in _CONTINUABLE_RECORD_STATUSES:
+        elif status in _CONTINUABLE_RECORD_STATUSES or needs_bvid(status, record_draft.bvid):
             progress = publish_progress(record_draft, "dual")
             if progress.done:
                 continue
@@ -317,7 +325,7 @@ def build_continuations(
             kind="submission",
             key=f"submission:{record_id}",
             title=title,
-            status=_record_status_label(status, record.get("review_status")),
+            status=_record_status_label(status, record.get("review_status"), record_draft.bvid),
             detail=_record_detail(record, progress.detail),
             record_id=record_id,
         )

@@ -32,6 +32,26 @@ def _entries(page):
     ]
 
 
+def test_dual_success_without_tuf_id_leaves_home_but_keeps_history(tmp_path, monkeypatch):
+    app, window = _window(tmp_path, monkeypatch)
+    try:
+        window.draft = Draft(title="双投测试", bvid="BVsynthetic", status="bili_uploaded")
+        saved = window._save_upload_record("bili_uploaded")
+        assert [entry.record_id for entry in _entries(window.home)] == [saved["id"]]
+        window._on_tuf_finished({"record_id": ""})
+        assert window.publish_panel.next_step_label.text().startswith("已完成")
+        assert window.db.get(saved["id"])["status"] == "submitted"
+        assert not _entries(window.home)
+        window.draft = Draft()
+        window._current_history_id = ""
+        window._refresh_home()
+        assert not _entries(window.home)
+    finally:
+        window.close()
+        window.deleteLater()
+        app.processEvents()
+
+
 def test_home_continuation_list_has_empty_state_and_emits_selected_item():
     app = _app()
     page = HomePage()
