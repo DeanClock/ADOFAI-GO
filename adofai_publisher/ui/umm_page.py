@@ -459,6 +459,8 @@ class UmmPage(QWidget):
         self.hotkey_status = QLabel("等待启动")
         self.hotkey_status.setObjectName("Muted")
         hotkey_row.addWidget(self.hotkey_status)
+        self._local_controls = (self.launch_button, hotkey_title, self.hotkey_value, self.hotkey_record_button,
+                                self.hotkey_reset_button, self.hotkey_enabled, self.hotkey_status)
         bridge_card.body.addLayout(hotkey_row)
         # 常驻说明收进「？」；录制过程中的临时提示才用下面这行小字。
         self.hotkey_hint = QLabel("")
@@ -1308,6 +1310,12 @@ class UmmPage(QWidget):
         ) != QMessageBox.StandardButton.Yes:
             return
         self._request_action("uninstall_bridge")
+
+    def set_local_enabled(self, enabled: bool) -> None:
+        if not enabled and self._hotkey_recording:
+            self._cancel_hotkey_record()
+        for control in self._local_controls:
+            control.setVisible(enabled)
 
     def _refresh_hotkey_controls(self) -> None:
         if self._hotkey_recording:

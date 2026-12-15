@@ -25,6 +25,9 @@ from .umm import UmmError
 
 MAX_INFO_BYTES = 1024 * 1024
 MAX_DEPTH = 48
+# 本地模组维持独立的安装容量限制。
+MAX_MOD_TOTAL_BYTES = 512 * 1024**2
+MAX_MOD_ARCHIVE_BYTES = 529 * 1024**2
 
 
 def _ordinary(path: Path, *, directory: bool = False) -> os.stat_result:
@@ -234,7 +237,7 @@ def _folder_snapshot(root: Path) -> dict[tuple[str, ...], os.stat_result]:
                     if value.st_size > safe.MAX_FILE_BYTES:
                         raise UmmError("模组单文件大小超过安全限制")
                     total += value.st_size
-                    if total > safe.MAX_TOTAL_BYTES:
+                    if total > min(MAX_MOD_TOTAL_BYTES, safe.MAX_TOTAL_BYTES):
                         raise UmmError("模组总大小超过安全限制")
     return result
 
@@ -330,7 +333,7 @@ def _copy_folder(source: Path, owned, manifest, warnings) -> dict:
 
 def _copy_zip(source: Path, owned, manifest, warnings) -> dict:
     before = _ordinary(source)
-    if before.st_size > safe.MAX_ARCHIVE_BYTES:
+    if before.st_size > min(MAX_MOD_ARCHIVE_BYTES, safe.MAX_ARCHIVE_BYTES):
         raise UmmError("模组 ZIP 大小超过安全限制")
     fingerprint = safe._fingerprint(before)
     with source.open("rb") as handle:
@@ -344,7 +347,7 @@ def _copy_zip(source: Path, owned, manifest, warnings) -> dict:
                 or end[zipfile._ECD_SIZE] > safe.MAX_CENTRAL_DIRECTORY_BYTES):
             raise UmmError("模组 ZIP 目录规模超过安全限制")
         with zipfile.ZipFile(handle) as archive:
-            members = safe._read_members(archive, None)
+            members = safe._read_members(archive, None, total_limit=MAX_MOD_TOTAL_BYTES)
             for member in members:
                 _parts("/".join(member.parts), member.directory)
             info_parts = _select([member.parts for member in members if not member.directory and not member.ignored])
@@ -352,23 +355,23 @@ def _copy_zip(source: Path, owned, manifest, warnings) -> dict:
             if info_member.info.file_size > MAX_INFO_BYTES:
                 raise UmmError("Info.json 超过 1 MiB 安全限制")
             buffer = io.BytesIO()
-            safe._stream_member(archive, handle, info_member, buffer, [0], None)
+            safe._stream_member(archive, handle, info_member, buffer, [0], None, total_limit=MAX_MOD_TOTAL_BYTES)
             info = _info(buffer.getvalue())
             budget = [0]
             outside = False
             for member in members:
                 relative = None if member.ignored else _relative(member.parts, info_parts)
                 if relative is None:
-                    safe._stream_member(archive, handle, member, None, budget, None)
+                    safe._stream_member(archive, handle, member, None, budget, None, total_limit=MAX_MOD_TOTAL_BYTES)
                     outside |= not member.directory and not member.ignored
                     continue
                 target = _destination(owned, relative, manifest, directory=member.directory)
                 if member.directory:
-                    safe._stream_member(archive, handle, member, None, budget, None)
+                    safe._stream_member(archive, handle, member, None, budget, None, total_limit=MAX_MOD_TOTAL_BYTES)
                     continue
                 with target.open("xb") as writer:
                     safe._remember_staging_entry(owned, target, "file", os.fstat(writer.fileno()))
-                    size, file_digest = safe._stream_member(archive, handle, member, writer, budget, None)
+                    size, file_digest = safe._stream_member(archive, handle, member, writer, budget, None, total_limit=MAX_MOD_TOTAL_BYTES)
                 manifest["/".join(relative)] = ("file", size, file_digest)
         if (safe._fingerprint(os.fstat(handle.fileno())) != fingerprint
                 or safe._fingerprint(_ordinary(source)) != fingerprint

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable, Set
 from datetime import datetime
 from typing import Any
 
@@ -25,6 +26,7 @@ from .chart_library import ChartItem
 from .appearance import BackgroundWidget
 from ..continuation import ContinuationItem
 from ..download_tasks import ACTIVE_STATUSES, STATUS_CANCELLING, STATUS_PENDING
+from ..modules import ACTIONS, DEFAULT_ACTIONS, MAX_ACTIONS, MODULES
 from .theme import metrics, text_scale, theme_bus
 from .widgets import Card
 from .wrapped_label import WrappedLabel
@@ -54,6 +56,7 @@ def _greeting() -> str:
 
 
 class HomePage(QWidget):
+    actionRequested = Signal(str)
     resumeDraftRequested = Signal()
     newDraftRequested = Signal()
     continuationRequested = Signal(object)
@@ -118,17 +121,34 @@ class HomePage(QWidget):
         hero_text = QVBoxLayout()
         hero_text.setSpacing(6)
         eyebrow = QLabel("S T E L L A R   /   星轨观测台")
+        eyebrow.setWordWrap(True)
         eyebrow.setObjectName("CardHint")
-        hero_text.addWidget(eyebrow)
+        header = QHBoxLayout()
+        header.addWidget(eyebrow, 1)
+        self.modules_button = QPushButton("功能与个性化")
+        self.modules_button.setObjectName("GhostButton")
+        self.modules_button.clicked.connect(lambda: self.actionRequested.emit("modules"))
+        header.addWidget(self.modules_button)
+        hero_text.addLayout(header)
         greeting = QLabel(_greeting())
         greeting.setObjectName("HomeGreeting")
-        subtitle = QLabel("ADOFAI GO · 找谱、整理、投稿，一个地方搞定。")
+        subtitle = self.subtitle = QLabel()
         subtitle.setObjectName("HomeSubtitle")
         subtitle.setWordWrap(True)
         greeting.setWordWrap(True)
         hero_text.addWidget(greeting)
         hero_text.addWidget(subtitle)
         hero.addLayout(hero_text)
+        self._action_grid = QGridLayout()
+        self._action_grid.setSpacing(8)
+        hero.addLayout(self._action_grid)
+        self._action_buttons = {}
+        for key, title in ACTIONS.items():
+            button = self._tool_button(title, title)
+            button.setParent(hero_content)
+            button.hide()
+            button.clicked.connect(lambda checked=False, action=key: self.actionRequested.emit(action))
+            self._action_buttons[key] = button
         library = QHBoxLayout()
         library.setSpacing(16)
         self.library_orbit = LibraryOrbit()
@@ -214,7 +234,7 @@ class HomePage(QWidget):
         )
         self.guide_launch_button = QPushButton("打开 ADOFAI")
         self.guide_launch_button.setToolTip(
-            "使用模组页保存的游戏目录启动游戏"
+            "使用已保存的游戏目录启动游戏"
         )
         self.guide_launch_button.clicked.connect(
             lambda: self.launchGameRequested.emit()
@@ -330,7 +350,7 @@ class HomePage(QWidget):
         layout.addWidget(self.continuation_card)
         self.set_continuation_items([])
 
-        tools = Card("快捷工具", "投稿、谱面与游戏的常用入口。")
+        tools = self.tools_card = Card("快捷工具")
         tool_grid = QGridLayout()
         self._tool_grid = tool_grid
         self._tool_groups: list[QWidget] = []
@@ -345,7 +365,7 @@ class HomePage(QWidget):
         self.analyze_tool.clicked.connect(lambda: self.analyzeRequested.emit())
         self.launch_tool = self._tool_button(
             "启动 ADOFAI",
-            "使用模组页保存的游戏目录启动游戏",
+            "使用已保存的游戏目录启动游戏",
         )
         self.launch_tool.clicked.connect(lambda: self.launchGameRequested.emit())
         buttons = [
@@ -365,6 +385,9 @@ class HomePage(QWidget):
         buttons[5].clicked.connect(lambda: self.organizeRequested.emit())
         buttons[6].clicked.connect(lambda: self.ummRequested.emit())
         buttons[8].clicked.connect(lambda: self.openDirRequested.emit())
+        self._online_tool = buttons[2]
+        self._import_tool = buttons[3]
+        self._mods_tool = buttons[6]
         for index, (title, indexes) in enumerate((
             ("投稿", (0,)), ("谱面", (2, 3)), ("游戏", (7, 6)),
         )):
@@ -385,11 +408,15 @@ class HomePage(QWidget):
         self.more_tools_button = QPushButton("更多工具")
         self.more_tools_button.setObjectName("GhostButton")
         more_tools = QMenu(self.more_tools_button)
-        for index in (1, 4, 5, 8):
+        self._more_actions = []
+        for index, required in (
+            (1, {"online"}), (4, {"local", "online"}), (5, {"local"}), (8, {"local"}),
+        ):
             button = buttons[index]
             button.hide()
             button.setParent(self)
-            more_tools.addAction(button.text(), button.click)
+            action = more_tools.addAction(button.text(), button.click)
+            self._more_actions.append((action, required))
         self.more_tools_button.setMenu(more_tools)
         tools.body.addWidget(self.more_tools_button, 0, Qt.AlignmentFlag.AlignLeft)
 
@@ -435,12 +462,65 @@ class HomePage(QWidget):
         layout.addWidget(self.guide_card)
         layout.addStretch(1)
         theme_bus().changed.connect(self._reflow_layouts)
+        self.set_modules(MODULES.keys(), DEFAULT_ACTIONS)
+
+    def set_modules(self, enabled: Set[str], actions: Iterable[str]) -> None:
+        """快捷操作和待续办数据均由主窗口按当前配置筛选。"""
+        local = "local" in enabled
+        online = "online" in enabled
+        mods = "mods" in enabled
+        create = "create" in enabled
+        publish = create and "publish" in enabled
+        queue = local and publish
+        names = [name for key, name in MODULES.items() if key in enabled]
+        self.subtitle.setText("ADOFAI GO · " + "、".join(names) if names else
+                              "可在「功能与个性化」中选择要使用的功能。")
+        keys = list(dict.fromkeys(key for key in actions if key in ACTIONS))[:MAX_ACTIONS]
+        if not names and "tasks" not in keys:
+            keys.append("tasks")
+        self._shortcuts = [self._action_buttons[key] for key in keys]
+        previous = self.modules_button
+        for button in self._shortcuts:
+            QWidget.setTabOrder(previous, button)
+            previous = button
+        for widget in (self.library_orbit, self.library_heading, self.library_summary):
+            widget.setVisible(local)
+        self.library_unmatched.setVisible(queue)
+        self.pending_chip.setVisible(queue)
+        self.resume_draft_button.setVisible(create)
+        self.new_draft_button.setVisible(create)
+        self.resume_draft_button.setText("继续当前投稿" if publish else "继续当前草稿")
+        self.new_draft_button.setText("新建投稿" if publish else "新建草稿")
+        self.continuation_card.setVisible(create or online or not enabled)
+        self.records_card.setVisible(publish)
+        self.charts_card.setVisible(local)
+        self.guide_toggle.setVisible(publish)
+        self.guide_card.setVisible(publish and self.guide_toggle.isChecked())
+        self.guide_launch_button.setVisible(local)
+        self._visible_stats = [
+            self.stat_values[key].parentWidget()
+            for key, visible in (("local", local), ("pending", queue),
+                                 ("submitted", publish), ("collections", local))
+            if visible
+        ]
+        self.queue_tool.setVisible(queue)
+        self._online_tool.setVisible(online)
+        self._import_tool.setVisible(local)
+        self.launch_tool.setVisible(local)
+        self._mods_tool.setVisible(mods)
+        self._visible_groups = [group for group, visible in
+                                zip(self._tool_groups, (queue, local or online, local or mods))
+                                if visible]
+        for action, required in self._more_actions:
+            action.setVisible(required <= enabled)
+        self.more_tools_button.setVisible(local or online)
+        self.tools_card.setVisible(bool(self._visible_groups))
         self._reflow_layouts()
 
     def set_has_draft(self, has_draft: bool) -> None:
         self.resume_draft_button.setEnabled(bool(has_draft))
         self.resume_draft_button.setToolTip(
-            "回到工作台继续当前草稿" if has_draft else "当前没有未完成的投稿，点击新建投稿开始"
+            "回到工作台继续当前草稿" if has_draft else "当前没有未完成的草稿"
         )
         self.new_draft_button.setObjectName("" if has_draft else "PrimaryButton")
         self.new_draft_button.style().unpolish(self.new_draft_button)
@@ -457,6 +537,19 @@ class HomePage(QWidget):
     def resizeEvent(self, event: Any) -> None:
         super().resizeEvent(event)
         self._reflow_layouts()
+
+    @staticmethod
+    def _pack_grid(grid: QGridLayout, items: list[QWidget], limit: int) -> None:
+        while grid.count():
+            widget = grid.takeAt(0).widget()
+            if widget not in items:
+                widget.hide()
+        columns = min(limit, len(items))
+        for column in range(max(grid.columnCount(), columns)):
+            grid.setColumnStretch(column, int(column < columns))
+        for index, widget in enumerate(items):
+            grid.addWidget(widget, index // columns, index % columns)
+            widget.show()
 
     def _reflow_layouts(self) -> None:
         compact = self.width() < 900 * text_scale() / 100
@@ -475,19 +568,9 @@ class HomePage(QWidget):
         self._hero_grid.setColumnStretch(0, 1 if compact else 3)
         self._hero_grid.setColumnStretch(1, 0 if compact else 2)
         columns = 1 if self.width() < 530 * text_scale() / 100 else (2 if compact else 4)
-        for frame in self._stat_frames:
-            self._stats_layout.removeWidget(frame)
-        for index, frame in enumerate(self._stat_frames):
-            self._stats_layout.addWidget(frame, index // columns, index % columns)
-        for column in range(4):
-            self._stats_layout.setColumnStretch(column, 1 if column < columns else 0)
-        tool_columns = 1 if compact else 3
-        for group in self._tool_groups:
-            self._tool_grid.removeWidget(group)
-        for index, group in enumerate(self._tool_groups):
-            self._tool_grid.addWidget(group, index // tool_columns, index % tool_columns)
-        for column in range(3):
-            self._tool_grid.setColumnStretch(column, 1 if column < tool_columns else 0)
+        self._pack_grid(self._action_grid, self._shortcuts, min(columns, 2))
+        self._pack_grid(self._stats_layout, self._visible_stats, columns)
+        self._pack_grid(self._tool_grid, self._visible_groups, 1 if compact else 3)
         for view in (self.recent_records, self.recent_charts):
             view.setFixedHeight(round(210 * text_scale() / 100))
             view.doItemsLayout()

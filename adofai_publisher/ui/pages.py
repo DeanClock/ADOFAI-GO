@@ -304,6 +304,8 @@ class WorkspacePage(QWidget):
         super().__init__(parent)
         self.settings = settings
         self.draft = Draft()
+        self._can_publish = True
+        self._online = True
         self.current_step = 0
         self._level: LevelInfo | None = None
         self._search_button: QPushButton | None = None
@@ -391,6 +393,37 @@ class WorkspacePage(QWidget):
         self._show_step(0)
         self.set_navigation_button_geometry()
 
+    def set_modules(self, enabled) -> None:
+        self._can_publish = publish = "create" in enabled and "publish" in enabled
+        self._online = "create" in enabled and "online" in enabled
+        for widget in (self.mode_label, self.mode_dual_button, self.mode_bili_button,
+                       self.recent_entries_button, self.step_five, self.workspace_mode_hint,
+                       self.copy_preview.missing, self.copy_preview.checklist):
+            widget.setVisible(publish)
+        self.step_five.setEnabled(publish)
+        self.mode_dual_button.setEnabled(publish)
+        self.mode_bili_button.setEnabled(publish)
+        self.recent_card.setEnabled(publish)
+        self.recent_entries_button.setEnabled(publish)
+        self.recent_card.setVisible(publish and self.recent_box.count() > 0)
+        self.search_card.setVisible(self._online)
+        self.search_card.setEnabled(self._online)
+        self.copy_preview.fix_button.hide()
+        tab = "投稿与文案" if publish else "创作文案"
+        self.manage_hint.setText(f"在「设置 → {tab}」中编辑或删除词条。")
+        self.step_bar.steps[2] = "文案与发布" if publish else "文案与预览"
+        self.step_bar.setAccessibleName("投稿步骤" if publish else "创作步骤")
+        self.step_bar.update()
+        self._publish_narrow = None
+        self._update_publish_actions()
+        self._refresh_check()
+        self._adapt_layout()
+
+    def _update_publish_actions(self) -> None:
+        visible = self.current_step == 2 and self._can_publish
+        self.publish_check_summary.setVisible(visible)
+        self.publish_jump_button.setVisible(visible)
+
     def set_navigation_button_geometry(self) -> None:
         """以相同内边距和边框统一导航按钮；字号增大时等比例扩容以免裁切。"""
         colors = palette(active_theme())
@@ -472,7 +505,8 @@ class WorkspacePage(QWidget):
         layout = _CenteredFlowLayout(self.step_one, h_spacing=10, v_spacing=6)
         self._publish_mode_layout = layout
         layout.setContentsMargins(28, 6, 28, 6)
-        layout.addWidget(_label("发布方式", "Muted"))
+        self.mode_label = _label("发布方式", "Muted")
+        layout.addWidget(self.mode_label)
         self.mode_group = QButtonGroup(self)
         self.mode_group.setExclusive(True)
         self.mode_dual_button = QPushButton("双投（B 站 + TUF）")
@@ -633,6 +667,7 @@ class WorkspacePage(QWidget):
         self.level_info.hide()
         search_card.body.addWidget(self.level_info)
 
+        self.search_card = search_card
         layout.addWidget(search_card)
 
         judge_card = Card("判定数据", "照游戏结算页原样填写，精准度会按 TUF 权重实时计算。")
@@ -717,6 +752,7 @@ class WorkspacePage(QWidget):
         snippet_card.body.addLayout(hint_row)
         manage_hint = _label("在「设置 → 投稿与文案」中编辑或删除词条。", "Faint")
         manage_hint.setWordWrap(True)
+        self.manage_hint = manage_hint
         snippet_card.body.addWidget(manage_hint)
         self.snippet_card = snippet_card
         self.refresh_snippets()
@@ -1055,7 +1091,8 @@ class WorkspacePage(QWidget):
             grid.setColumnStretch(0, 1 if narrow else 13)
             grid.setColumnStretch(1, 0 if narrow else 7)
             for index, card in enumerate(cards):
-                grid.addWidget(card, *divmod(index, 1 if narrow else 2))
+                span = 2 if not narrow and not self._can_publish and card is self.copy_preview.details else 1
+                grid.addWidget(card, *divmod(index, 1 if narrow else 2), 1, span)
         if self.current_step == 2:
             hero = self.copy_preview
             # 极矮的工作区仍要能滚动到每个字段。
@@ -1094,8 +1131,7 @@ class WorkspacePage(QWidget):
         self.step_bar.set_current(self.current_step)
         is_publish = self.current_step == 2
         self.next_button.setText("独立预览" if is_publish else "下一步")
-        self.publish_check_summary.setVisible(is_publish)
-        self.publish_jump_button.setVisible(is_publish)
+        self._update_publish_actions()
         self._refresh_studio()
         self.set_navigation_button_geometry()
         self.back_button.setEnabled(self.current_step > 0)
@@ -1124,10 +1160,13 @@ class WorkspacePage(QWidget):
 
     def go_step(self, index: int) -> None:
         index = max(0, min(index, WORKSPACE_STEPS - 1))
-        if index > 0 and not self.draft.video_path:
+        if self._can_publish and index > 0 and not self.draft.video_path:
             self._show_missing("先选择通关视频，再继续填写谱面与成绩。", self.drop_zone, 0)
             return
-        if index == 2 and not self._level and self._publish_mode() != "bili_only":
+        if self._can_publish and index == 2 and not self._level and self._publish_mode() != "bili_only":
+            if not self._online:
+                self._show_missing("请启用在线谱面查询，或选择仅 B 站。", self.mode_bili_button, 1)
+                return
             self._show_missing("双投需要先绑定 TUF 谱面；也可以在顶部选择仅 B 站。", self.search_input, 1)
             return
         self._show_step(index)
@@ -1157,6 +1196,8 @@ class WorkspacePage(QWidget):
         return True
 
     def open_publish_step(self, focus: bool = True) -> None:
+        if not self._can_publish:
+            return
         self.open_stage("publish", focus=False)
         if focus:
             QTimer.singleShot(0, self, self._focus_publish_panel)
@@ -1172,7 +1213,7 @@ class WorkspacePage(QWidget):
             "5": "review", "检查": "review", "检查与发布": "review", "发布检查": "review", "check": "review", "review": "review", "publish": "review", "发布": "review",
         }
         target = aliases.get(text)
-        if target is None:
+        if target is None or (not self._can_publish and target in ("mode", "review")):
             return False
         stage = "video" if target in ("mode", "video") else "performance" if target == "performance" else "publish"
         self.open_stage(stage, focus=False)
@@ -1190,6 +1231,8 @@ class WorkspacePage(QWidget):
         return True
 
     def _focus_publish_panel(self) -> None:
+        if not self._can_publish:
+            return
         self.stack_scroll.ensureWidgetVisible(self.publish_panel.action_card, 0, 12)
         self.publish_panel.upload_button.setFocus(Qt.FocusReason.OtherFocusReason)
 
@@ -1244,6 +1287,8 @@ class WorkspacePage(QWidget):
         SearchSyntaxDialog(self).exec()
 
     def _emit_lookup(self) -> None:
+        if not self._online:
+            return
         query = self.search_input.text().strip()
         if not query:
             return
@@ -1262,6 +1307,8 @@ class WorkspacePage(QWidget):
     def show_lookup_results(self, levels: list[LevelInfo]) -> None:
         if self._search_button:
             self._search_button.setEnabled(True)
+        if not self._online:
+            return
         if not levels:
             self.set_lookup_error("没有找到匹配的谱面，换个关键词或直接填 TUF 编号")
             return
@@ -1358,7 +1405,7 @@ class WorkspacePage(QWidget):
     def _auto_fill_copy(self, notify: bool = True) -> None:
         if not self._level:
             if notify:
-                if self._publish_mode() == "bili_only":
+                if not self._online or self._publish_mode() == "bili_only":
                     self._show_missing("没有绑定 TUF 谱面，请手动填写标题、简介和标签。", self.title_input, 2)
                 else:
                     self._show_missing("需要先绑定 TUF 谱面，才能生成文案。", self.search_input, 1)
@@ -1414,7 +1461,7 @@ class WorkspacePage(QWidget):
 
     def _refresh_check(self) -> None:
         self._refresh_preview()
-        if not hasattr(self, "issue_list"):
+        if not self._can_publish or not hasattr(self, "issue_list"):
             return
         snapshot = self._snapshot()
         issues = check_draft(
@@ -1461,6 +1508,8 @@ class WorkspacePage(QWidget):
 
     def _handle_preflight_fix(self, target: str) -> bool:
         """定位检查项对应的编辑区域；登录项只触发现有检查动作。"""
+        if not self._can_publish or (target == "level" and not self._online):
+            return False
         if target == "video":
             self.open_stage("video")
             widget = self.drop_zone
@@ -1609,7 +1658,7 @@ class WorkspacePage(QWidget):
             row.setCursor(Qt.CursorShape.PointingHandCursor)
             row.clicked.connect(lambda _=False, item=dict(record): self.recentRequested.emit(item))
             self.recent_box.addWidget(row)
-        self.recent_card.show()
+        self.recent_card.setVisible(self._can_publish)
 
 
 class CopyPreview(QWidget):
@@ -1661,7 +1710,7 @@ class CopyPreview(QWidget):
         self._adapt_preview_layout()
 
     def _adapt_preview_layout(self) -> None:
-        narrow = self.width() < max(900, 8 * text_scale())
+        narrow = self.tuf_card.isHidden() or self.width() < max(900, 8 * text_scale())
         if getattr(self, "_preview_narrow", None) == narrow:
             return
         self._preview_narrow = narrow
@@ -1890,6 +1939,14 @@ class PreviewPage(QWidget):
         button_row.addWidget(edit)
         button_row.addWidget(self.publish_button)
         outer.addLayout(button_row)
+
+    def set_modules(self, enabled) -> None:
+        publish = "create" in enabled and "publish" in enabled
+        self.publish_button.setVisible(publish)
+        self.publish_button.setEnabled(publish)
+        self.issue_list.setVisible(publish)
+        self.copy_preview.tuf_card.setVisible(publish)
+        self.copy_preview._adapt_preview_layout()
 
     def refresh_theme(self) -> None:
         self.copy_preview.refresh_theme()
@@ -2333,6 +2390,7 @@ class CopySnippetDialog(QDialog):
 
 
 class SettingsPage(QWidget):
+    modulesRequested = Signal()
     saved = Signal(dict)
     theme_changed = Signal(str)
     appearance_changed = Signal(dict)
@@ -2466,6 +2524,10 @@ class SettingsPage(QWidget):
         form.addRow(_label("谱面目录", "Muted"), level_dir_row)
         self.level_filename_input = QLineEdit()
         self.level_filename_input.setPlaceholderText("{song} - {charter} ({tuf_id}).ard")
+        self._game_title = game_form_card.findChild(QLabel, "CardTitle")
+        self._game_hint = game_form_card.findChild(QLabel, "CardHint")
+        self._copy_title = publishing_form_card.findChild(QLabel, "CardTitle")
+        self._download_form = form
         form.addRow(_label("谱面命名模板", "Muted"), self.level_filename_input)
         self.organize_levels = QCheckBox("下载时按难度分类存放\n（P / P14 / 曲名）")
         form.addRow("", self.organize_levels)
@@ -2508,6 +2570,7 @@ class SettingsPage(QWidget):
             "Faint",
         )
         snippet_hint.setWordWrap(True)
+        self.snippet_hint = snippet_hint
         template_card.body.addWidget(snippet_hint)
         self.snippet_table = QTableWidget(0, 2)
         self.snippet_table.setObjectName("SnippetTable")
@@ -2893,6 +2956,9 @@ class SettingsPage(QWidget):
             self._settings_buttons[key] = button
             button.clicked.connect(lambda _=False, tab=key: self.show_tab(tab))
             navigation.addWidget(button)
+        self.modules_button = QPushButton("功能与个性化")
+        self.modules_button.clicked.connect(self.modulesRequested)
+        navigation.addWidget(self.modules_button)
         root.insertWidget(0, self.settings_navigation)
         for layout in self.findChildren(QFormLayout):
             layout.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
@@ -3042,10 +3108,33 @@ class SettingsPage(QWidget):
         """当前表单是否和上次 load() / save() 时不同。"""
         return self.collect() != self._baseline
 
+    def set_modules(self, enabled) -> None:
+        create = "create" in enabled
+        publish = create and "publish" in enabled
+        for key, available in (("publishing", create), ("obs", create),
+                               ("accounts", publish), ("game", bool({"local", "online"} & set(enabled)))):
+            self._settings_buttons[key].setVisible(available)
+            self._settings_buttons[key].setEnabled(available)
+            for card in self._settings_groups[key]:
+                card.setEnabled(available)
+        self._settings_buttons["publishing"].setText("投稿与文案" if publish else "创作文案")
+        self._copy_title.setText("投稿默认值" if publish else "创作默认值")
+        stage = "文案与发布" if publish else "文案与预览"
+        self.snippet_hint.setText(
+            f"这些词会显示在「工作台 → {stage}」的卡片区；"
+            "点击卡片插入标题或简介的光标处。修改后点击底部「保存设置」。"
+        )
+        self._game_title.setText("谱面下载" if "online" in enabled else "本地谱面")
+        self._game_hint.setVisible("online" in enabled)
+        for field in (self.level_filename_input, self.organize_levels):
+            self._download_form.setRowVisible(field, "online" in enabled)
+        if not self._settings_buttons[self.current_tab].isEnabled():
+            self.show_tab("appearance")
+
     def show_tab(self, tab: str) -> bool:
         aliases = {"general": "appearance", "copy": "publishing", "templates": "publishing", "browser": "accounts", "tools": "game", "update": "about", "updates": "about"}
         tab = aliases.get(tab, tab)
-        if tab not in self._settings_groups:
+        if tab not in self._settings_groups or not self._settings_buttons[tab].isEnabled():
             return False
         self.current_tab = tab
         for key, cards in self._settings_groups.items():
@@ -3326,8 +3415,16 @@ class SettingsPage(QWidget):
             if error:
                 self.template_status.setText(f"{label}未保存：{error}")
                 self.template_status.show()
-                self.show_tab("publishing")
-                control.setFocus()
+                if self.show_tab("publishing"):
+                    control.setFocus()
+                else:
+                    self.show_tab("appearance")
+                    self.appearance_status.setText(
+                        f"{label}未保存：{error}。请在「功能与个性化」启用视频创作后修改。"
+                    )
+                    set_tone(self.appearance_status, "bad")
+                    self.modules_button.setFocus()
+                    self._scroll_area.ensureWidgetVisible(self.appearance_status, 0, 12)
                 return False
         self.template_status.clear()
         self.template_status.hide()
@@ -3525,14 +3622,16 @@ class SettingsPage(QWidget):
         )
 
     def focus_obs_section(self) -> None:
-        self.show_tab("obs")
+        if not self.show_tab("obs"):
+            return
         self._scroll_area.ensureWidgetVisible(self.obs_card, 0, 12)
         self.obs_password_input.setFocus()
 
     def focus_login_section(self) -> None:
         """把「工具与账号」卡片滚到可见，并聚焦浏览器登录按钮。"""
 
-        self.show_tab("accounts")
+        if not self.show_tab("accounts"):
+            return
         self._scroll_area.ensureWidgetVisible(self.tool_card, 0, 12)
         self.login_button.setFocus()
 

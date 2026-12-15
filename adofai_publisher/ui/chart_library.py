@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
     QDialog,
+    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -36,6 +37,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QListView,
     QMenu,
+    QMessageBox,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -70,6 +72,7 @@ from ..models import LevelInfo
 from ..difficulty_icons import difficulty_pixmap
 from ..level_library import entry_variant, is_tuf_bound, variant_container
 from ..level_paths import CATEGORY_LABELS, category_color, entry_band, entry_category
+from ..modules import MODULES
 from ..submission_status import is_tuf_submitted
 from ..thumbnails import ThumbnailLoader, shared_thumbnail_loader
 from ..tuf_review import review_text
@@ -322,6 +325,7 @@ class ChartCardDelegate(QStyledItemDelegate):
         self._theme = active_theme()
         self._compact = False
         self.actions_visible = True
+        self.download_visible = True
         self.downloading_ids: set[int] = set()
         self.thumbnail_loader: ThumbnailLoader | None = None
         self._scaled_thumbnails: dict[tuple[int, int], QPixmap] = {}
@@ -380,6 +384,8 @@ class ChartCardDelegate(QStyledItemDelegate):
         card = self._card_rect(rect)
         btn_h = 26
         download = QRect(card.right() - 86, card.bottom() - btn_h - 9, 76, btn_h)
+        if not self.download_visible:
+            return QRect(), download
         detail = QRect(download.left() - 62, download.top(), 54, btn_h)
         return download, detail
 
@@ -622,20 +628,21 @@ class ChartCardDelegate(QStyledItemDelegate):
                 )
 
         if self.actions_visible:
-            can_download = bool(level.tuf_id)
-            download_text = "下载中…" if level.tuf_id in self.downloading_ids else (
-                "已下载" if item.downloaded else ("重新下载" if item.source == "local" else "下载")
-            )
-            if not can_download:
-                download_text = "无编号"
-            self._draw_button(
-                painter,
-                download_rect,
-                download_text,
-                c,
-                primary=can_download and not item.downloaded,
-                enabled=can_download,
-            )
+            if self.download_visible:
+                can_download = bool(level.tuf_id)
+                download_text = "下载中…" if level.tuf_id in self.downloading_ids else (
+                    "已下载" if item.downloaded else ("重新下载" if item.source == "local" else "下载")
+                )
+                if not can_download:
+                    download_text = "无编号"
+                self._draw_button(
+                    painter,
+                    download_rect,
+                    download_text,
+                    c,
+                    primary=can_download and not item.downloaded,
+                    enabled=can_download,
+                )
             self._draw_button(painter, detail_rect, "详情", c, primary=False, enabled=True)
         painter.restore()
 
@@ -1384,6 +1391,14 @@ class ChartDetailDialog(QDialog):
         thumbnail_loader: ThumbnailLoader | None = None,
     ) -> None:
         super().__init__(parent)
+        # 主窗口创建详情时也沿用谱面库开关，首次取曲绘前就要生效。
+        library = getattr(parent, "library", parent)
+        self._library = library if isinstance(library, ChartLibraryPage) else None
+        modules = self._library.enabled_modules if self._library else frozenset(MODULES)
+        self._detail_modules = modules
+        self._module_widgets: list[tuple[QWidget, frozenset[str]]] = []
+        online = "online" in modules
+        publish = {"create", "publish"} <= modules
         self.item = item
         self.level = item.level
         self._meta = meta or {}
@@ -1446,7 +1461,10 @@ class ChartDetailDialog(QDialog):
         header.addLayout(title_box, 1)
         layout.addLayout(header)
         self._apply_header()
-        self._apply_cover()
+        # 主窗口可在构造后、显示前设置模块。实际加载器等到首次显示再请求。
+        self._cover_pending = thumbnail_loader is None
+        if not self._cover_pending:
+            self._apply_cover()
 
         self._note_label = QLabel("")
         self._note_label.setObjectName("Faint")
@@ -1501,7 +1519,8 @@ class ChartDetailDialog(QDialog):
         self._variant_index = layout.count()
         self._build_variant_section(layout)
 
-        self._build_bind_section(layout)
+        if online:
+            self._build_bind_section(layout)
         self._build_collection_section(layout)
 
         tags = self.level.tags
@@ -1533,7 +1552,7 @@ class ChartDetailDialog(QDialog):
             layout.addLayout(tag_grid)
 
         links = DialogActionLayout()
-        if self.level.tuf_id:
+        if online and self.level.tuf_id:
             self._link_button(links, "打开 TUF 页面", f"https://tuforums.com/levels/{self.level.tuf_id}")
             analyze_button = QPushButton("分析在线谱面")
             analyze_button.setObjectName("GhostButton")
@@ -1544,22 +1563,27 @@ class ChartDetailDialog(QDialog):
                 lambda: self.analyzeOnlineRequested.emit(int(self.level.tuf_id or 0))
             )
             links.addWidget(analyze_button)
+            self._requires(analyze_button, "online")
         if self.level.video_link:
             self._link_button(links, "打开视频", self.level.video_link)
         if self.level.workshop_link:
             self._link_button(links, "打开工坊", self.level.workshop_link)
         if item.local_path:
-            self._link_button(links, "打开文件位置", str(Path(item.local_path).parent))
+            self._link_button(links, "打开文件位置", str(Path(item.local_path).parent), module="local")
             profile_button = QPushButton("解析 ARD 详档")
             profile_button.setObjectName("GhostButton")
             profile_button.clicked.connect(lambda: self.profileRequested.emit(item.local_path))
             links.addWidget(profile_button)
+            self._requires(profile_button, "local")
         layout.addLayout(links)
 
         history_header = QHBoxLayout()
-        history_header.addWidget(QLabel("投稿历史"))
+        if publish:
+            history_title = QLabel("投稿历史")
+            history_header.addWidget(history_title)
+            self._requires(history_title, "create", "publish")
         history_header.addStretch(1)
-        if self._records:
+        if publish and self._records:
             self.history_load_button = QPushButton("载入最近投稿")
             self.history_load_button.setObjectName("GhostButton")
             self.history_load_button.setToolTip("把最近一次投稿的判定、文案和 BV 号载入工作台")
@@ -1567,9 +1591,10 @@ class ChartDetailDialog(QDialog):
                 lambda: self.recordLoadRequested.emit(dict(self._records[0]))
             )
             history_header.addWidget(self.history_load_button)
+            self._requires(self.history_load_button, "create", "publish")
         layout.addLayout(history_header)
 
-        if self._records:
+        if publish and self._records:
             table = QTableWidget(0, 6)
             table.setHorizontalHeaderLabels(
                 ["时间", "标题", "BV 号", "准度", "状态", "审核"]
@@ -1608,11 +1633,13 @@ class ChartDetailDialog(QDialog):
             table.setMinimumHeight(150)
             self.history_table = table
             layout.addWidget(table)
-        else:
+            self._requires(table, "create", "publish")
+        elif publish:
             empty = QLabel("还没有投稿记录。完成 B 站上传并提交 TUF 后，这里会出现记录。")
             empty.setObjectName("Faint")
             empty.setWordWrap(True)
             layout.addWidget(empty)
+            self._requires(empty, "create", "publish")
 
         actions = DialogActionLayout()
         if item.source == "local" and item.entry and item.entry.get("key"):
@@ -1620,7 +1647,8 @@ class ChartDetailDialog(QDialog):
             remove.setObjectName("DangerButton")
             remove.clicked.connect(lambda: self._emit_entry_key(self.removeRequested))
             actions.addWidget(remove)
-        if item.source == "local" and item.entry and (
+            self._requires(remove, "local")
+        if "local" in modules and item.source == "local" and item.entry and (
             item.entry.get("folder") or item.entry.get("path")
         ):
             self.game_open_button = QPushButton("在游戏中打开")
@@ -1632,24 +1660,29 @@ class ChartDetailDialog(QDialog):
                 lambda: self.gameOpenRequested.emit(self.item)
             )
             actions.addWidget(self.game_open_button)
+            self._requires(self.game_open_button, "local")
             game_hint = QLabel(
                 "需要 ADOFAI GO Bridge；可在「05 模组」页一键安装，首次安装后重启一次游戏"
             )
             game_hint.setObjectName("Faint")
             game_hint.setWordWrap(True)
-            layout.addWidget(game_hint)
-        if self.level.song or self.level.tuf_id:
+            if "mods" in modules:
+                layout.addWidget(game_hint)
+                self._requires(game_hint, "local", "mods")
+        if publish and (self.level.song or self.level.tuf_id):
             self.publish_button = QPushButton("用这张谱面去投稿")
             self.publish_button.setObjectName("PrimaryButton")
             self.publish_button.clicked.connect(
                 lambda: self.publishRequested.emit(self.level)
             )
             actions.addWidget(self.publish_button)
-        if self.level.tuf_id:
+            self._requires(self.publish_button, "create", "publish")
+        if online and self.level.tuf_id:
             download = QPushButton("重新下载" if item.source == "local" else "下载到本地库")
             download.setObjectName("PrimaryButton")
             download.clicked.connect(lambda: self.downloadRequested.emit(self.level))
             actions.addWidget(download)
+            self._requires(download, "online")
         close = QPushButton("关闭")
         close.setObjectName("GhostButton")
         close.clicked.connect(self.reject)
@@ -1658,7 +1691,33 @@ class ChartDetailDialog(QDialog):
         outer.addLayout(actions)
         self._dialog_layout = DialogLayoutController(self, header, history_header)
         theme_bus().changed.connect(self._reflow_detail)
+        self.set_modules(modules)
         self._reflow_detail()
+
+    def _requires(self, widget: QWidget, *modules: str) -> None:
+        self._module_widgets.append((widget, frozenset(modules)))
+
+    def set_modules(self, enabled: Iterable[str]) -> None:
+        previous = self._detail_modules
+        self._detail_modules = frozenset(enabled)
+        for widget, required in self._module_widgets:
+            available = required <= self._detail_modules
+            widget.setVisible(available)
+            widget.setEnabled(available)
+        if self._variant_frame is not None:
+            self._variant_frame.setVisible("local" in self._detail_modules)
+            self._variant_frame.setEnabled("local" in self._detail_modules)
+        if hasattr(self, "_tuf_frame") and not self.level.tuf_id:
+            self._tuf_frame.hide()
+        self._apply_meta_hint()
+        if ("online" in previous) != ("online" in self._detail_modules):
+            self._apply_cover()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._cover_pending:
+            self._cover_pending = False
+            self._apply_cover()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -1742,6 +1801,14 @@ class ChartDetailDialog(QDialog):
 
     def _apply_cover(self) -> None:
         """按当前条目请求并贴曲绘；无编号、加载中或无图都保持固定占位框。"""
+        if self._cover_pending:
+            return
+        if "online" not in self._detail_modules or (
+            self._library and "online" not in self._library.enabled_modules
+        ):
+            self._cover_view.set_placeholder("无曲绘")
+            self._cover_view.setToolTip("")
+            return
         tuf_id = self._cover_tuf_id()
         if tuf_id is None:
             self._cover_view.set_placeholder("无曲绘")
@@ -1805,7 +1872,7 @@ class ChartDetailDialog(QDialog):
             else:
                 parts.append(f"谱面里没写{label}")
         text = "提示：" + "；".join(parts) + "。不影响解析。"
-        if self.level.tuf_id and not is_tuf_bound(entry):
+        if self.level.tuf_id and not is_tuf_bound(entry) and {"local", "online"} <= self._detail_modules:
             text += "可点下方「从 TUF 补齐信息」。"
         self._meta_hint.setText(text)
         self._meta_hint.show()
@@ -1929,6 +1996,8 @@ class ChartDetailDialog(QDialog):
         if self._variant_frame is not None:
             self._variant_layout.removeWidget(self._variant_frame)
             self._variant_layout.insertWidget(self._variant_index, self._variant_frame)
+            self._variant_frame.setVisible("local" in self._detail_modules)
+            self._variant_frame.setEnabled("local" in self._detail_modules)
 
     def _build_variant_section(self, layout: QVBoxLayout) -> None:
         key = str((self.item.entry or {}).get("key") or "")
@@ -2044,6 +2113,8 @@ class ChartDetailDialog(QDialog):
                 button.setEnabled(not is_current)
 
     def _open_history_row(self, item: QTableWidgetItem) -> None:
+        if not {"create", "publish"} <= self._detail_modules:
+            return
         first = self.history_table.item(item.row(), 0)
         url = str(first.data(Qt.ItemDataRole.UserRole) or "") if first else ""
         if url:
@@ -2063,6 +2134,7 @@ class ChartDetailDialog(QDialog):
             box.setContentsMargins(12, 10, 12, 10)
             box.setSpacing(6)
             self._tuf_frame = frame
+            self._requires(frame, "local", "online")
             self._tuf_bind_label = QLabel("")
             self._tuf_bind_label.setObjectName("Muted")
             self._tuf_bind_label.setWordWrap(True)
@@ -2094,6 +2166,7 @@ class ChartDetailDialog(QDialog):
         box = QVBoxLayout(frame)
         box.setContentsMargins(12, 10, 12, 10)
         box.setSpacing(8)
+        self._requires(frame, "local", "online")
         title = QLabel("绑定 TUF 编号")
         title.setStyleSheet("font-weight: 600;")
         box.addWidget(title)
@@ -2138,7 +2211,7 @@ class ChartDetailDialog(QDialog):
         if not tuf_id:
             self._tuf_frame.hide()
             return
-        self._tuf_frame.show()
+        self._tuf_frame.setVisible({"local", "online"} <= self._detail_modules)
         if is_tuf_bound(self.item.entry):
             self._tuf_bind_label.setText(f"已绑定 TUF #{tuf_id}")
             self._tuf_fill_button.hide()
@@ -2167,6 +2240,7 @@ class ChartDetailDialog(QDialog):
         box = QVBoxLayout(frame)
         box.setContentsMargins(12, 10, 12, 10)
         box.setSpacing(8)
+        self._requires(frame, "local")
         title = QLabel("合集归类")
         title.setStyleSheet("font-weight: 600;")
         box.addWidget(title)
@@ -2230,6 +2304,8 @@ class ChartDetailDialog(QDialog):
         self.collection_combo.setCurrentIndex(max(0, index))
 
     def _request_bind_search(self) -> None:
+        if not {"local", "online"} <= self._detail_modules:
+            return
         query = self.bind_input.text().strip()
         if not query:
             self.bind_status.setText("请输入 TUF 编号或关键词")
@@ -2279,6 +2355,8 @@ class ChartDetailDialog(QDialog):
         return level if isinstance(level, LevelInfo) else None
 
     def _emit_bind(self) -> None:
+        if not {"local", "online"} <= self._detail_modules:
+            return
         level = self._selected_bind_level()
         if level is None:
             self.bind_status.setText("请先选择一个搜索结果")
@@ -2287,11 +2365,14 @@ class ChartDetailDialog(QDialog):
         self.bind_status.setText("正在绑定…")
         self.bindRequested.emit(level)
 
-    def _link_button(self, layout: QHBoxLayout, text: str, url: str) -> None:
+    def _link_button(
+        self, layout: DialogActionLayout, text: str, url: str, *, module: str = "online"
+    ) -> None:
         button = QPushButton(text)
         button.setObjectName("GhostButton")
         button.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(url)))
         layout.addWidget(button)
+        self._requires(button, module)
 
 
 class SubmissionQueueDialog(QDialog):
@@ -2444,6 +2525,9 @@ class ChartLibraryPage(QWidget):
         super().__init__(parent)
         self._theme = active_theme()
         self._meta: dict[str, Any] = {}
+        self.enabled_modules = frozenset(MODULES)
+        self._has_download_tasks = False
+        self._has_unfinished_tasks = False
         self._request_id = 0
         self._loading = False
         self._has_more = False
@@ -2498,6 +2582,11 @@ class ChartLibraryPage(QWidget):
         switch_row.addWidget(self.online_button)
         switch_row.addWidget(self.local_button)
         switch_row.addStretch(1)
+        self.download_dir_button = QPushButton("设置下载目录")
+        self.download_dir_button.setObjectName("GhostButton")
+        self.download_dir_button.clicked.connect(self._choose_download_dir)
+        self.download_dir_button.hide()
+        switch_row.addWidget(self.download_dir_button)
         self.download_tasks_button = QPushButton("下载任务中心")
         self.download_tasks_button.setObjectName("DownloadQueueButton")
         self.download_tasks_button.clicked.connect(
@@ -2539,8 +2628,8 @@ class ChartLibraryPage(QWidget):
         self.local_delegate = ChartCardDelegate(self)
         self.online_delegate.downloadClicked.connect(self._on_download)
         self.local_delegate.downloadClicked.connect(self._on_download)
-        self.online_delegate.detailClicked.connect(self.detailRequested.emit)
-        self.local_delegate.detailClicked.connect(self.detailRequested.emit)
+        self.online_delegate.detailClicked.connect(self._emit_detail)
+        self.local_delegate.detailClicked.connect(self._emit_detail)
         self.online_list.setItemDelegate(self.online_delegate)
         self.local_list.setItemDelegate(self.local_delegate)
         # 曲绘接口保留给后续美化：加载器与「加载完成只重绘对应行」的接线都还在，
@@ -2749,6 +2838,8 @@ class ChartLibraryPage(QWidget):
             else:
                 action = self.local_tools_menu.addAction(text)
                 action.triggered.connect(signal.emit)
+                if signal == self.batchBindRequested:
+                    self._batch_bind_action = action
         self.local_tools_button.setMenu(self.local_tools_menu)
         toolbar.addWidget(self.local_tools_button)
         self.local_delete_button = QPushButton("删除选中")
@@ -2873,7 +2964,9 @@ class ChartLibraryPage(QWidget):
         for text, button in (("随机抽谱", self.local_random_button),
                              ("待投稿队列", self.queue_button),
                              ("重置筛选", self.local_reset_button)):
-            self.local_tools_menu.addAction(text, button.click)
+            action = self.local_tools_menu.addAction(text, button.click)
+            if button is self.queue_button:
+                self._queue_action = action
 
         self.local_status = QLabel("下载或导入的谱面会出现在这里，Enter 或双击查看详情；Ctrl / Shift 多选")
         self.local_status.setObjectName("Faint")
@@ -2925,6 +3018,10 @@ class ChartLibraryPage(QWidget):
         download.triggered.connect(lambda: self._on_download(
             view.currentIndex().data(ChartListModel.ItemRole)))
         view.addActions([detail, download])
+        if model is self.online_model:
+            self._online_download_action = download
+        else:
+            self._local_download_action = download
         view.setContextMenuPolicy(Qt.ContextMenuPolicy.ActionsContextMenu)
         def update_actions(*_: Any) -> None:
             item = view.currentIndex().data(ChartListModel.ItemRole)
@@ -2948,7 +3045,7 @@ class ChartLibraryPage(QWidget):
             button.setEnabled(action.isEnabled())
             button.clicked.connect(action.trigger)
             action.changed.connect(lambda a=action, b=button: (
-                b.setEnabled(a.isEnabled()), b.setText(a.text())))
+                b.setEnabled(a.isEnabled()), b.setText(a.text()), b.setVisible(a.isVisible())))
             row.addWidget(button)
         row.addStretch(1)
         return row
@@ -3012,14 +3109,18 @@ class ChartLibraryPage(QWidget):
             layout.setColumnStretch(column, 0)
             layout.setColumnMinimumWidth(column, 0)
 
-        for control in self._local_tool_actions:
+        actions = [
+            control for control in self._local_tool_actions
+            if control is not self.queue_button or self._queue_action.isVisible()
+        ]
+        for control in actions:
             control.ensurePolished()
             width = max(
                 control.sizeHint().width(),
                 control.minimumSizeHint().width(),
             )
             control.setFixedWidth(width)
-        action_widths = [control.width() for control in self._local_tool_actions]
+        action_widths = [control.width() for control in actions]
 
         margins = layout.contentsMargins()
         # 父布局可能要到下一次 activate 才更新子项宽度；按页面实际宽度估算，
@@ -3036,7 +3137,7 @@ class ChartLibraryPage(QWidget):
         if inline_width <= available:
             layout.addWidget(self.local_difficulty_slider, 0, 0)
             layout.setColumnStretch(0, 1)
-            for column, control in enumerate(self._local_tool_actions, start=1):
+            for column, control in enumerate(actions, start=1):
                 layout.addWidget(
                     control,
                     0,
@@ -3064,7 +3165,7 @@ class ChartLibraryPage(QWidget):
             self.local_difficulty_slider, 0, 0, 1, columns
         )
         layout.setColumnStretch(columns - 1, 1)
-        for index, control in enumerate(self._local_tool_actions):
+        for index, control in enumerate(actions):
             layout.addWidget(
                 control,
                 1 + index // columns,
@@ -3084,22 +3185,84 @@ class ChartLibraryPage(QWidget):
             if item is not None and item.level.tuf_id == tuf_id:
                 self.online_list.update(model.index(row, 0))
 
+    def set_modules(self, enabled: Iterable[str]) -> None:
+        """只切换可用入口，保留已有列表、筛选和下载状态。"""
+        self.enabled_modules = frozenset(enabled)
+        local = "local" in self.enabled_modules
+        online = "online" in self.enabled_modules
+        queue = local and {"create", "publish"} <= self.enabled_modules
+        if not online:
+            self._search_timer.stop()
+            if self._loading:
+                self._request_id += 1
+                self._loading = False
+                self.search_button.setEnabled(True)
+                self.online_status.clear()
+                self.total_label.clear()
+                self.more_button.setVisible(self._has_more)
+        self.stack.setVisible(local or online)
+        for index, (button, active) in enumerate(((self.online_button, online), (self.local_button, local))):
+            button.setVisible(active)
+            button.setEnabled(active)
+            self.stack.widget(index).setEnabled(active)
+        self._switch_view(self.stack.currentIndex())
+        self.queue_button.setVisible(queue)
+        self.queue_button.setEnabled(queue)
+        self._queue_action.setVisible(queue)
+        self._batch_bind_action.setVisible(local and online)
+        self._local_download_action.setVisible(local and online)
+        self._online_download_action.setVisible(online)
+        self.local_delegate.download_visible = online
+        self.online_delegate.set_thumbnail_loader(self.thumbnail_loader if online else None)
+        self.download_dir_button.setVisible(online and not local)
+        self.download_tasks_button.setVisible(online and self._has_download_tasks)
+        self.download_tasks_button.setEnabled(online)
+        self.download_panel.setVisible(online and self._has_unfinished_tasks)
+        self._reflow_controls()
+
+    def _choose_download_dir(self) -> None:
+        if "online" not in self.enabled_modules:
+            return
+        settings = getattr(self.window(), "settings", None)
+        if settings is None:
+            return
+        previous = settings.get("level_dir")
+        selected = QFileDialog.getExistingDirectory(self, "选择谱面下载目录", previous or "")
+        if not selected or selected == previous:
+            return
+        settings.set("level_dir", selected)
+        try:
+            settings.save()
+        except OSError:
+            settings.set("level_dir", previous)
+            QMessageBox.warning(self, "无法保存下载目录", "请检查设置文件的写入权限和磁盘空间。")
+
     def _switch_view(self, index: int) -> None:
+        if "online" not in self.enabled_modules:
+            index = 1 if "local" in self.enabled_modules else -1
+        elif "local" not in self.enabled_modules:
+            index = 0
         self.online_button.setChecked(index == 0)
         self.local_button.setChecked(index == 1)
-        self.stack.setCurrentIndex(index)
+        if index >= 0:
+            self.stack.setCurrentIndex(index)
 
     def show_tab(self, name: str) -> None:
         self._switch_view(1 if name == "local" else 0)
 
     def _emit_detail(self, item: Any) -> None:
         if isinstance(item, ChartItem):
-            self.detailRequested.emit(item)
+            module = "local" if item.source == "local" else "online"
+            if module in self.enabled_modules:
+                self.detailRequested.emit(item)
 
     def _on_download(self, item: Any) -> None:
-        if not isinstance(item, ChartItem) or not item.level.tuf_id:
-            if isinstance(item, ChartItem):
-                self.detailRequested.emit(item)
+        if "online" not in self.enabled_modules or not isinstance(item, ChartItem):
+            return
+        if item.source == "local" and "local" not in self.enabled_modules:
+            return
+        if not item.level.tuf_id:
+            self._emit_detail(item)
             return
         delegate = self.local_delegate if item.source == "local" else self.online_delegate
         if int(item.level.tuf_id) in delegate.downloading_ids:
@@ -3240,7 +3403,8 @@ class ChartLibraryPage(QWidget):
         self._emit_search()
 
     def _schedule_search(self) -> None:
-        self._search_timer.start()
+        if "online" in self.enabled_modules:
+            self._search_timer.start()
 
     def _reset_filters(self) -> None:
         self._search_timer.stop()
@@ -3274,6 +3438,8 @@ class ChartLibraryPage(QWidget):
         SearchSyntaxDialog(self).exec()
 
     def _emit_search(self) -> None:
+        if "online" not in self.enabled_modules:
+            return
         self._search_timer.stop()
         self._request_id += 1
         self._loading = True
@@ -3290,6 +3456,8 @@ class ChartLibraryPage(QWidget):
         self.searchRequested.emit(self.current_state(0))
 
     def _load_more_clicked(self) -> None:
+        if "online" not in self.enabled_modules:
+            return
         if self._loading or not self._has_more:
             return
         self._loading = True
@@ -3298,6 +3466,8 @@ class ChartLibraryPage(QWidget):
         self.loadMoreRequested.emit(self.current_state(self._next_offset))
 
     def _on_scroll(self, value: int) -> None:
+        if "online" not in self.enabled_modules:
+            return
         if not self._has_more or self._loading:
             return
         bar = self.online_list.verticalScrollBar()
@@ -3363,6 +3533,8 @@ class ChartLibraryPage(QWidget):
         self.online_status.setText("筛选数据加载失败：" + message)
 
     def set_page(self, payload: dict[str, Any], append: bool = False) -> None:
+        if "online" not in self.enabled_modules:
+            return
         request_id = payload.get("request_id")
         if request_id not in (None, 0, self._request_id):
             return
@@ -3458,7 +3630,9 @@ class ChartLibraryPage(QWidget):
         self.online_list.viewport().update()
         self.local_list.viewport().update()
 
-        self.download_tasks_button.setVisible(bool(items))
+        self._has_download_tasks = bool(items)
+        self._has_unfinished_tasks = bool(unfinished)
+        self.download_tasks_button.setVisible("online" in self.enabled_modules and bool(items))
         if items:
             self.download_tasks_button.setText(
                 f"下载任务 {len(unfinished)}" if unfinished else "下载任务 · 记录"
@@ -3480,7 +3654,7 @@ class ChartLibraryPage(QWidget):
             self._download_song = ""
             return
 
-        self.download_panel.show()
+        self.download_panel.setVisible("online" in self.enabled_modules)
         if active:
             current = active[-1]
             self._download_song = current.title
@@ -3525,6 +3699,7 @@ class ChartLibraryPage(QWidget):
         self.local_delegate.downloading_ids.clear()
         self.online_status.setText(message)
         self.download_panel.hide()
+        self._has_unfinished_tasks = False
         self._download_song = ""
         self.online_list.viewport().update()
         self.local_list.viewport().update()
@@ -3536,6 +3711,7 @@ class ChartLibraryPage(QWidget):
         self.online_model.mark_downloaded(tuf_id, path)
         self.online_list.viewport().update()
         self.download_panel.hide()
+        self._has_unfinished_tasks = False
         self._download_song = ""
         if entry:
             self._refresh_local_item(entry)

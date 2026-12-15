@@ -59,6 +59,53 @@ def _zip_bytes(entries):
     return buffer.getvalue()
 
 
+def test_large_chart_budget_is_separate_from_mod_budget():
+    from types import SimpleNamespace
+    from adofai_publisher import archive_extract as core, local_mod, level_library
+
+    # 与 TUF 840 同量级的目录，无需为每轮回归分配 GiB 级文件。
+    sizes = [265108390] * 4 + [1240295780 - 4 * 265108390]
+    infos = [zipfile.ZipInfo(f"asset{i}.ogg") for i in range(len(sizes))]
+    for info, size in zip(infos, sizes):
+        info.file_size = info.compress_size = size
+    archive = SimpleNamespace(infolist=lambda: infos)
+    assert core.MAX_ARCHIVE_BYTES >= 1201939752
+    assert len(core._read_members(archive, None)) == len(infos)
+    assert level_library._COPY_MAX_BYTES >= sum(sizes)
+    assert level_library._COPY_SCAN_BYTES > 2 * sum(sizes)
+    assert local_mod.MAX_MOD_ARCHIVE_BYTES == 529 * 1024**2
+    assert local_mod.MAX_MOD_TOTAL_BYTES == 512 * 1024**2
+    with pytest.raises(core.ArchiveExtractionError, match="总大小"):
+        core._read_members(archive, None, total_limit=local_mod.MAX_MOD_TOTAL_BYTES)
+
+
+@pytest.mark.parametrize("declared", [0, 101])
+def test_auto_extract_checks_actual_and_declared_size(tmp_path, monkeypatch, declared):
+    from adofai_publisher import levellookup
+
+    monkeypatch.setattr(levellookup, "MAX_ARCHIVE_BYTES", 100)
+    response = _ZipResponse(b"")
+    response.headers = {"Content-Length": str(declared)}
+    response.iter_content = lambda chunk_size: iter((b"PK", b"x" * 99))
+    lookup = LevelLookup()
+    monkeypatch.setattr(lookup.session, "get", lambda *a, **kw: response)
+    level = LevelInfo(tuf_id=840, song="Large", dl_link=response.url)
+    with pytest.raises(LookupError, match="压缩包文件大小"):
+        lookup.download_level(840, tmp_path, level=level, extract=True)
+    assert not any(path.is_file() for path in tmp_path.rglob("*"))
+
+
+def test_insufficient_extraction_space_keeps_archive(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from adofai_publisher import archive_extract as core
+
+    archive = _write_zip(tmp_path / "large.zip", {"main.adofai": _payload()})
+    monkeypatch.setattr(core.shutil, "disk_usage", lambda path: SimpleNamespace(free=1))
+    with pytest.raises(core.ArchiveExtractionError, match="解压空间不足"):
+        core.extract_chart_archive(archive)
+    assert list(tmp_path.iterdir()) == [archive]
+
+
 def test_extract_flat_package_into_difficulty_folder(tmp_path):
     archive = _write_zip(
         tmp_path / "icedust.zip",

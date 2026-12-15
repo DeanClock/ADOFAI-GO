@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import ctypes
+import io
+from contextlib import contextmanager
 import errno
 import hashlib
 import logging
@@ -18,13 +20,14 @@ import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
-from .ard_parser import _decode_chart_payload, find_chart_member
+
 
 MAX_ARCHIVE_MEMBERS = 10_000
 MAX_FILE_BYTES = 256 * 1024 * 1024
-MAX_TOTAL_BYTES = 512 * 1024 * 1024
+MAX_TOTAL_BYTES = 2 * 1024**3
 MAX_COMPRESSION_RATIO = 1000
 MAX_MAIN_BYTES = 20 * 1024 * 1024
+MAX_VARIANT_BYTES = 64 * 1024**2
 MAX_CENTRAL_DIRECTORY_BYTES = 16 * 1024 * 1024
 MAX_ARCHIVE_BYTES = MAX_TOTAL_BYTES + MAX_CENTRAL_DIRECTORY_BYTES + 1024 * 1024
 MAX_PATH_CHARS = 240
@@ -137,6 +140,8 @@ def _validate_parts(name: str, directory: bool) -> tuple[str, ...]:
     if not name or name.startswith("/"):
         raise ArchiveExtractionError("压缩包包含不安全的路径")
     raw = name[:-1] if directory and name.endswith("/") else name
+    if len(raw) > 1024 or raw.count("/") >= 64:
+        raise ArchiveExtractionError("压缩包路径长度或层数超过安全限制")
     parts = tuple(raw.split("/"))
     for part in parts:
         if (
@@ -155,7 +160,8 @@ def _validate_parts(name: str, directory: bool) -> tuple[str, ...]:
     return parts
 
 
-def _read_members(archive: zipfile.ZipFile, cancel_event) -> list[_Member]:
+def _read_members(archive: zipfile.ZipFile, cancel_event, *, total_limit=None) -> list[_Member]:
+    limit = MAX_TOTAL_BYTES if total_limit is None else min(total_limit, MAX_TOTAL_BYTES)
     infos = archive.infolist()
     if len(infos) > MAX_ARCHIVE_MEMBERS:
         raise ArchiveExtractionError("压缩包文件数量超过安全限制")
@@ -192,7 +198,7 @@ def _read_members(archive: zipfile.ZipFile, cancel_event) -> list[_Member]:
             raise ArchiveExtractionError("压缩包压缩比超过安全限制")
         total_size += info.file_size
         total_compressed += info.compress_size
-        if total_size > MAX_TOTAL_BYTES:
+        if total_size > limit:
             raise ArchiveExtractionError("压缩包总大小超过安全限制")
         key = tuple(part.casefold() for part in parts)
         if key in explicit_names:
@@ -205,6 +211,8 @@ def _read_members(archive: zipfile.ZipFile, cancel_event) -> list[_Member]:
             previous = nodes.get(node_key)
             if previous is not None and previous != (node_parts, node_directory):
                 raise ArchiveExtractionError("压缩包包含文件与目录冲突")
+            if previous is None and len(nodes) >= 20_000:
+                raise ArchiveExtractionError("压缩包目录节点超过安全限制")
             nodes[node_key] = (node_parts, node_directory)
         ignored = any(part.casefold() == "__macosx" for part in parts) or parts[-1].casefold() in {
             ".ds_store", "thumbs.db",
@@ -226,7 +234,7 @@ def _digest_handle(handle, cancel_event) -> str:
         digest.update(chunk)
 
 
-def _stream_member(archive, handle, member, writer, budget, cancel_event) -> tuple[int, str]:
+def _stream_member(archive, handle, member, writer, budget, cancel_event, *, total_limit=None) -> tuple[int, str]:
     info = member.info
     if info.header_offset < 0 or info.header_offset >= archive.start_dir:
         raise ArchiveExtractionError("压缩包本地文件头位置无效")
@@ -296,12 +304,14 @@ def _stream_member(archive, handle, member, writer, budget, cancel_event) -> tup
     checksum = 0
     digest = hashlib.sha256()
 
+    limit = MAX_TOTAL_BYTES if total_limit is None else min(total_limit, MAX_TOTAL_BYTES)
+
     def consume(chunk):
         nonlocal file_size, checksum
         _check_cancelled(cancel_event)
         file_size += len(chunk)
         budget[0] += len(chunk)
-        if file_size > MAX_FILE_BYTES or budget[0] > MAX_TOTAL_BYTES:
+        if file_size > MAX_FILE_BYTES or budget[0] > limit:
             raise ArchiveExtractionError("解压内容大小超过安全限制")
         if file_size > info.file_size:
             raise ArchiveExtractionError("压缩包实际大小与声明不符")
@@ -553,6 +563,79 @@ def discard_created_extraction(result: ArchiveExtractionResult) -> bool:
     return True
 
 
+def _decode_chart_payload(payload):
+    from .ard_parser import _decode_chart_payload as decode
+    return decode(payload)
+
+
+def check_directory(handle, end_record):
+    """ZipFile 会一次性加载中央目录，先检查实际条目数和目录边界。"""
+    if not end_record:
+        raise ArchiveExtractionError("压缩包目录损坏或被截断")
+    size = end_record[zipfile._ECD_SIZE]
+    count = end_record[zipfile._ECD_ENTRIES_TOTAL]
+    if size > MAX_CENTRAL_DIRECTORY_BYTES or count > MAX_ARCHIVE_MEMBERS:
+        raise ArchiveExtractionError("压缩包目录规模超过安全限制")
+    end = end_record[zipfile._ECD_LOCATION]
+    if end_record[zipfile._ECD_SIGNATURE] == zipfile.stringEndArchive64:
+        end -= zipfile.sizeEndCentDir64 + zipfile.sizeEndCentDir64Locator
+    if end < size:
+        raise ArchiveExtractionError("压缩包目录位置无效")
+    handle.seek(end - size)
+    for _ in range(count):
+        header = handle.read(46)
+        if len(header) != 46 or header[:4] != zipfile.stringCentralDir:
+            raise ArchiveExtractionError("压缩包目录损坏")
+        name, extra, comment = struct.unpack_from("<HHH", header, 28)
+        if name > 4096 or handle.seek(name + extra + comment, 1) > end:
+            raise ArchiveExtractionError("压缩包目录条目超过安全限制")
+    if handle.tell() != end:
+        raise ArchiveExtractionError("压缩包目录数量不符")
+
+
+@contextmanager
+def open_chart_package(path):
+    """扫描和副本比对只使用经过预检的同一个文件句柄。"""
+    try:
+        with Path(path).open("rb") as handle:
+            if os.fstat(handle.fileno()).st_size > MAX_ARCHIVE_BYTES:
+                raise ArchiveExtractionError("压缩包文件大小超过安全限制")
+            check_directory(handle, zipfile._EndRecData(handle))
+            with zipfile.ZipFile(handle) as archive:
+                members = _read_members(archive, None)
+                yield archive, {m.info.filename: m for m in members}
+    except (ValueError, zlib.error, struct.error, NotImplementedError) as exc:
+        raise ArchiveExtractionError("谱面包格式异常") from exc
+
+
+def read_chart_member(archive, member, budget=None):
+    if member.info.file_size > MAX_MAIN_BYTES:
+        raise ArchiveExtractionError("谱面大小超过解析安全限制")
+    if budget is None:
+        budget = [0]
+    if budget[0] + member.info.file_size > MAX_VARIANT_BYTES:
+        raise ArchiveExtractionError("变体总量超过解析安全限制")
+    with io.BytesIO() as output:
+        _stream_member(archive, archive.fp, member, output, budget, None,
+                       total_limit=MAX_VARIANT_BYTES)
+        return output.getvalue()
+
+
+def read_chart_file(path, budget=None):
+    with Path(path).open("rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
+        if size > MAX_MAIN_BYTES:
+            raise ArchiveExtractionError("谱面大小超过解析安全限制")
+        if budget is not None and size + budget[0] > MAX_VARIANT_BYTES:
+            raise ArchiveExtractionError("变体总量超过解析安全限制")
+        payload = stream.read(size + 1)
+        if len(payload) != size:
+            raise ArchiveExtractionError("谱面文件在读取期间已变化")
+        if budget is not None:
+            budget[0] += len(payload)
+        return payload
+
+
 def extract_chart_archive(
     archive: str | Path,
     *,
@@ -560,6 +643,8 @@ def extract_chart_archive(
     cancel_event: threading.Event | None = None,
 ) -> ArchiveExtractionResult:
     _check_cancelled(cancel_event)
+    from .ard_parser import find_chart_member
+
     source = Path(os.path.abspath(archive))
     requested = Path(os.path.abspath(destination)) if destination is not None else source.with_suffix("")
     staging = None
@@ -578,28 +663,30 @@ def extract_chart_archive(
             fingerprint = _fingerprint(before)
             if _fingerprint(os.fstat(handle.fileno())) != fingerprint:
                 raise ArchiveExtractionError("压缩包在读取前已变化")
-            archive_digest = _digest_handle(handle, cancel_event)
             end_record = zipfile._EndRecData(handle)
-            if end_record is None:
-                raise ArchiveExtractionError("压缩包目录损坏或被截断")
-            if (
-                end_record[zipfile._ECD_ENTRIES_TOTAL] > MAX_ARCHIVE_MEMBERS
-                or end_record[zipfile._ECD_SIZE] > MAX_CENTRAL_DIRECTORY_BYTES
-            ):
-                raise ArchiveExtractionError("压缩包目录规模超过安全限制")
+            check_directory(handle, end_record)
             with zipfile.ZipFile(handle) as opened:
                 members = _read_members(opened, cancel_event)
                 kept = [member for member in members if not member.ignored]
                 files = [member for member in kept if not member.directory]
                 if not find_chart_member(["/".join(member.parts) for member in files]):
                     raise ArchiveExtractionError("压缩包里没有找到 .adofai 主谱面")
+                if any(m.info.file_size > MAX_MAIN_BYTES for m in files
+                       if m.parts[-1].lower().endswith(".adofai")):
+                    raise ArchiveExtractionError("谱面大小超过解析安全限制")
                 wrapper = files[0].parts[0] if files else ""
                 flatten = bool(wrapper) and all(
                     member.parts[0] == wrapper and (member.directory or len(member.parts) > 1)
                     for member in kept
                 )
+                archive_digest = _digest_handle(handle, cancel_event)
                 requested.parent.mkdir(parents=True, exist_ok=True)
                 _check_ancestors(requested.parent)
+                required = sum(member.info.file_size for member in files)
+                if shutil.disk_usage(requested.parent).free < required:
+                    raise ArchiveExtractionError(
+                        f"解压空间不足，至少需要 {(required + 1024**2 - 1) // 1024**2} MiB。请释放空间后重试。"
+                    )
                 staging = Path(tempfile.mkdtemp(prefix=".adofai-extract-", dir=requested.parent))
                 staging_identity = _fingerprint(staging.lstat())
                 staging_ownership = _StagingOwnership(
@@ -642,7 +729,7 @@ def extract_chart_archive(
                 if main.stat().st_size > MAX_MAIN_BYTES:
                     raise ArchiveExtractionError("主谱面大小超过解析安全限制")
                 _check_cancelled(cancel_event)
-                data, error = _decode_chart_payload(main.read_bytes())
+                data, error = _decode_chart_payload(read_chart_file(main))
                 if data is None:
                     raise ArchiveExtractionError(error or "主谱面 JSON 无效")
                 _check_cancelled(cancel_event)

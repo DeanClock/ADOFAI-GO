@@ -51,6 +51,9 @@ def _sample_cover(path: Path) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--modules", action="store_true", help="首次使用与功能设置隔离验收")
+    parser.add_argument("--large-chart", action="store_true", help="离线大谱面下载和解压验收")
+    parser.add_argument("--scan-guard", action="store_true", help="用微型合成文件验证扫描保护")
     parser.add_argument("--page", default="home")
     parser.add_argument("--local-mod", action="store_true", help="仅向临时游戏目录安装本地模组")
     parser.add_argument("--tab", default="")
@@ -70,7 +73,9 @@ def main() -> int:
     parser.add_argument("--capture-current", action="store_true", help="仅采集当前页")
     parser.add_argument("--motion", action="store_true", help="可见窗口预览交互动效")
     args = parser.parse_args()
-    profile = Path(tempfile.mkdtemp(prefix="adofai-ui-preview-"))
+    # 大谱面样本会占用约 1 GiB，仅在此次验收窗口存续期间保留。
+    sample_dir = tempfile.TemporaryDirectory(prefix="adofai-large-preview-") if args.large_chart else None
+    profile = Path(sample_dir.name if sample_dir else tempfile.mkdtemp(prefix="adofai-ui-preview-"))
     os.environ["ADOFAI_TUF_HOME"] = str(profile)
     os.environ["ADOFAI_NO_AUTOLOGIN"] = "1"
     motion = args.motion and not args.capture_dir
@@ -107,6 +112,10 @@ def main() -> int:
     umm_page.UmmPage._browse_dir = lambda self: None
 
     demo_workers = ()
+    if args.large_chart:
+        from tools.preview_large_chart import install_sample
+
+        demo_workers = install_sample(profile)
     if args.scenario == "task-navigation":
         from adofai_publisher.ui import main_window as ui
 
@@ -236,6 +245,11 @@ def main() -> int:
 
         settings.set("restore_last_draft", True)
         seed_recovery_preview(profile)
+    if args.modules:
+        from adofai_publisher.ui.module_control import choose_initial_modules
+
+        if not choose_initial_modules(settings):
+            return 0
     window = PreviewWindow(settings)
     window.umm.dir_input.setReadOnly(True)
     window.umm.installer_dir_input.setReadOnly(True)
@@ -324,7 +338,24 @@ def main() -> int:
     if args.scenario == "task-navigation":
         window.db.add({"title": "合成审核记录", "status": "submitted", "tuf_record_id": "synthetic"})
     window._refresh_history()
-    if not args.scenario:
+    if args.scan_guard:
+        import zipfile
+        from unittest.mock import patch
+        from adofai_publisher import archive_extract
+
+        samples = profile / "scan-samples"
+        samples.mkdir()
+        for title, padding in (("01-超过演示限额", 256), ("02-正常谱面", 0)):
+            with zipfile.ZipFile(samples / f"{title}.zip", "x", zipfile.ZIP_STORED) as sample:
+                payload = '{"angleData":[0,90,180],"settings":{"song":"正常谱面","bpm":180}}'
+                sample.writestr("main.adofai", payload.encode("utf-8") + b" " * padding)
+        # 仅缩小演示限额，使用真实扫描代码，不涉及外部路径。
+        with patch.object(archive_extract, "MAX_MAIN_BYTES", 128):
+            result = window.library_db.scan(samples)
+        if len(result) != 2 or result.failed_count != 1:
+            raise RuntimeError("扫描保护验收结果异常")
+        window.setWindowTitle("ADOFAI GO · 扫描保护隔离验收")
+    elif not args.scenario:
         for index in range(8):
             item = LevelInfo(tuf_id=900001 + index, song=f"示例谱面 {index + 1} · Warm Orbit",
                              artist="示例曲师", charter="示例谱师", difficulty="P10", bpm=180)
@@ -335,6 +366,8 @@ def main() -> int:
     window.resize(width, height)
     window.show()
     window.open_page(args.page, args.tab, stage=args.stage)
+    if args.scan_guard:
+        window.status_line.show_message("合成扫描完成 · 演示上限 128 字节 · 已拦截 1 个，正常读取 1 个")
     if args.scenario == "task-navigation":
         window.setWindowTitle("ADOFAI GO · 更新与投稿记录隔离验收")
         window._check_update("")
@@ -406,6 +439,15 @@ def main() -> int:
             controller = DataBackupPreview
         window._feedback = controller(window, profile, args.scenario)
         app.aboutToQuit.connect(window._feedback.close)
+    if args.large_chart:
+        window.setWindowTitle("ADOFAI GO · 大谱面离线验收")
+        window.settings.set("level_dir", str(profile / "charts"))
+        window.settings.set("auto_extract_levels", True)
+        window._download_library_card(LevelInfo(
+            tuf_id=840, song="大谱面解压验收 · 合成数据", difficulty="P10",
+            dl_link="https://example.invalid/sample.zip",
+        ))
+        window._show_download_tasks()
     print(f"临时验收目录：{profile}", flush=True)
     try:
         if args.capture_dir:

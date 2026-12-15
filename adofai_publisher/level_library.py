@@ -23,7 +23,7 @@ from .ard_parser import (
     parse_chart_member,
 )
 from .config import base_dir
-from .archive_extract import ArchiveExtractionCancelled, ArchiveExtractionError, is_archive_candidate
+from .archive_extract import MAX_TOTAL_BYTES, open_chart_package, ArchiveExtractionCancelled, ArchiveExtractionError, is_archive_candidate
 from .level_paths import category_for_path, classify_difficulty, normalize_collection_name
 from .models import LevelInfo
 
@@ -41,8 +41,8 @@ _REPARSABLE_SOURCES = frozenset({"scan", "analyze"})
 ARCHIVE_SUFFIXES = (".zip", ".adozip")
 _COPY_CHUNK_SIZE = 1024 * 1024
 _COPY_MAX_FILES = 10000
-_COPY_MAX_BYTES = 512 * 1024 * 1024
-_COPY_SCAN_BYTES = 2 * 1024 * 1024 * 1024
+_COPY_MAX_BYTES = MAX_TOTAL_BYTES
+_COPY_SCAN_BYTES = 2 * _COPY_MAX_BYTES + 1
 CHART_SUFFIXES = (".ard", ".adofai", *ARCHIVE_SUFFIXES)
 BACKUP_RE = re.compile(r"^backup\d*$", re.IGNORECASE)
 AUXILIARY_RE = re.compile(
@@ -1926,7 +1926,7 @@ def _archive_has_extracted_copy(
     try:
         _copy_check_ancestors(archive)
         archive_snapshot = _copy_snapshot(archive)
-        with zipfile.ZipFile(archive) as package:
+        with open_chart_package(archive) as (package, _members):
             manifest = _copy_archive_manifest(package, **cancel_kwargs)
             for folder in candidates:
                 _check_scan_cancelled(cancel_event)

@@ -10,6 +10,7 @@ from typing import Any
 from zipfile import ZipFile
 
 from .config import DEFAULT_SETTINGS, base_dir
+from .modules import module_preferences
 from .data_backup import BACKUP_FORMAT, BACKUP_VERSION, DATA_FILES, DataBackupError, _without_sensitive
 from .download_tasks import STATUS_PENDING
 
@@ -82,6 +83,8 @@ def _validated_json(name: str, payload: bytes) -> Any:
     if name == "settings.json":
         if not isinstance(value, dict) or set(value) - set(DEFAULT_SETTINGS):
             raise RestoreValidationError("设置包含本版本不支持的字段。")
+        if module_preferences(value)[1]:
+            raise RestoreValidationError("功能与个性化设置格式异常。")
         return {key: item for key, item in value.items() if key not in ("adofaitools_token", "obs_password", "pending_update")}
     if name == "draft.json":
         from .models import Draft
@@ -200,7 +203,17 @@ def restore_backup(plan: dict[str, Any], selected: set[str], root: Path | str | 
     completed = []
     try:
         for item in items:
-            payload = (json.dumps(item["value"], ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            value = item["value"]
+            if item["path"] == "settings.json" and snapshots["settings.json"]:
+                try:
+                    current = json.loads(snapshots["settings.json"])
+                except (ValueError, UnicodeError):
+                    current = None
+                if isinstance(current, dict):
+                    prefs, damaged = module_preferences(current)
+                    if not damaged:
+                        value = {**{k: v for k, v in prefs.items() if k in current}, **value}
+            payload = (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
             _write_atomic(root / item["path"], payload)
             completed.append(item["path"])
         receipt = {"restored": completed, "safety_backup": str(safety), "created_at": datetime.now().astimezone().isoformat(timespec="seconds")}

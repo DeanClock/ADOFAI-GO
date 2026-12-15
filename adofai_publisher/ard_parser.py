@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import json
+import io
 import re
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from .archive_extract import (
+    MAX_ARCHIVE_MEMBERS, MAX_MAIN_BYTES, ArchiveExtractionError, open_chart_package,
+    read_chart_file, read_chart_member,
+)
 from .text_utils import strip_rich_text
 
 BACKUP_RE = re.compile(r"^backup\d*$", re.IGNORECASE)
@@ -180,7 +185,11 @@ def list_chart_variants(path: str | Path) -> list[ChartVariant]:
     if target.is_dir():
         files: list[tuple[str, Path]] = []
         try:
-            children = list(target.rglob("*.adofai"))
+            children = []
+            for child in target.rglob("*.adofai"):
+                if len(children) >= MAX_ARCHIVE_MEMBERS:
+                    return []
+                children.append(child)
         except OSError:
             return []
         for file in children:
@@ -192,10 +201,13 @@ def list_chart_variants(path: str | Path) -> list[ChartVariant]:
                 continue
             files.append((relative, file))
         files.sort(key=lambda item: _member_sort_key(item[0]))
+        budget = [0]
         for relative, file in files:
             profile = ARDProfile(path=str(file))
             try:
-                payload = file.read_bytes()
+                payload = read_chart_file(file, budget)
+            except ArchiveExtractionError as exc:
+                profile.error = str(exc)
             except OSError:
                 profile.error = "无法读取谱面文件"
             else:
@@ -213,7 +225,7 @@ def list_chart_variants(path: str | Path) -> list[ChartVariant]:
         return [ChartVariant(member=target.name, profile=profile)]
 
     try:
-        with zipfile.ZipFile(target) as archive:
+        with open_chart_package(target) as (archive, members):
             names = sorted(
                 (
                     name
@@ -223,16 +235,19 @@ def list_chart_variants(path: str | Path) -> list[ChartVariant]:
                 ),
                 key=_member_sort_key,
             )
+            budget = [0]
             for name in names:
                 profile = ARDProfile(path=name)
                 try:
-                    payload = archive.read(name)
+                    payload = read_chart_member(archive, members[name], budget)
+                except ArchiveExtractionError as exc:
+                    profile.error = str(exc)
                 except (KeyError, OSError, RuntimeError):
                     profile.error = "谱面文件读取失败"
                 else:
                     _fill_profile_from_payload(profile, payload)
                 variants.append(ChartVariant(member=name, profile=profile))
-    except (zipfile.BadZipFile, OSError, RuntimeError):
+    except (ArchiveExtractionError, zipfile.BadZipFile, OSError, RuntimeError):
         return []
     return variants
 
@@ -248,9 +263,9 @@ def default_chart_member(container: str | Path) -> str:
         return ""
     try:
         if zipfile.is_zipfile(target):
-            with zipfile.ZipFile(target) as archive:
+            with open_chart_package(target) as (archive, members):
                 return find_chart_member(archive.namelist())
-    except (zipfile.BadZipFile, OSError, RuntimeError):
+    except (ArchiveExtractionError, zipfile.BadZipFile, OSError, RuntimeError):
         return ""
     return target.name
 
@@ -283,7 +298,10 @@ def parse_chart_member(container: str | Path, member: str = "") -> ARDProfile:
             return profile
         profile.path = str(file)
         try:
-            payload = file.read_bytes()
+            payload = read_chart_file(file)
+        except ArchiveExtractionError as exc:
+            profile.error = str(exc)
+            return profile
         except OSError:
             profile.error = "无法读取谱面文件"
             return profile
@@ -298,7 +316,10 @@ def parse_chart_member(container: str | Path, member: str = "") -> ARDProfile:
 
     if not is_archive:
         try:
-            payload = target.read_bytes()
+            payload = read_chart_file(target)
+        except ArchiveExtractionError as exc:
+            profile.error = str(exc)
+            return profile
         except OSError:
             profile.error = "无法读取谱面文件"
             return profile
@@ -307,7 +328,7 @@ def parse_chart_member(container: str | Path, member: str = "") -> ARDProfile:
         return profile
 
     try:
-        with zipfile.ZipFile(target) as archive:
+        with open_chart_package(target) as (archive, members):
             names = archive.namelist()
             name = member or find_chart_member(names)
             if not name:
@@ -317,10 +338,16 @@ def parse_chart_member(container: str | Path, member: str = "") -> ARDProfile:
                 profile.error = f"谱面变体不存在：{name}"
                 return profile
             try:
-                payload = archive.read(name)
+                payload = read_chart_member(archive, members[name])
+            except ArchiveExtractionError as exc:
+                profile.error = str(exc)
+                return profile
             except (KeyError, OSError, RuntimeError):
                 profile.error = "谱面文件读取失败"
                 return profile
+    except ArchiveExtractionError as exc:
+        profile.error = str(exc)
+        return profile
     except (zipfile.BadZipFile, OSError, RuntimeError):
         profile.error = "谱面包解析失败"
         return profile
@@ -331,10 +358,16 @@ def parse_chart_member(container: str | Path, member: str = "") -> ARDProfile:
 
 
 def _decode_chart_payload(payload: bytes) -> tuple[dict[str, Any] | None, str]:
+    if len(payload) > MAX_MAIN_BYTES:
+        return None, "谱面大小超过解析安全限制"
     try:
         text = payload.decode("utf-8-sig")
     except UnicodeDecodeError:
         return None, "谱面文件编码无法识别"
+
+    # 避免小体积 JSON 在反序列化时扩展为大量嵌套容器。
+    if text.count("{") + text.count("[") > 500_000 or text.count(",") > 3_000_000:
+        return None, "谱面结构复杂度超过解析安全限制"
 
     # 老编辑器留下的缺陷：尾随逗号、重复逗号、相邻数组元素之间少了逗号，
     # 以及字符串里的裸控制字符（TUF #10551 的 main.adofai 有裸 CR）。
@@ -373,7 +406,11 @@ def _decode_chart_payload(payload: bytes) -> tuple[dict[str, Any] | None, str]:
         seen.add(candidate)
         try:
             data = json.loads(candidate)
+        except RecursionError:
+            return None, "谱面嵌套层数超过解析安全限制"
         except ValueError as exc:
+            if len(text) > 2 * 1024**2:
+                return None, "大谱面 JSON 无效，已跳过高内存消耗的自动修复"
             last_error = exc
             continue
         if not isinstance(data, dict):
@@ -401,16 +438,20 @@ def load_adofai_data(path: str) -> tuple[dict[str, Any] | None, str]:
         return None, "无法读取谱面文件"
     if is_archive:
         try:
-            with zipfile.ZipFile(path) as archive:
+            with open_chart_package(path) as (archive, members):
                 target_name = find_chart_member(archive.namelist())
                 if not target_name:
                     return None, NO_CHART_CONTENT_ERROR
-                payload = archive.read(target_name)
+                payload = read_chart_member(archive, members[target_name])
+        except ArchiveExtractionError as exc:
+            return None, str(exc)
         except (zipfile.BadZipFile, KeyError, OSError, RuntimeError):
             return None, "谱面包解析失败"
     else:
         try:
-            payload = Path(path).read_bytes()
+            payload = read_chart_file(Path(path))
+        except ArchiveExtractionError as exc:
+            return None, str(exc)
         except OSError:
             return None, "无法读取谱面文件"
 
@@ -604,7 +645,7 @@ def _insert_missing_commas(text: str) -> str:
     逐字符扫描，字符串内部（含转义）原样跳过，只在结构层面判断：如果上一个
     完整值后面直接出现下一个值的开头，就补一个逗号。不处理缺冒号等其它损坏。
     """
-    out: list[str] = []
+    out = io.StringIO()
     index = 0
     length = len(text)
     prev = ""  # "" / "value" / "open" / "comma" / "colon"
@@ -613,17 +654,17 @@ def _insert_missing_commas(text: str) -> str:
         char = text[index]
         if char in " \t\r\n":
             in_number = False
-            out.append(char)
+            out.write(char)
             index += 1
             continue
         if in_number and (char.isdigit() or char in "+-.eE"):
-            out.append(char)
+            out.write(char)
             index += 1
             continue
         in_number = False
         if char == '"':
             if prev == "value":
-                out.append(",")
+                out.write(",")
             end = index + 1
             escaped = False
             while end < length:
@@ -635,53 +676,53 @@ def _insert_missing_commas(text: str) -> str:
                 elif current == '"':
                     break
                 end += 1
-            out.append(text[index : end + 1])
+            out.write(text[index : end + 1])
             index = end + 1
             prev = "value"
             continue
         if char in "{[":
             if prev == "value":
-                out.append(",")
-            out.append(char)
+                out.write(",")
+            out.write(char)
             index += 1
             prev = "open"
             continue
         if char in "}]":
-            out.append(char)
+            out.write(char)
             index += 1
             prev = "value"
             continue
         if char == ",":
-            out.append(char)
+            out.write(char)
             index += 1
             prev = "comma"
             continue
         if char == ":":
-            out.append(char)
+            out.write(char)
             index += 1
             prev = "colon"
             continue
         if char == "-" or char.isdigit():
             if prev == "value":
-                out.append(",")
-            out.append(char)
+                out.write(",")
+            out.write(char)
             index += 1
             in_number = True
             prev = "value"
             continue
         if char.isalpha():
             if prev == "value":
-                out.append(",")
-            out.append(char)
+                out.write(",")
+            out.write(char)
             index += 1
             while index < length and (text[index].isalnum() or text[index] in "+-.eE"):
-                out.append(text[index])
+                out.write(text[index])
                 index += 1
             prev = "value"
             continue
-        out.append(char)
+        out.write(char)
         index += 1
-    return "".join(out)
+    return out.getvalue()
 
 
 def _apply_legacy_path_data(profile: ARDProfile, path_data: Any) -> None:
@@ -719,13 +760,13 @@ def _fold_duplicate_commas(text: str) -> str:
 
     字符串内部（含转义）原样保留，只处理结构层。
     """
-    out: list[str] = []
+    out = io.StringIO()
     in_string = False
     escaped = False
     last_significant = ""
     for char in text:
         if in_string:
-            out.append(char)
+            out.write(char)
             if escaped:
                 escaped = False
             elif char == "\\":
@@ -735,26 +776,26 @@ def _fold_duplicate_commas(text: str) -> str:
             continue
         if char == '"':
             in_string = True
-            out.append(char)
+            out.write(char)
             last_significant = char
             continue
         if char in " \t\r\n":
-            out.append(char)
+            out.write(char)
             continue
         if char == ",":
             if last_significant == ",":
                 continue
-            out.append(char)
+            out.write(char)
             last_significant = char
             continue
-        out.append(char)
+        out.write(char)
         last_significant = char
-    return "".join(out)
+    return out.getvalue()
 
 
 def _strip_trailing_commas(text: str) -> str:
     """ADOFAI 编辑器会写出 `, }` 这类尾随逗号，标准 JSON 不接受。"""
-    out: list[str] = []
+    out = io.StringIO()
     in_string = False
     escaped = False
     index = 0
@@ -762,7 +803,7 @@ def _strip_trailing_commas(text: str) -> str:
     while index < length:
         char = text[index]
         if in_string:
-            out.append(char)
+            out.write(char)
             if escaped:
                 escaped = False
             elif char == "\\":
@@ -773,7 +814,7 @@ def _strip_trailing_commas(text: str) -> str:
             continue
         if char == '"':
             in_string = True
-            out.append(char)
+            out.write(char)
             index += 1
             continue
         if char == ",":
@@ -783,9 +824,9 @@ def _strip_trailing_commas(text: str) -> str:
             if look < length and text[look] in "}]":
                 index += 1
                 continue
-        out.append(char)
+        out.write(char)
         index += 1
-    return "".join(out)
+    return out.getvalue()
 
 
 _CONTROL_ESCAPES = {"\r": "\\r", "\n": "\\n", "\t": "\\t"}
@@ -803,7 +844,7 @@ def _escape_control_chars_in_strings(text: str) -> str:
 
     没有需要处理的地方时返回原对象，方便调用方判断是否值得多试一个候选。
     """
-    out: list[str] = []
+    out = io.StringIO()
     in_string = False
     escaped = False
     changed = False
@@ -811,25 +852,25 @@ def _escape_control_chars_in_strings(text: str) -> str:
         if in_string:
             if escaped:
                 escaped = False
-                out.append(char)
+                out.write(char)
                 continue
             if char == "\\":
                 escaped = True
-                out.append(char)
+                out.write(char)
                 continue
             if char == '"':
                 in_string = False
-                out.append(char)
+                out.write(char)
                 continue
             if char < " ":
-                out.append(_CONTROL_ESCAPES.get(char, f"\\u{ord(char):04x}"))
+                out.write(_CONTROL_ESCAPES.get(char, f"\\u{ord(char):04x}"))
                 changed = True
                 continue
-            out.append(char)
+            out.write(char)
             continue
         if char == '"':
             in_string = True
-        out.append(char)
+        out.write(char)
     if not changed:
         return text
-    return "".join(out)
+    return out.getvalue()

@@ -10,6 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication
 
+from adofai_publisher import ard_parser
 from adofai_publisher.chart_analyzer import (
     analyze_chart,
     analyze_chart_data,
@@ -41,7 +42,10 @@ def test_analyze_adofai_estimates_duration_and_speed(tmp_path):
     chart = tmp_path / "Analyzer Song (12345).adofai"
     chart.write_text(json.dumps(_chart_payload()), encoding="utf-8")
 
-    with patch.object(Path, "read_bytes", autospec=True, side_effect=Path.read_bytes) as read:
+    with (
+        patch.object(Path, "read_bytes", side_effect=AssertionError("禁止无界读取")),
+        patch.object(ard_parser, "read_chart_file", wraps=ard_parser.read_chart_file) as read,
+    ):
         analysis = analyze_chart(chart)
 
     read.assert_called_once_with(chart)
@@ -171,13 +175,14 @@ def test_analyze_ard_zip_package(tmp_path, suffix):
     with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("level.adofai", json.dumps(_chart_payload()))
 
-    with patch.object(
-        zipfile.ZipFile, "read", autospec=True, side_effect=zipfile.ZipFile.read
-    ) as read:
+    with (
+        patch.object(zipfile.ZipFile, "read", side_effect=AssertionError("禁止无界读取")),
+        patch.object(ard_parser, "read_chart_member", wraps=ard_parser.read_chart_member) as read,
+    ):
         analysis = analyze_chart(archive_path)
 
     assert read.call_count == 1
-    assert read.call_args.args[1] == "level.adofai"
+    assert read.call_args.args[1].info.filename == "level.adofai"
     assert analysis.ok
     assert analysis.path == str(archive_path)
     assert analysis.source == "file"

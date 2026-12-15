@@ -76,6 +76,9 @@ def _run_app(guard) -> int:
     settings = Settings()
     apply_appearance(settings, app)
     install_interactions(app)
+    from .ui.module_control import choose_initial_modules
+    if not choose_initial_modules(settings):
+        return 0
     window = MainWindow(settings)
     window.show()
     stage = _stage_argument()

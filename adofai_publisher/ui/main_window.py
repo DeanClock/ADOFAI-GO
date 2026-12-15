@@ -32,6 +32,8 @@ from PySide6.QtWidgets import (
 )
 
 from .. import __version__
+from ..modules import ModuleManager
+from .module_control import ModuleControl, allowed
 from ..accuracy import format_accuracy
 from ..adofaitools import clear_token, load_token
 from ..ard_parser import ARDProfile
@@ -216,10 +218,14 @@ def _warn_if_not_ui_thread(what: str) -> bool:
     return True
 
 
-class MainWindow(QMainWindow):
+class MainWindow(ModuleControl, QMainWindow):
     def __init__(self, settings: Settings) -> None:
         super().__init__()
         self.settings = settings
+        self.modules = ModuleManager(settings)
+        self._stopping_modules = frozenset()
+        self._obs_active = False
+        self._initializing = True
         self._reported_recovery_backups: set[str] = set()
         self._storage_errors: dict[str, str] = {}
         self.db = HistoryDB()
@@ -314,15 +320,22 @@ class MainWindow(QMainWindow):
         self._restore_download_queue()
         theme_bus().changed.connect(self._on_theme_changed)
         self._apply_theme()
-        self._persist_inferred_level_root()
+        if self.modules.enabled & {"online", "local"}:
+            self._persist_inferred_level_root()
         self._bind_shortcuts()
         self._load_initial_draft()
-        self._refresh_history()
-        self._refresh_library()
+        if allowed(self, "publish"):
+            self._refresh_history()
+        if allowed(self, "local"):
+            self._refresh_library()
         self._restore_pending_update()
+        self._initializing = False
+        self._apply_module_views()
+        if self.modules.damaged:
+            self.toast.show_message("功能配置异常，请在功能与个性化中恢复默认布局。", "warn", 9000)
         self._show_data_recovery_status()
         shutil.rmtree(preview_dir(), ignore_errors=True)
-        if os.environ.get("ADOFAI_NO_AUTOLOGIN") != "1":
+        if allowed(self, "publish") and os.environ.get("ADOFAI_NO_AUTOLOGIN") != "1":
             QTimer.singleShot(400, self._check_login)
         if bool(self.settings.get("auto_check_updates", True)):
             self._startup_update_timer.start()
@@ -508,7 +521,7 @@ class MainWindow(QMainWindow):
         for login_chip in (self.bili_chip, self.tuf_chip):
             login_chip.setToolTip("点击前往设置登录")
             login_chip.clicked.connect(self._open_login_settings)
-        accounts = QWidget()
+        self._accounts = accounts = QWidget()
         account_layout = QHBoxLayout(accounts)
         account_layout.setContentsMargins(0, 0, 0, 0)
         account_layout.setSpacing(6)
@@ -554,11 +567,12 @@ class MainWindow(QMainWindow):
         self.home.newDraftRequested.connect(self._new_draft)
         self.workspace = WorkspacePage(self.settings)
         self.publish_panel = self.workspace.publish_panel
-        self.preview = PreviewPage(self.settings)
+        self._preview_page = None
         self.history = HistoryPage()
         self.library_db = LevelLibraryDB()
         self.library = ChartLibraryPage()
-        self.umm = UmmPage(self.settings)
+        self._umm_page = None
+        self._hotkey_status = None
         self.settings_page = SettingsPage(self.settings)
         self.settings_page.restore_data_callback = self._restore_user_data
         self.settings_page.appearancePreviewRequested.connect(self._preview_appearance)
@@ -566,10 +580,10 @@ class MainWindow(QMainWindow):
         self.pages = {
             "home": self.home,
             "workspace": self.workspace,
-            "preview": self.preview,
+            "preview": QWidget(),
             "history": self.history,
             "library": self.library,
-            "umm": self.umm,
+            "umm": QWidget(),
             "settings": self.settings_page,
         }
         for key, _icon, _label, _title, _subtitle in NAV_ITEMS:
@@ -619,8 +633,8 @@ class MainWindow(QMainWindow):
         self.home.guideWorkspaceRequested.connect(lambda: self._navigate("workspace"))
         self.home.obsLaunchRequested.connect(self._obs_launch)
         self.home.obsSettingsRequested.connect(self._open_obs_settings)
-        self.preview.editRequested.connect(self._edit_draft)
-        self.preview.publishRequested.connect(self._open_publish)
+        self.home.actionRequested.connect(self._module_action)
+        self.settings_page.modulesRequested.connect(self._manage_modules)
         self.publish_panel.reviewSyncRequested.connect(self._sync_review)
         self.history.loadRequested.connect(self._load_record)
         self.history.deleteRequested.connect(self._delete_record)
@@ -648,22 +662,6 @@ class MainWindow(QMainWindow):
         self.library.organizeHistoryRequested.connect(
             self._open_organize_history_from_library
         )
-        self.umm.openFolderRequested.connect(
-            lambda path: QDesktopServices.openUrl(QUrl.fromLocalFile(path))
-        )
-        self.umm.openLogRequested.connect(
-            lambda path: QDesktopServices.openUrl(QUrl.fromLocalFile(path))
-        )
-        self.umm.launchRequested.connect(self._launch_game)
-        self.umm.updateRequested.connect(self._start_umm_update)
-        self.umm.updateCancelRequested.connect(self._cancel_umm_update)
-        self.umm.actionRequested.connect(self._start_umm_action)
-        self.umm.toolsLoginRequested.connect(self._login_adofaitools)
-        self.umm.toolsRefreshRequested.connect(self._load_adofaitools_mods)
-        self.umm.toolsDetailRequested.connect(self._load_adofaitools_detail)
-        self.umm.toolsDownloadRequested.connect(self._download_adofaitools_mod)
-        self.umm.hotkeyChanged.connect(self._reload_hotkey)
-        self.umm.hotkeyRecordingChanged.connect(self._hotkey.set_paused)
         self.settings_page.persist_settings_callback = self._save_settings
         self.settings_page.loginRequested.connect(self._login)
         self.settings_page.clearLoginRequested.connect(self._clear_login_data)
@@ -683,6 +681,55 @@ class MainWindow(QMainWindow):
         self._obs.record_started.connect(self._on_obs_record_started)
         self._obs.record_stopped.connect(self._on_obs_record_stopped)
         self._obs.failed.connect(self._on_obs_failed)
+
+    def _install_page(self, key, page):
+        placeholder = self.pages[key]
+        index = self.stack.indexOf(placeholder)
+        self.stack.removeWidget(placeholder)
+        placeholder.deleteLater()
+        self.pages[key] = page
+        self.stack.insertWidget(index, page)
+
+    @property
+    def preview(self):
+        if self._preview_page is None:
+            page = PreviewPage(self.settings)
+            page.editRequested.connect(self._edit_draft)
+            page.publishRequested.connect(self._open_publish)
+            page.set_modules(self.modules.enabled)
+            self._preview_page = page
+            self.modules.ensure_loaded("create")
+            self._install_page("preview", page)
+        return self._preview_page
+
+    @property
+    def umm(self):
+        if self._umm_page is not None:
+            return self._umm_page
+        page = UmmPage(self.settings)
+        page.set_local_enabled(allowed(self, "local"))
+        self._umm_page = page
+        self.modules.ensure_loaded("mods")
+        self._install_page("umm", page)
+        page.openFolderRequested.connect(
+            lambda path: QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+        )
+        page.openLogRequested.connect(
+            lambda path: QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+        )
+        page.launchRequested.connect(self._launch_game)
+        page.updateRequested.connect(self._start_umm_update)
+        page.updateCancelRequested.connect(self._cancel_umm_update)
+        page.actionRequested.connect(self._start_umm_action)
+        page.toolsLoginRequested.connect(self._login_adofaitools)
+        page.toolsRefreshRequested.connect(self._load_adofaitools_mods)
+        page.toolsDetailRequested.connect(self._load_adofaitools_detail)
+        page.toolsDownloadRequested.connect(self._download_adofaitools_mod)
+        page.hotkeyChanged.connect(self._reload_hotkey)
+        page.hotkeyRecordingChanged.connect(self._hotkey.set_paused)
+        if self._hotkey_status:
+            page.set_hotkey_status(*self._hotkey_status)
+        return page
 
     def _bind_shortcuts(self) -> None:
         QShortcut(QKeySequence("Ctrl+N"), self, activated=self._new_draft)
@@ -726,7 +773,12 @@ class MainWindow(QMainWindow):
                 self.settings_page.settings = restored_settings
                 self.settings_page.load()
                 self.workspace.settings = restored_settings
-                self.preview.settings = restored_settings
+                if self._preview_page is not None:
+                    self.preview.settings = restored_settings
+                if self._umm_page is not None:
+                    self.umm.settings = restored_settings
+                self.modules = ModuleManager(restored_settings)
+                self._apply_module_views()
                 self._apply_theme()
                 self._reload_hotkey()
             if "records.json" in selected:
@@ -751,15 +803,21 @@ class MainWindow(QMainWindow):
     def _reload_hotkey(self) -> None:
         if not self._hotkey_started:
             return
-        if not bool(self.settings.get("game_hotkey_enabled", True)):
+        if not allowed(self, "local") or not bool(self.settings.get("game_hotkey_enabled", True)):
             self._hotkey.stop()
-            self.umm.set_hotkey_status("已关闭", False)
+            self._hotkey_status = ("已关闭", False)
+            if self._umm_page is not None:
+                self.umm.set_hotkey_status(*self._hotkey_status)
             return
         hotkey = str(self.settings.get("game_hotkey") or DEFAULT_SETTINGS["game_hotkey"])
         ok, message = self._hotkey.start(hotkey)
-        self.umm.set_hotkey_status(message, ok)
+        self._hotkey_status = (message, ok)
+        if self._umm_page is not None:
+            self.umm.set_hotkey_status(message, ok)
 
     def _on_hotkey_activated(self) -> None:
+        if not allowed(self, "local"):
+            return
         if self.isMinimized():
             self.showNormal()
         self.show()
@@ -773,7 +831,7 @@ class MainWindow(QMainWindow):
     def _load_initial_draft(self) -> None:
         self.workspace.load_draft(self.draft)
         self._navigate("home")
-        if self.draft.video_path or self.draft.level or self.draft.title:
+        if allowed(self, "create") and (self.draft.video_path or self.draft.level or self.draft.title):
             self.toast.show_message("已恢复上次未完成的投稿草稿", "ok")
 
     def open_page(self, key: str, tab: str = "", *, stage: str = "") -> None:
@@ -786,6 +844,8 @@ class MainWindow(QMainWindow):
             return
         if key in self.pages:
             self._navigate(key)
+            if self.stack.currentWidget() is not self.pages[key]:
+                return
             if key == "library" and tab:
                 self.library.show_tab(tab)
             elif key == "umm" and tab:
@@ -828,6 +888,10 @@ class MainWindow(QMainWindow):
         )
 
     def _navigate(self, key: str, *, reload_settings: bool = True) -> None:
+        if key not in self.modules.available_pages():
+            self.toast.show_message("该功能已停用，可在「功能与个性化」中开启。", "warn")
+            self._manage_modules()
+            return
         already_settings = self.stack.currentWidget() is self.settings_page
         if not self._may_leave_settings(key):
             return
@@ -835,16 +899,16 @@ class MainWindow(QMainWindow):
             self._cancel_appearance_preview()
         if key != "workspace":
             self._sync_workspace()
+        if key == "preview":
+            _ = self.preview
+        elif key == "umm":
+            _ = self.umm
         index = list(self.pages).index(key)
         self.stack.setCurrentIndex(index)
         self.status_line.set_compact(key == "workspace")
         self.sidebar.set_current(key)
         self._set_top_bar_compact(key in ("library", "workspace"))
-        for nav_key, _icon, _label, title, subtitle in NAV_ITEMS:
-            if nav_key == key:
-                self.page_title.setText(title)
-                self.page_subtitle.setText(subtitle)
-                break
+        self._update_module_title(key)
         if key == "home":
             self._refresh_home()
         elif key == "workspace":
@@ -860,6 +924,26 @@ class MainWindow(QMainWindow):
             self.settings_page.load()
         elif key == "umm":
             self.umm.refresh()
+
+    def _update_module_title(self, key):
+        for nav_key, _icon, _label, title, subtitle in NAV_ITEMS:
+            if nav_key == key:
+                if not allowed(self, "publish"):
+                    if key == "workspace":
+                        title, subtitle = "创作工作台", "视频与封面 → 谱面与成绩 → 文案预览。"
+                    elif key == "home":
+                        subtitle = "常用功能与任务概览。"
+                    elif key == "preview":
+                        subtitle = "核对并复制文案。"
+                    elif key == "settings":
+                        subtitle = "功能、外观、数据与软件更新。"
+                if key == "library" and not allowed(self, "online"):
+                    title, subtitle = "本地谱面", "扫描、整理与管理本地谱面。"
+                elif key == "library" and not allowed(self, "local"):
+                    title, subtitle = "在线谱面", "浏览、筛选与下载 TUF 谱面。"
+                self.page_title.setText(title)
+                self.page_subtitle.setText(subtitle)
+                break
 
     def _set_top_bar_compact(self, compact: bool) -> None:
         """页眉紧凑模式：谱面库与工作台减少留白，其它页恢复默认间距。"""
@@ -918,6 +1002,8 @@ class MainWindow(QMainWindow):
         return "cancel"
 
     def _sync_workspace(self) -> None:
+        if not allowed(self, "create"):
+            return
         if not hasattr(self, "workspace"):
             return
         draft = self.workspace.collect()
@@ -926,6 +1012,8 @@ class MainWindow(QMainWindow):
             self._save_timer.start()
 
     def _on_draft_changed(self) -> None:
+        if not allowed(self, "create"):
+            return
         self.draft = self.workspace.collect()
         self.home.set_has_draft(bool(self.draft.video_path or self.draft.level or self.draft.title))
         if self.stack.currentWidget() is self.home:
@@ -969,6 +1057,8 @@ class MainWindow(QMainWindow):
         return True, result
 
     def _persist_draft(self) -> bool:
+        if not allowed(self, "create"):
+            return True
         try:
             save_draft(self.draft)
         except (OSError, ValueError, TypeError) as exc:
@@ -979,10 +1069,14 @@ class MainWindow(QMainWindow):
         return True
 
     def _open_preview(self) -> None:
+        if not allowed(self, "create"):
+            return
         self._on_draft_changed()
         self._navigate("preview")
 
     def _open_publish(self) -> None:
+        if not allowed(self, "publish"):
+            return
         self._on_draft_changed()
         self._navigate("workspace")
         self.workspace.open_publish_step()
@@ -1007,6 +1101,8 @@ class MainWindow(QMainWindow):
         self.toast.show_message("已恢复上次草稿", "ok")
 
     def _shortcut_publish(self) -> None:
+        if not allowed(self, "publish"):
+            return
         if (
             self.stack.currentWidget() is self.workspace
             and self.workspace.current_step == 2
@@ -1018,6 +1114,8 @@ class MainWindow(QMainWindow):
             self._open_publish()
 
     def _new_draft(self) -> None:
+        if not allowed(self, "create"):
+            return
         if QMessageBox.question(
             self, "新建投稿", "新建会清空当前草稿，继续吗？"
         ) != QMessageBox.StandardButton.Yes:
@@ -1034,6 +1132,8 @@ class MainWindow(QMainWindow):
         self.toast.show_message("已新建投稿草稿", "ok")
 
     def _lookup_level(self, query: str) -> None:
+        if not allowed(self, "online"):
+            return
         worker = LevelLookupWorker(query)
         self._start_worker(
             worker,
@@ -1042,6 +1142,8 @@ class MainWindow(QMainWindow):
         )
 
     def _load_tuf_meta(self) -> None:
+        if not allowed(self, "online"):
+            return
         if self._meta_loading:
             return
         self._meta_loading = True
@@ -1068,6 +1170,8 @@ class MainWindow(QMainWindow):
             self.library.start_search()
 
     def _ensure_online_browse(self) -> None:
+        if not allowed(self, "online"):
+            return
         if self.library.online_model.items():
             return
         if not self.library.meta():
@@ -1079,6 +1183,8 @@ class MainWindow(QMainWindow):
         self.library.start_search()
 
     def _browse_tuf(self, state: dict[str, Any]) -> None:
+        if not allowed(self, "online"):
+            return
         worker = TufBrowseWorker(state)
         self._start_worker(
             worker,
@@ -1087,6 +1193,8 @@ class MainWindow(QMainWindow):
         )
 
     def _browse_tuf_more(self, state: dict[str, Any]) -> None:
+        if not allowed(self, "online"):
+            return
         worker = TufBrowseWorker(state)
         self._start_worker(
             worker,
@@ -1120,6 +1228,8 @@ class MainWindow(QMainWindow):
         self.settings_page.load()
 
     def _download_library_card(self, level: LevelInfo, refresh_metadata: bool = False) -> None:
+        if not allowed(self, "online"):
+            return
         if not isinstance(level, LevelInfo) or not level.tuf_id:
             self.toast.show_message("该谱面没有 TUF 编号，无法下载", "warn")
             return
@@ -1165,6 +1275,8 @@ class MainWindow(QMainWindow):
                 )
 
     def _resume_download_queue(self) -> None:
+        if not allowed(self, "online"):
+            return
         pending = self._download_queue.pending_tasks()
         if not pending:
             return
@@ -1180,6 +1292,8 @@ class MainWindow(QMainWindow):
         return dest, template, organize, extract
 
     def _pump_download_queue(self) -> None:
+        if not allowed(self, "online"):
+            return
         if self._closing or self._close_decision_active:
             self._download_dispatch_deferred = True
             return
@@ -1364,6 +1478,8 @@ class MainWindow(QMainWindow):
         # 等待任务取消并未释放活动槽位，不借此启动其他尚未确认继续的任务。
 
     def _retry_download_task(self, task_id: str) -> None:
+        if not allowed(self, "online"):
+            return
         task = self._download_queue.retry(task_id)
         if task is None:
             return
@@ -1468,6 +1584,7 @@ class MainWindow(QMainWindow):
             self,
             collections=[name for name, _count in self.library_db.collections()],
         )
+        dialog.set_modules(self.modules.enabled)
         dialog.downloadRequested.connect(
             lambda level: self._download_library_card(level, refresh_metadata=item.source == "local")
         )
@@ -1576,6 +1693,8 @@ class MainWindow(QMainWindow):
     def _open_chart_in_game(
         self, item: ChartItem, dialog: ChartDetailDialog | None = None,
     ) -> None:
+        if not allowed(self, "local"):
+            return
         if not isinstance(item, ChartItem) or not item.entry:
             return
         archive = str(item.entry.get("path") or "")
@@ -1673,6 +1792,8 @@ class MainWindow(QMainWindow):
         QMessageBox.warning(self, "无法在游戏中打开", str(message))
 
     def _detail_publish(self, dialog: ChartDetailDialog, level: LevelInfo) -> None:
+        if not allowed(self, "create"):
+            return
         dialog.accept()
         QTimer.singleShot(0, lambda: self._start_submission_from_level(level))
 
@@ -1683,6 +1804,8 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0, lambda: self._load_record(record))
 
     def _open_submission_queue(self) -> None:
+        if not allowed(self, "publish"):
+            return
         dialog = SubmissionQueueDialog(self.library.pending_items(), self)
         dialog.publishRequested.connect(
             lambda item: self._queue_publish(dialog, item)
@@ -1708,6 +1831,8 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0, lambda: self._show_chart_detail(item))
 
     def _open_chart_analyzer(self, level_id: int | None = None) -> None:
+        if not allowed(self, "online"):
+            return
         dialog = ChartAnalyzerDialog(self)
         dialog.addRequested.connect(
             lambda level: self._add_analyzed_level(dialog, level)
@@ -1725,6 +1850,8 @@ class MainWindow(QMainWindow):
     def _analyze_tuf_chart(
         self, dialog: ChartAnalyzerDialog, level_id: int
     ) -> None:
+        if not allowed(self, "online"):
+            return
         worker = TufChartAnalyzeWorker(int(level_id))
         self._start_worker(
             worker,
@@ -1812,6 +1939,8 @@ class MainWindow(QMainWindow):
     def _publish_analyzed_level(
         self, dialog: ChartAnalyzerDialog, level: LevelInfo
     ) -> None:
+        if not allowed(self, "create"):
+            return
         dialog.accept()
         QTimer.singleShot(0, lambda: self._start_submission_from_level(level))
 
@@ -1936,6 +2065,8 @@ class MainWindow(QMainWindow):
         dialog.exec()
 
     def _open_disk_organizer(self) -> None:
+        if not allowed(self, "local"):
+            return
         root = self._organize_root()
         if not self.library_db.all():
             self.toast.show_message("谱面库没有可整理的条目", "warn")
@@ -2240,6 +2371,8 @@ class MainWindow(QMainWindow):
         self.toast.show_message(f"撤销失败：{message}", "bad", 7000)
 
     def _search_bind_candidates(self, dialog: ChartDetailDialog, query: str) -> None:
+        if not allowed(self, "online"):
+            return
         raw = query.strip().lstrip("#")
         level_id = int(raw) if raw.isdigit() else None
         worker = LevelLookupWorker("" if level_id else raw, level_id=level_id)
@@ -2447,6 +2580,8 @@ class MainWindow(QMainWindow):
         key: str,
     ) -> None:
         """从 TUF 拉取已识别编号的详情并绑定。"""
+        if not allowed(self, "online"):
+            return
         if not self._dialog_alive(dialog):
             return
         entry = self.library_db.get(key) or item.entry or {}
@@ -2527,6 +2662,8 @@ class MainWindow(QMainWindow):
         self.toast.show_message(f"已从 TUF 补齐 #{level.tuf_id}", "ok")
 
     def _open_batch_bind(self) -> None:
+        if not allowed(self, "online"):
+            return
         if self._batch_dialog is not None:
             self._batch_dialog.show()
             self._batch_dialog.raise_()
@@ -2676,6 +2813,8 @@ class MainWindow(QMainWindow):
         dialog.mark_results(bound_keys, skipped)
 
     def _show_level_profile(self, path: str) -> None:
+        if not allowed(self, "online"):
+            return
         if not path or not Path(path).is_file():
             self.toast.show_message("谱面文件不存在，请重新下载", "warn")
             return
@@ -2691,6 +2830,8 @@ class MainWindow(QMainWindow):
         dialog.exec()
 
     def _open_level_dir(self) -> None:
+        if not allowed(self, "local"):
+            return
         target = self._level_root()
         try:
             target.mkdir(parents=True, exist_ok=True)
@@ -2709,6 +2850,8 @@ class MainWindow(QMainWindow):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
     def _launch_game(self) -> None:
+        if not allowed(self, "local"):
+            return
         try:
             exe = launch_game(self.settings)
         except UmmError as exc:
@@ -2735,13 +2878,15 @@ class MainWindow(QMainWindow):
         self._refresh_home()
 
     def _refresh_home(self) -> None:
+        if getattr(self, "_initializing", False):
+            return
         if not hasattr(self, "home"):
             return
         self.home.set_has_draft(bool(self.draft.video_path or self.draft.level or self.draft.title))
         entries = [
             entry for entry in self.library_db.all() if isinstance(entry, dict)
-        ]
-        records = self.db.all()
+        ] if allowed(self, "local") else []
+        records = self.db.all() if allowed(self, "publish") else []
 
         matched_ids: set[int] = set()
         for entry in entries:
@@ -2795,7 +2940,7 @@ class MainWindow(QMainWindow):
     ) -> list[ContinuationItem]:
         dismissed = self._continuation_dismissed_keys()
         self.home.set_continuation_removed_count(len(dismissed))
-        return build_continuations(
+        items = build_continuations(
             self.draft,
             records,
             self._download_queue.tasks(),
@@ -2803,6 +2948,12 @@ class MainWindow(QMainWindow):
             publish_mode=self._publish_mode(),
             dismissed_keys=dismissed,
         )
+        owners = {"download": "online", "submission": "publish", "draft": "create"}
+        visible = [item for item in items if allowed(self, owners[item.kind])]
+        if not allowed(self, "publish"):
+            return [replace(item, status="创作草稿", detail="继续编辑文案与素材")
+                    if item.kind == "draft" else item for item in visible]
+        return visible
 
     def _continuation_dismissed_keys(self) -> list[str]:
         value = self.settings.get("home_continuation_dismissed", [])
@@ -2902,6 +3053,8 @@ class MainWindow(QMainWindow):
         self.toast.show_message("已将导入目录设为默认谱面目录", "ok", 5000)
 
     def _import_level_dir(self) -> None:
+        if not allowed(self, "local"):
+            return
         directory = QFileDialog.getExistingDirectory(
             self,
             "选择包含谱面文件或压缩包的目录",
@@ -3160,6 +3313,8 @@ class MainWindow(QMainWindow):
         self._check_login()
 
     def _check_login(self) -> None:
+        if not allowed(self, "publish"):
+            return
         if self._busy:
             return
         self._busy = True
@@ -3229,6 +3384,8 @@ class MainWindow(QMainWindow):
             widget.style().polish(widget)
 
     def _login(self) -> None:
+        if not allowed(self, "publish"):
+            return
         if self._busy:
             self.toast.show_message("当前有浏览器任务在执行，请先等它结束或关闭登录窗口", "warn", 6000)
             return
@@ -3321,6 +3478,8 @@ class MainWindow(QMainWindow):
         return "bili_only" if mode == "bili_only" else "dual"
 
     def _start_upload(self) -> None:
+        if not allowed(self, "publish"):
+            return
         if self._busy:
             return
         self._on_draft_changed()
@@ -3525,6 +3684,8 @@ class MainWindow(QMainWindow):
         return saved
 
     def _start_tuf(self) -> None:
+        if not allowed(self, "publish"):
+            return
         if self._busy:
             return
         self._on_draft_changed()
@@ -3668,6 +3829,8 @@ class MainWindow(QMainWindow):
     def _sync_review(self) -> None:
         """读回 TUF 审核状态；未登录只提示，绝不修改本地记录。"""
 
+        if not allowed(self, "publish"):
+            return
         if self._busy:
             self.toast.show_message(
                 "当前有浏览器任务在执行，请稍后再同步审核状态", "warn", 6000
@@ -3778,6 +3941,8 @@ class MainWindow(QMainWindow):
     def _open_tuf_submission_list(self) -> None:
         """打开 TUF 只读投稿列表；不读也不写本地记录。"""
 
+        if not allowed(self, "publish"):
+            return
         if self._busy:
             self.toast.show_message(
                 "当前有浏览器任务正在执行，请稍后再查看 TUF 投稿记录", "warn", 6000
@@ -3806,6 +3971,8 @@ class MainWindow(QMainWindow):
         self._start_tuf_submission_list()
 
     def _start_tuf_submission_list(self) -> None:
+        if not allowed(self, "publish"):
+            return
         if self._busy:
             return
         self._busy = True
@@ -3878,6 +4045,8 @@ class MainWindow(QMainWindow):
         self._refresh_home()
 
     def _load_record(self, record: dict[str, Any]) -> None:
+        if not allowed(self, "publish"):
+            return
         draft = self._draft_from_record(record)
         current = replace(self.draft, updated_at="")
         empty = Draft(partition=self.settings.get("default_partition") or "单机游戏")
@@ -3996,7 +4165,8 @@ class MainWindow(QMainWindow):
         self._appearance_preview = None
         self._apply_theme()
         self.workspace.settings = self.settings
-        self.preview.settings = self.settings
+        if self._preview_page is not None:
+            self.preview.settings = self.settings
         self.workspace.refresh_snippets()
         self.workspace.set_publish_mode(self._publish_mode())
         self.toast.show_message("设置已保存", "ok")
@@ -4042,6 +4212,8 @@ class MainWindow(QMainWindow):
         self.toast.show_message("登录数据已清除，下次使用需要重新登录", "ok")
 
     def _start_umm_update(self, mirror: str) -> None:
+        if not allowed(self, "mods"):
+            return
         if self._umm_update_worker is not None:
             return
         worker = UmmUpdateWorker(mirror)
@@ -4077,6 +4249,8 @@ class MainWindow(QMainWindow):
 
     def _start_umm_action(self, action: str, payload: dict[str, Any]) -> None:
         """把模组页的文件操作放进后台线程，避免界面假死。"""
+        if not allowed(self, "mods"):
+            return
         if self._umm_action:
             self.toast.show_message("已有模组操作正在进行，请稍候", "warn")
             return
@@ -4557,6 +4731,8 @@ class MainWindow(QMainWindow):
         return True
 
     def _login_adofaitools(self) -> None:
+        if not allowed(self, "mods"):
+            return
         if self._busy or self._tools_login_worker is not None:
             self.toast.show_message("当前有浏览器任务在执行，请先等待它结束", "warn")
             return
@@ -4586,6 +4762,8 @@ class MainWindow(QMainWindow):
         self._on_browser_job_finished()
 
     def _load_adofaitools_mods(self, request: dict[str, Any]) -> None:
+        if not allowed(self, "mods"):
+            return
         request = dict(request)
         token = load_token(self.settings)
         if not token:
@@ -4608,6 +4786,8 @@ class MainWindow(QMainWindow):
         self.umm.set_tools_error(message, request)
 
     def _load_adofaitools_detail(self, item: dict[str, Any]) -> None:
+        if not allowed(self, "mods"):
+            return
         item = dict(item)
         token = load_token(self.settings)
         if not token:
@@ -4618,6 +4798,8 @@ class MainWindow(QMainWindow):
                            on_failed=lambda message: self.umm.set_tools_detail_error(message, item))
 
     def _download_adofaitools_mod(self, item: Any) -> None:
+        if not allowed(self, "mods"):
+            return
         token = load_token(self.settings)
         if not token:
             self.umm.set_tools_download_failed("请先登录 ADOFAI Tools")
@@ -4684,6 +4866,8 @@ class MainWindow(QMainWindow):
         已经在设置页时不重新 ``load()``，避免冲掉未保存的修改。
         """
 
+        if not allowed(self, "publish"):
+            return
         already_there = self.stack.currentWidget() is self.settings_page
         self._navigate("settings", reload_settings=not already_there)
         QTimer.singleShot(0, self.settings_page.focus_login_section)
@@ -4712,16 +4896,21 @@ class MainWindow(QMainWindow):
         return host, port, password
 
     def _obs_set_busy(self, busy: bool, text: str = "") -> None:
+        self._obs_active = busy or getattr(self, "_recording", False)
         self.settings_page.set_obs_busy(busy, text)
         self.home.set_obs_busy(busy)
 
     def _obs_test_connection(self) -> None:
+        if not allowed(self, "create"):
+            return
         self._obs_launch_timer.stop()
         host, port, password = self._obs_settings()
         self._obs_set_busy(True, "正在连接 OBS…")
         self._obs.test_connection(host, port, password)
 
     def _obs_launch(self) -> None:
+        if not allowed(self, "create"):
+            return
         if self._obs_launch_timer.isActive():
             self.toast.show_message("正在启动 OBS，请稍候…", "warn", 3000)
             return
@@ -4794,23 +4983,29 @@ class MainWindow(QMainWindow):
         self.toast.show_message("OBS 连接成功", "ok")
 
     def _obs_start_recording(self) -> None:
+        if not allowed(self, "create"):
+            return
         host, port, password = self._obs_settings()
         self._obs_set_busy(True, "正在请求 OBS 开始录制…")
         self._obs.start_recording(host, port, password)
 
     def _on_obs_record_started(self) -> None:
         self._obs_set_busy(False)
+        self._obs_active = self._recording = True
         self.settings_page.set_obs_recording(True)
         self.settings_page.set_obs_status("OBS 正在录制。", "ok")
         self.toast.show_message("OBS 已开始录制", "ok")
 
     def _obs_stop_recording(self) -> None:
+        if not allowed(self, "create"):
+            return
         host, port, password = self._obs_settings()
         self._obs_set_busy(True, "正在请求 OBS 停止录制…")
         self._obs.stop_recording(host, port, password)
 
     def _on_obs_record_stopped(self, path: str) -> None:
         self._obs_set_busy(False)
+        self._obs_active = self._recording = False
         self.settings_page.set_obs_recording(False)
         path = str(path or "").strip()
         if not path:
@@ -4834,11 +5029,14 @@ class MainWindow(QMainWindow):
 
     def _on_obs_failed(self, message: str) -> None:
         self._obs_set_busy(False)
+        self._obs_active = self._recording = False
         self.settings_page.set_obs_recording(False)
         self.settings_page.set_obs_status(message, "bad")
         self.toast.show_message(message, "bad", 8000)
 
     def _check_sav(self, path: str) -> None:
+        if not allowed(self, "online"):
+            return
         result = check_strict(path or None)
         self.settings_page.set_sav_result(result.message, result.strict)
         if result.strict:
@@ -5012,6 +5210,7 @@ class MainWindow(QMainWindow):
             theme_bus().changed.disconnect(self._on_theme_changed)
         except (RuntimeError, TypeError):
             pass
+        self.modules.shutdown()
         self._hotkey.stop()
         self._obs_launch_timer.stop()
         self._obs.close()

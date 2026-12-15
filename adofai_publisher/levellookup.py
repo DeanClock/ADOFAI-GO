@@ -14,6 +14,7 @@ import requests
 from .lookup_transport import TransportCancelled, TransportError
 
 from .archive_extract import (
+    MAX_ARCHIVE_BYTES,
     ArchiveDestinationConflict,
     ArchiveExtractionCancelled,
     ArchiveExtractionError,
@@ -352,8 +353,12 @@ class LevelLookup:
                 urlparse(str(getattr(response, "url", ""))).path,
             ).suffix.lower() in ARCHIVE_SUFFIXES
             if extract and archive_candidate:
+                if max(total_bytes, len(first)) > MAX_ARCHIVE_BYTES:
+                    raise LookupError("压缩包文件大小超过安全限制")
                 base = _extraction_base(dest, level, organize)
                 base.parent.mkdir(parents=True, exist_ok=True)
+                if total_bytes > shutil.disk_usage(base.parent).free:
+                    raise LookupError("下载目录空间不足，请释放空间后重试。")
                 candidate = base.parent / _safe_filename(
                     _render_filename(filename_template or FALLBACK_FILENAME, level),
                     level,
@@ -380,6 +385,8 @@ class LevelLookup:
                     _raise_if_cancelled(cancel_event)
                     if chunk:
                         total += len(chunk)
+                        if extract and archive_candidate and total > MAX_ARCHIVE_BYTES:
+                            raise LookupError("压缩包文件大小超过安全限制")
                         handle.write(chunk)
                     now = time.monotonic()
                     if callable(progress) and (

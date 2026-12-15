@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from .copy_snippets import default_copy_snippets, normalize_copy_snippets
+from .modules import default_module_preferences, module_preferences
 
 APP_NAME = "AdofaiTufBridge"
 
@@ -98,6 +99,7 @@ DEFAULT_DESC_TEMPLATE = (
 )
 
 DEFAULT_SETTINGS: dict[str, Any] = {
+    **default_module_preferences(),
     "theme": "dark",
     "text_scale": 100,
     "reduce_motion": False,
@@ -182,10 +184,13 @@ class Settings:
         self.load()
 
     def load(self) -> dict[str, Any]:
+        self.modules_damaged = False
+        preferences = default_module_preferences()
         if self.path.is_file():
             try:
                 raw = json.loads(self.path.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
+                    preferences, self.modules_damaged = module_preferences(raw)
                     self._data.update(raw)
                     # 旧版本残留或未来版本写入的未知键一律忽略，只保留当前设置项。
                     self._data = {
@@ -196,8 +201,11 @@ class Settings:
                     self._migrate_hotkey_default(raw)
                     self._migrate_publish_mode()
                     self._migrate_copy_snippets(raw)
+                else:
+                    self.modules_damaged = True
             except (OSError, ValueError):
-                pass
+                self.modules_damaged = True
+        self._data.update(preferences)
         self._data.update(normalize_appearance_values(self._data))
         return self._data
 
@@ -251,3 +259,5 @@ class Settings:
 
     def reset(self) -> None:
         self._data = dict(DEFAULT_SETTINGS)
+        self._data.update(default_module_preferences())
+        self.modules_damaged = False

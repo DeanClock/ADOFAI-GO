@@ -12,6 +12,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from . import __version__
 from .config import DEFAULT_SETTINGS, base_dir
+from .modules import module_preferences
 from .copy_snippets import normalize_copy_snippets
 from .download_tasks import DownloadTask, STATUS_PENDING
 from .level_library import _validate_library_payload
@@ -127,6 +128,8 @@ def _normalize_payload(item: BackupItem) -> Any:
         unknown = set(raw) - set(DEFAULT_SETTINGS)
         if unknown:
             raise UnsupportedBackupData("设置含本版本不认识的字段：" + "、".join(sorted(map(str, unknown))))
+        if module_preferences(raw)[1]:
+            raise UnsupportedBackupData("功能与个性化设置格式异常。")
         cleaned = {key: _without_sensitive(value) for key, value in raw.items()}
         for key in SENSITIVE_FIELDS:
             if key in raw:
