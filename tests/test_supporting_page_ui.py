@@ -56,7 +56,7 @@ def test_home_stat_cards_use_clear_cards_and_put_values_right(app):
     page = HomePage()
     expected = [
         ("本地谱面", "0"),
-        ("待投稿", "0"),
+        ("已匹配", "0"),
         ("已投稿", "0"),
         ("合集", "0"),
     ]
@@ -148,7 +148,7 @@ def test_home_recent_items_activate_from_keyboard(app):
     page = HomePage()
     record = {"title": "合成投稿"}
     chart = ChartItem(level=LevelInfo(tuf_id=1, song="合成谱面"), source="local")
-    page.set_data(local_count=1, matched_count=1, pending_count=1,
+    page.set_data(local_count=1, matched_count=1,
                   submitted_count=1, collection_count=0,
                   recent_records=[record], recent_charts=[chart])
     opened_records, opened_charts = [], []
@@ -230,7 +230,7 @@ def test_supporting_pages_fit_compact_width(app, tmp_path, scale):
         page.show()
         app.processEvents()
         assert page.width() == 800, (type(page).__name__, page.minimumSizeHint())
-    assert home._recent_layout.direction() == QBoxLayout.Direction.TopToBottom
+    assert home._card_rows[1].direction() == QBoxLayout.Direction.TopToBottom
     controls = [library.special_button, library.q_button, library.curation_button,
                 library.tags_button, library.reset_button, library.view_combo]
     rects = [QRect(control.mapTo(library, QPoint()), control.size()) for control in controls]

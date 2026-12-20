@@ -26,10 +26,11 @@ from .chart_library import ChartItem
 from .appearance import BackgroundWidget
 from ..continuation import ContinuationItem
 from ..download_tasks import ACTIVE_STATUSES, STATUS_CANCELLING, STATUS_PENDING
-from ..modules import ACTIONS, DEFAULT_ACTIONS, MAX_ACTIONS, MODULES
+from ..modules import ACTIONS, DEFAULT_ACTIONS, HOME_SECTIONS, MAX_ACTIONS, MODULES
 from .theme import metrics, text_scale, theme_bus
 from .widgets import Card
 from .wrapped_label import WrappedLabel
+from .home_guide import HomeGuide
 from .home_observatory import ObservatoryArt, LibraryOrbit, HomeEntryDelegate
 
 
@@ -75,6 +76,7 @@ class HomePage(QWidget):
     chartRequested = Signal(object)
     recordRequested = Signal(object)
     guideWorkspaceRequested = Signal()
+    guidePageRequested = Signal(str)
     obsLaunchRequested = Signal()
     obsSettingsRequested = Signal()
 
@@ -123,13 +125,33 @@ class HomePage(QWidget):
         eyebrow = QLabel("S T E L L A R   /   星轨观测台")
         eyebrow.setWordWrap(True)
         eyebrow.setObjectName("CardHint")
+        hero_text.addWidget(eyebrow)
         header = QHBoxLayout()
-        header.addWidget(eyebrow, 1)
+        self._shortcut_title = QLabel("常用操作")
+        self._shortcut_title.setObjectName("CardTitle")
+        header.addWidget(self._shortcut_title, 1)
+        self.guide_toggle = QPushButton("上手指引")
+        self.guide_toggle.setObjectName("GhostButton")
+        self.guide_toggle.setCheckable(True)
+        self.guide_toggle.toggled.connect(self._toggle_guide)
+        header.addWidget(self.guide_toggle)
         self.modules_button = QPushButton("功能与个性化")
         self.modules_button.setObjectName("GhostButton")
         self.modules_button.clicked.connect(lambda: self.actionRequested.emit("modules"))
         header.addWidget(self.modules_button)
-        hero_text.addLayout(header)
+        layout.addLayout(header)
+        self.guide_card = HomeGuide()
+        self.guide_card.actionRequested.connect(self.guidePageRequested.emit)
+        self.guide_workspace_button = self.guide_card.guide_workspace_button
+        self.guide_launch_button = self.guide_card.guide_launch_button
+        self.guide_obs_launch_button = self.guide_card.guide_obs_launch_button
+        self.guide_obs_settings_button = self.guide_card.guide_obs_settings_button
+        self.guide_workspace_button.clicked.connect(self.guideWorkspaceRequested.emit)
+        self.guide_launch_button.clicked.connect(self.launchGameRequested.emit)
+        self.guide_obs_launch_button.clicked.connect(self.obsLaunchRequested.emit)
+        self.guide_obs_settings_button.clicked.connect(self.obsSettingsRequested.emit)
+        self.guide_card.hide()
+        layout.addWidget(self.guide_card)
         greeting = QLabel(_greeting())
         greeting.setObjectName("HomeGreeting")
         subtitle = self.subtitle = QLabel()
@@ -141,29 +163,30 @@ class HomePage(QWidget):
         hero.addLayout(hero_text)
         self._action_grid = QGridLayout()
         self._action_grid.setSpacing(8)
-        hero.addLayout(self._action_grid)
+        layout.addLayout(self._action_grid)
         self._action_buttons = {}
         for key, title in ACTIONS.items():
             button = self._tool_button(title, title)
-            button.setParent(hero_content)
+            button.setParent(inner)
             button.hide()
             button.clicked.connect(lambda checked=False, action=key: self.actionRequested.emit(action))
             self._action_buttons[key] = button
         library = QHBoxLayout()
         library.setSpacing(16)
         self.library_orbit = LibraryOrbit()
+        self.library_orbit.hourChanged.connect(lambda: greeting.setText(_greeting()))
         library.addWidget(self.library_orbit)
         library_details = QVBoxLayout()
         library_details.setSpacing(5)
-        self.library_heading = WrappedLabel("已匹配 TUF 编号")
+        self.library_heading = WrappedLabel("本地谱面")
         self.library_heading.setObjectName("CardTitle")
         self.library_summary = WrappedLabel("还没有本地谱面，先导入喜欢的作品。")
         self.library_summary.setObjectName("CardHint")
-        self.library_unmatched = WrappedLabel("匹配 TUF 后可查看待投稿队列。")
-        self.library_unmatched.setObjectName("Muted")
+        self.submission_summary = WrappedLabel("")
+        self.submission_summary.setObjectName("Muted")
         library_details.addWidget(self.library_heading)
         library_details.addWidget(self.library_summary)
-        library_details.addWidget(self.library_unmatched)
+        library_details.addWidget(self.submission_summary)
         library.addLayout(library_details, 1)
         hero.addLayout(library)
         hero_actions = QBoxLayout(QBoxLayout.Direction.LeftToRight)
@@ -177,91 +200,10 @@ class HomePage(QWidget):
         hero_actions.addWidget(self.new_draft_button)
         hero_actions.addStretch(1)
         hero.addLayout(hero_actions)
-        self.pending_chip = QLabel("待投稿 0 张")
-        self.pending_chip.setObjectName("ChipWarn")
-        hero_actions.addWidget(self.pending_chip)
-        layout.addWidget(self.hero)
+        self._dashboard = QVBoxLayout()
+        self._dashboard.setSpacing(14)
+        layout.addLayout(self._dashboard)
         self.set_has_draft(False)
-
-        self.guide_card = Card(
-            "快速上手ADOFAI GO基础功能",
-            "先走最短流程：录制 → 工作台 → 文案与发布。其他功能以后再用也不迟。",
-        )
-        guide_steps = QBoxLayout(QBoxLayout.Direction.LeftToRight)
-        self._guide_steps = guide_steps
-        guide_steps.setSpacing(8)
-        guide_steps.addWidget(
-            self._guide_step(
-                "01",
-                "录制",
-                "直接用 OBS 手动录；也可以让工具启动 OBS，并在设置里配置联动。",
-            ),
-            1,
-        )
-        guide_steps.addWidget(
-            self._guide_step(
-                "02",
-                "工作台",
-                "先在「01 工作台」顶部选择双投或仅 B 站，再拖视频、绑定谱面、填判定。",
-            ),
-            1,
-        )
-        guide_steps.addWidget(
-            self._guide_step(
-                "03",
-                "文案与发布",
-                "在「01 工作台」第三阶段填写文案并直接发布，也可先去「02 文案预览」核对。",
-            ),
-            1,
-        )
-        self.guide_card.body.addLayout(guide_steps)
-
-        guide_note = QLabel(
-            "第一次发布前，先在「06 设置」登录 B 站和 TUF。"
-            "只想手动录制？不配置 OBS 也能正常用工作台。"
-        )
-        guide_note.setObjectName("CardHint")
-        guide_note.setWordWrap(True)
-        self.guide_card.body.addWidget(guide_note)
-
-        guide_actions = QBoxLayout(QBoxLayout.Direction.LeftToRight)
-        self._guide_actions = guide_actions
-        guide_actions.setSpacing(8)
-        self.guide_workspace_button = QPushButton("去工作台")
-        self.guide_workspace_button.setObjectName("PrimaryButton")
-        self.guide_workspace_button.clicked.connect(
-            lambda: self.guideWorkspaceRequested.emit()
-        )
-        self.guide_launch_button = QPushButton("打开 ADOFAI")
-        self.guide_launch_button.setToolTip(
-            "使用已保存的游戏目录启动游戏"
-        )
-        self.guide_launch_button.clicked.connect(
-            lambda: self.launchGameRequested.emit()
-        )
-        self.guide_obs_launch_button = QPushButton("启动 OBS")
-        self.guide_obs_launch_button.setToolTip(
-            "OBS 未运行时会启动它，随后在设置页自动测试连接"
-        )
-        self.guide_obs_launch_button.clicked.connect(
-            lambda: self.obsLaunchRequested.emit()
-        )
-        self.guide_obs_settings_button = QPushButton("OBS 设置")
-        self.guide_obs_settings_button.setObjectName("GhostButton")
-        self.guide_obs_settings_button.clicked.connect(
-            lambda: self.obsSettingsRequested.emit()
-        )
-        guide_actions.addWidget(self.guide_workspace_button)
-        guide_actions.addWidget(self.guide_launch_button)
-        guide_actions.addWidget(self.guide_obs_launch_button)
-        guide_actions.addWidget(self.guide_obs_settings_button)
-        guide_actions.addStretch(1)
-        self.guide_card.body.addLayout(guide_actions)
-        self.guide_toggle = QPushButton("展开完整上手指南")
-        self.guide_toggle.setObjectName("GhostButton")
-        self.guide_toggle.setCheckable(True)
-        self.guide_toggle.toggled.connect(self._toggle_guide)
-        self.guide_card.hide()
 
         stats = QGridLayout()
         self._stats_layout = stats
@@ -271,7 +213,7 @@ class HomePage(QWidget):
         self.stat_hints: dict[str, QLabel] = {}
         for key, title, hint in (
             ("local", "本地谱面", "导入与下载"),
-            ("pending", "待投稿", "已匹配 TUF、未投稿"),
+            ("matched", "已匹配", "已匹配的独立 TUF 编号"),
             ("submitted", "已投稿", "有投稿记录"),
             ("collections", "合集", "本地分类"),
         ):
@@ -300,7 +242,6 @@ class HomePage(QWidget):
             self.stat_hints[key] = hint_label
             self._stat_frames.append(frame)
             stats.addWidget(frame, 0, len(self._stat_frames) - 1)
-        layout.addLayout(stats)
 
         self.continuation_card = Card(
             "待续办",
@@ -326,14 +267,15 @@ class HomePage(QWidget):
         self.continuation_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.continuation_card.body.addWidget(self.continuation_list)
         self.continuation_card.body.addWidget(self.continuation_empty)
-        self._continuation_actions = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self._continuation_actions = QGridLayout()
         self.continuation_open_button = QPushButton("打开")
         self.continuation_cancel_button = QPushButton("取消下载")
         self.continuation_remove_button = QPushButton("从待续办移除")
         self.continuation_restore_button = QPushButton("恢复已移除项")
-        for button in (self.continuation_open_button, self.continuation_cancel_button,
-                       self.continuation_remove_button, self.continuation_restore_button):
-            self._continuation_actions.addWidget(button)
+        self._continuation_buttons = [
+            self.continuation_open_button, self.continuation_cancel_button,
+            self.continuation_remove_button, self.continuation_restore_button,
+        ]
         self.continuation_open_button.clicked.connect(self._open_selected_continuation)
         self.continuation_cancel_button.clicked.connect(
             lambda: self._emit_continuation_action(self.continuationCancelRequested))
@@ -347,10 +289,10 @@ class HomePage(QWidget):
         self._continuation_delete_shortcut = QShortcut(QKeySequence("Delete"), self.continuation_list)
         self._continuation_delete_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
         self._continuation_delete_shortcut.activated.connect(self._remove_selected_continuation)
-        layout.addWidget(self.continuation_card)
         self.set_continuation_items([])
 
         tools = self.tools_card = Card("快捷工具")
+        self._group_rows = []
         tool_grid = QGridLayout()
         self._tool_grid = tool_grid
         self._tool_groups: list[QWidget] = []
@@ -397,13 +339,14 @@ class HomePage(QWidget):
             label = QLabel(title)
             label.setObjectName("Muted")
             group_layout.addWidget(label)
+            row = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+            row.setSpacing(8)
             for button_index in indexes:
-                group_layout.addWidget(buttons[button_index])
-            group_layout.addStretch(1)
+                row.addWidget(buttons[button_index], 1)
+            group_layout.addLayout(row)
+            self._group_rows.append(row)
             self._tool_groups.append(group)
             tool_grid.addWidget(group, 0, index)
-        for col in range(3):
-            tool_grid.setColumnStretch(col, 1)
         tools.body.addLayout(tool_grid)
         self.more_tools_button = QPushButton("更多工具")
         self.more_tools_button.setObjectName("GhostButton")
@@ -419,10 +362,7 @@ class HomePage(QWidget):
             self._more_actions.append((action, required))
         self.more_tools_button.setMenu(more_tools)
         tools.body.addWidget(self.more_tools_button, 0, Qt.AlignmentFlag.AlignLeft)
-
-        recent = QBoxLayout(QBoxLayout.Direction.LeftToRight)
-        self._recent_layout = recent
-        recent.setSpacing(12)
+        tools.body.addStretch(1)
 
         records_card = Card("投稿足迹", "最近投稿 · 按 Enter 或双击载入到工作台。")
         self.records_card = records_card
@@ -438,7 +378,6 @@ class HomePage(QWidget):
         self.recent_records.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
         self.recent_records.itemActivated.connect(self._open_record)
         records_card.body.addWidget(self.recent_records, 1)
-        recent.addWidget(records_card, 1)
 
         charts_card = Card("最近入库", "最近谱面 · 按 Enter 或双击查看详情。")
         self.charts_card = charts_card
@@ -454,17 +393,19 @@ class HomePage(QWidget):
         self.recent_charts.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
         self.recent_charts.itemActivated.connect(self._open_chart)
         charts_card.body.addWidget(self.recent_charts, 1)
-        recent.addWidget(charts_card, 1)
-
-        layout.addLayout(recent)
-        layout.addWidget(tools)
-        layout.addWidget(self.guide_toggle, 0, Qt.AlignmentFlag.AlignLeft)
-        layout.addWidget(self.guide_card)
+        self._cards = {
+            "tasks": self.continuation_card, "tools": tools,
+            "records": records_card, "charts": charts_card,
+        }
+        self._card_rows = [QBoxLayout(QBoxLayout.Direction.LeftToRight) for _ in self._cards]
+        for row in self._card_rows:
+            row.setSpacing(12)
         layout.addStretch(1)
         theme_bus().changed.connect(self._reflow_layouts)
         self.set_modules(MODULES.keys(), DEFAULT_ACTIONS)
 
-    def set_modules(self, enabled: Set[str], actions: Iterable[str]) -> None:
+    def set_modules(self, enabled: Set[str], actions: Iterable[str], *,
+                    home_order=tuple(HOME_SECTIONS), hidden_sections=()) -> None:
         """快捷操作和待续办数据均由主窗口按当前配置筛选。"""
         local = "local" in enabled
         online = "online" in enabled
@@ -483,23 +424,22 @@ class HomePage(QWidget):
         for button in self._shortcuts:
             QWidget.setTabOrder(previous, button)
             previous = button
-        for widget in (self.library_orbit, self.library_heading, self.library_summary):
+        for widget in (self.library_heading, self.library_summary):
             widget.setVisible(local)
-        self.library_unmatched.setVisible(queue)
-        self.pending_chip.setVisible(queue)
+        self.submission_summary.setVisible(queue)
         self.resume_draft_button.setVisible(create)
         self.new_draft_button.setVisible(create)
         self.resume_draft_button.setText("继续当前投稿" if publish else "继续当前草稿")
         self.new_draft_button.setText("新建投稿" if publish else "新建草稿")
-        self.continuation_card.setVisible(create or online or not enabled)
-        self.records_card.setVisible(publish)
-        self.charts_card.setVisible(local)
-        self.guide_toggle.setVisible(publish)
-        self.guide_card.setVisible(publish and self.guide_toggle.isChecked())
-        self.guide_launch_button.setVisible(local)
+        self.guide_card.set_modules(enabled)
+        has_guide = local or online or create or mods
+        self.guide_toggle.setVisible(has_guide)
+        if not has_guide:
+            self.guide_toggle.setChecked(False)
+        self._shortcut_title.setText("常用操作" if keys else "我的首页")
         self._visible_stats = [
             self.stat_values[key].parentWidget()
-            for key, visible in (("local", local), ("pending", queue),
+            for key, visible in (("local", local), ("matched", local),
                                  ("submitted", publish), ("collections", local))
             if visible
         ]
@@ -514,8 +454,42 @@ class HomePage(QWidget):
         for action, required in self._more_actions:
             action.setVisible(required <= enabled)
         self.more_tools_button.setVisible(local or online)
-        self.tools_card.setVisible(bool(self._visible_groups))
+        available = {
+            "hero": True, "stats": bool(self._visible_stats),
+            "tasks": create or online or not enabled, "tools": bool(self._visible_groups),
+            "records": publish, "charts": local,
+        }
+        self._arrange_sections([key for key in home_order
+                                if available[key] and key not in hidden_sections])
         self._reflow_layouts()
+
+    def _arrange_sections(self, keys: list[str]) -> None:
+        # 只重排原控件，保留选中项、连接和滚动位置。
+        while self._dashboard.count():
+            self._dashboard.takeAt(0)
+        for row in self._card_rows:
+            while row.count():
+                row.takeAt(0)
+        self.hero.setVisible("hero" in keys)
+        if "stats" not in keys:
+            self._visible_stats = []
+        for key, card in self._cards.items():
+            card.setVisible(key in keys)
+
+        rows = iter(self._card_rows)
+        row = None
+        for key in keys:
+            if key == "hero":
+                self._dashboard.addWidget(self.hero)
+                row = None
+            elif key == "stats":
+                self._dashboard.addLayout(self._stats_layout)
+                row = None
+            else:
+                if row is None or row.count() == 2:
+                    row = next(rows)
+                    self._dashboard.addLayout(row)
+                row.addWidget(self._cards[key], 1)
 
     def set_has_draft(self, has_draft: bool) -> None:
         self.resume_draft_button.setEnabled(bool(has_draft))
@@ -532,14 +506,15 @@ class HomePage(QWidget):
 
     def _toggle_guide(self, expanded: bool) -> None:
         self.guide_card.setVisible(expanded)
-        self.guide_toggle.setText("收起完整上手指南" if expanded else "展开完整上手指南")
+        self.guide_toggle.setText("收起指引" if expanded else "上手指引")
 
     def resizeEvent(self, event: Any) -> None:
         super().resizeEvent(event)
         self._reflow_layouts()
 
     @staticmethod
-    def _pack_grid(grid: QGridLayout, items: list[QWidget], limit: int) -> None:
+    def _pack_grid(grid: QGridLayout, items: list[QWidget], limit: int, *,
+                   fill_last: bool = False) -> None:
         while grid.count():
             widget = grid.takeAt(0).widget()
             if widget not in items:
@@ -548,18 +523,23 @@ class HomePage(QWidget):
         for column in range(max(grid.columnCount(), columns)):
             grid.setColumnStretch(column, int(column < columns))
         for index, widget in enumerate(items):
-            grid.addWidget(widget, index // columns, index % columns)
+            column = index % columns
+            span = columns - column if fill_last and index == len(items) - 1 else 1
+            grid.addWidget(widget, index // columns, column, 1, span)
             widget.show()
 
     def _reflow_layouts(self) -> None:
         compact = self.width() < 900 * text_scale() / 100
         direction = (QBoxLayout.Direction.TopToBottom if compact
                      else QBoxLayout.Direction.LeftToRight)
-        self._recent_layout.setDirection(direction)
-        self._guide_steps.setDirection(direction)
-        self._guide_actions.setDirection(direction)
+        for row in self._card_rows:
+            row.setDirection(direction)
+        narrow = self.width() < 530 * text_scale() / 100
         self._hero_actions.setDirection(direction)
-        self._continuation_actions.setDirection(direction)
+        for row in self._group_rows:
+            row.setDirection(QBoxLayout.Direction.TopToBottom if narrow
+                             else QBoxLayout.Direction.LeftToRight)
+        self._pack_grid(self._continuation_actions, self._continuation_buttons, 1 if narrow else 2)
         self._hero_grid.removeWidget(self.observatory)
         if compact:
             self._hero_grid.addWidget(self.observatory, 1, 0)
@@ -567,10 +547,11 @@ class HomePage(QWidget):
             self._hero_grid.addWidget(self.observatory, 0, 1)
         self._hero_grid.setColumnStretch(0, 1 if compact else 3)
         self._hero_grid.setColumnStretch(1, 0 if compact else 2)
-        columns = 1 if self.width() < 530 * text_scale() / 100 else (2 if compact else 4)
-        self._pack_grid(self._action_grid, self._shortcuts, min(columns, 2))
-        self._pack_grid(self._stats_layout, self._visible_stats, columns)
-        self._pack_grid(self._tool_grid, self._visible_groups, 1 if compact else 3)
+        columns = 1 if narrow else (2 if compact else 4)
+        shortcuts = 3 if columns == 4 and len(self._shortcuts) > 4 else columns
+        self._pack_grid(self._action_grid, self._shortcuts, shortcuts)
+        self._pack_grid(self._stats_layout, self._visible_stats, columns, fill_last=True)
+        self._pack_grid(self._tool_grid, self._visible_groups, 1)
         for view in (self.recent_records, self.recent_charts):
             view.setFixedHeight(round(210 * text_scale() / 100))
             view.doItemsLayout()
@@ -649,25 +630,6 @@ class HomePage(QWidget):
         button.setCursor(Qt.CursorShape.PointingHandCursor)
         return button
 
-    @staticmethod
-    def _guide_step(number: str, title: str, text: str) -> QFrame:
-        frame = QFrame()
-        frame.setObjectName("GuideStep")
-        box = QVBoxLayout(frame)
-        box.setContentsMargins(14, 12, 14, 12)
-        box.setSpacing(3)
-        number_label = QLabel(number)
-        number_label.setObjectName("GuideStepNumber")
-        title_label = QLabel(title)
-        title_label.setObjectName("GuideStepTitle")
-        text_label = QLabel(text)
-        text_label.setObjectName("GuideStepText")
-        text_label.setWordWrap(True)
-        box.addWidget(number_label)
-        box.addWidget(title_label)
-        box.addWidget(text_label)
-        return frame
-
     def set_obs_busy(self, busy: bool) -> None:
         self.guide_obs_launch_button.setEnabled(not busy)
 
@@ -676,7 +638,6 @@ class HomePage(QWidget):
         *,
         local_count: int,
         matched_count: int,
-        pending_count: int,
         submitted_count: int,
         collection_count: int,
         recent_records: list[dict[str, Any]],
@@ -686,23 +647,15 @@ class HomePage(QWidget):
         self.set_continuation_items(continuation_items)
         self.stat_values["local"].setText(str(local_count))
         self.stat_hints["local"].setText(f"已匹配 {matched_count}")
-        self.stat_values["pending"].setText(str(pending_count))
+        self.stat_values["matched"].setText(str(matched_count))
         self.stat_values["submitted"].setText(str(submitted_count))
         self.stat_values["collections"].setText(str(collection_count))
-        self.pending_chip.setText(f"待投稿 {pending_count} 张")
-        self.library_orbit.set_counts(local_count, matched_count)
-        local = self.library_orbit.local
-        matched = self.library_orbit.matched
         self.library_summary.setText(
-            f"{matched} 个独立编号 · {local} 张本地谱面" if local
+            f"{local_count} 张本地谱面 · {matched_count} 个独立编号" if local_count
             else "还没有本地谱面，先导入喜欢的作品。"
         )
-        self.library_unmatched.setText(
-            f"待投稿 {pending_count} 张 · 合集 {collection_count} 个" if local
-            else "匹配 TUF 后可查看待投稿队列。"
-        )
-        self.queue_tool.setText(
-            f"待投稿队列 · {pending_count}" if pending_count else "待投稿队列"
+        self.submission_summary.setText(
+            f"已投稿 {submitted_count} 张 · 合集 {collection_count} 个"
         )
 
         self.recent_records.clear()

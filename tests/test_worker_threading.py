@@ -9,6 +9,7 @@ PySide6 里把 QThread 内 QObject 的信号连到 lambda 时，lambda 在**发�
 import logging
 import os
 import threading
+import time
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("ADOFAI_NO_AUTOLOGIN", "1")
@@ -58,9 +59,14 @@ class _Marker(QObject):
 
 
 def _wait_for_thread(thread, timeout: int = 5000) -> None:
-    """等后台 QThread 结束，跑真实事件循环，不按固定时长 sleep。"""
+    """处理 Qt 事件并让 Python worker 有机会执行，沿用原超时。"""
     spy = QSignalSpy(thread.finished)
-    assert spy.wait(timeout), "后台线程没有在超时前结束"
+    deadline = time.monotonic() + timeout / 1000
+    while not spy.count() and time.monotonic() < deadline:
+        QApplication.processEvents()
+        time.sleep(0.001)
+    assert spy.count() == 1, "后台线程没有在超时前结束"
+    assert thread.wait(max(0, int((deadline - time.monotonic()) * 1000)))
 
 
 def _marker_count(spy, timeout: int = 5000) -> int:
@@ -72,7 +78,10 @@ def _marker_count(spy, timeout: int = 5000) -> int:
 
 def _make_window(app, tmp_path, monkeypatch):
     monkeypatch.setenv("ADOFAI_TUF_HOME", str(tmp_path))
-    window = MainWindow(Settings(tmp_path / "settings.json"))
+    settings = Settings(tmp_path / "settings.json")
+    # 等待模拟任务时会处理 Qt 定时器，避免同时启动无关的更新线程。
+    settings.set("auto_check_updates", False)
+    window = MainWindow(settings)
     task = window._download_queue.add(
         LevelInfo(tuf_id=9001, song="ThreadBoundary", charter="C", difficulty="P10")
     )

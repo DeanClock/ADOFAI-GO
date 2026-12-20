@@ -24,7 +24,7 @@ def home(tmp_path, monkeypatch):
 def test_all_disabled_keeps_tasks_and_management(home):
     home.guide_toggle.click()
     home.set_modules(set(), [])
-    for widget in (home.library_orbit, home.new_draft_button, home.pending_chip,
+    for widget in (home.library_heading, home.new_draft_button, home.submission_summary,
                    home.records_card, home.charts_card, home.guide_card,
                    home.guide_toggle, home.more_tools_button, home.launch_tool):
         assert not widget.isVisible()
@@ -48,12 +48,12 @@ def test_local_and_online_reflow_and_restore(home, theme, scale):
     assert [a.text() for a in home.more_tools_button.menu().actions() if a.isVisible()] == ["谱面分析"]
     assert not home.library_heading.isVisible()
     home.set_modules({"local", "online"}, ["settings", "library", "online"])
-    home.set_data(local_count=2, matched_count=1, pending_count=1, submitted_count=1,
+    home.set_data(local_count=2, matched_count=1, submitted_count=1,
                   collection_count=1, recent_records=[{"title": "合成记录"}], recent_charts=[])
-    assert home.library_orbit.isVisible() and not home.library_unmatched.isVisible()
+    assert home.library_orbit.isVisible() and not home.submission_summary.isVisible()
     assert not home.records_card.isVisible() and not home.queue_tool.isVisible()
     assert home.more_tools_button.isVisible()
-    assert home._stats_layout.count() == 2
+    assert home._stats_layout.count() == 3
     for width, height in ((1280, 860), (960, 640), (600, 640), (1280, 860)):
         home.resize(width, height)
         for _ in range(4):
@@ -97,5 +97,35 @@ def test_player_and_creator_presets(home):
     home.set_has_draft(True)
     assert home.resume_draft_button.isVisible() and home.resume_draft_button.isEnabled()
     assert home.new_draft_button.text() == "新建草稿"
-    assert not home.records_card.isVisible() and not home.guide_toggle.isVisible()
-    assert not home.queue_tool.isVisible() and not home.pending_chip.isVisible()
+    assert not home.records_card.isVisible() and home.guide_toggle.isVisible()
+    home.guide_toggle.click()
+    home.guide_card._tabs["创作"].click()
+    assert home.guide_workspace_button.isVisible()
+    assert not home.guide_card._navigation["settings"].isVisible()
+    assert "投稿" not in home.guide_card._steps.text()
+    assert not home.queue_tool.isVisible() and not home.submission_summary.isVisible()
+
+@pytest.mark.parametrize("theme,scale", [("dark", 100), ("light", 125)])
+def test_dashboard_edges_and_navigation_order(home, theme, scale):
+    apply_appearance({"theme": theme, "text_scale": scale}, QApplication.instance())
+    home.guide_toggle.click()
+    for width in (1280, 960, 600, 1280):
+        home.resize(width, 860)
+        for _ in range(5):
+            QApplication.processEvents()
+        assert home.findChild(QScrollArea).horizontalScrollBar().maximum() == 0
+        assert home.guide_toggle.y() < home.guide_card.y() < home._shortcuts[0].y() < home.hero.y()
+        assert home.guide_card.width() == home.hero.width()
+        for left, right in ((home.continuation_card, home.tools_card),
+                            (home.records_card, home.charts_card)):
+            assert left.x() == home.hero.x()
+            assert right.geometry().right() == home.hero.geometry().right()
+            if width >= 900 * scale / 100:
+                assert left.y() == right.y()
+                assert left.geometry().bottom() == right.geometry().bottom()
+                assert abs(left.width() - right.width()) <= 1
+            else:
+                assert left.geometry().bottom() < right.y()
+                assert left.width() == right.width() == home.hero.width()
+        assert home.tools_card.x() == home.charts_card.x()
+        assert home.continuation_card.width() == home.records_card.width()

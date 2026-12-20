@@ -4,7 +4,7 @@ from __future__ import annotations
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QMessageBox
 
-from ..modules import ModuleManager
+from ..modules import ModuleManager, action_available
 from .module_dialog import ModuleDialog
 
 
@@ -19,7 +19,8 @@ def choose_initial_modules(settings):
     dialog = ModuleDialog(manager.enabled, manager.actions, onboarding=True)
     while dialog.exec():
         try:
-            manager.apply(dialog.enabled, dialog.actions)
+            manager.apply(dialog.enabled, dialog.actions, nav_order=dialog.nav_order,
+                          home_order=dialog.home_order, hidden_sections=dialog.hidden_sections)
         except (OSError, ValueError) as exc:
             QMessageBox.warning(dialog, "功能设置未保存", str(exc))
         else:
@@ -49,17 +50,22 @@ class ModuleControl:
     def _apply_module_views(self):
         enabled = self.modules.enabled
         pages = self.modules.available_pages()
+        self.sidebar.set_order(self.modules.nav_order)
         for key, button in self.nav_buttons.items():
             button.setVisible(key in pages)
         self._accounts.setVisible("publish" in enabled)
-        self.workspace.set_modules(enabled)
-        self.library.set_modules(enabled)
+        if self._workspace_page is not None:
+            self._workspace_page.set_modules(enabled)
+        if self._library_page is not None:
+            self._library_page.set_modules(enabled)
         self.settings_page.set_modules(enabled)
         if self._preview_page is not None:
             self._preview_page.set_modules(enabled)
         if self._umm_page is not None:
             self.umm.set_local_enabled("local" in enabled)
-        self.home.set_modules(enabled, self.modules.available_actions())
+        self.home.set_modules(enabled, self.modules.available_actions(),
+                              home_order=self.modules.home_order,
+                              hidden_sections=self.modules.hidden_sections)
         if self.stack.currentWidget() not in [self.pages[key] for key in pages]:
             self._navigate("home")
         for key, page in self.pages.items():
@@ -68,6 +74,17 @@ class ModuleControl:
                 break
         self._reload_hotkey()
         self._refresh_home()
+
+    def _guide_page(self, action):
+        # 上手路线不要求固定快捷操作，只能导航到已启用的页面。
+        if action not in {"library", "online", "mods", "preview", "settings"}:
+            return
+        if not action_available(action, self.modules.enabled):
+            return
+        if action in ("library", "online"):
+            self.open_page("library", "local" if action == "library" else "online")
+        else:
+            self._navigate("umm" if action == "mods" else action)
 
     def _module_action(self, action):
         if action == "modules":
@@ -87,11 +104,15 @@ class ModuleControl:
         if self._stopping_modules:
             self.toast.show_message("正在等待任务退出，请稍候。", "warn")
             return
-        dialog = ModuleDialog(self.modules.enabled, self.modules.actions, self)
+        dialog = ModuleDialog(self.modules.enabled, self.modules.actions, self,
+                              nav_order=self.modules.nav_order, home_order=self.modules.home_order,
+                              hidden_sections=self.modules.hidden_sections)
         if dialog.exec():
-            self._change_modules(dialog.enabled, dialog.actions)
+            self._change_modules(dialog.enabled, dialog.actions, nav_order=dialog.nav_order,
+                                 home_order=dialog.home_order, hidden_sections=dialog.hidden_sections)
 
-    def _change_modules(self, enabled, actions):
+    def _change_modules(self, enabled, actions, *, nav_order=None, home_order=None,
+                        hidden_sections=None):
         removed = self.modules.enabled.difference(enabled)
         if self._stopping_modules or self._closing:
             return
@@ -130,7 +151,8 @@ class ModuleControl:
                 return
             self._stopping_modules = frozenset()
             try:
-                self.modules.apply(enabled, actions)
+                self.modules.apply(enabled, actions, nav_order=nav_order,
+                                   home_order=home_order, hidden_sections=hidden_sections)
             except (OSError, ValueError) as exc:
                 QMessageBox.warning(self, "功能设置未保存", str(exc))
                 return

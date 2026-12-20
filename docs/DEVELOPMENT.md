@@ -55,7 +55,11 @@ adofai_publisher/
   obs_launcher.py      # 查找并启动 OBS
   obs_ws.py            # OBS WebSocket v5 客户端
   umm.py               # UMM 本体安装 / 卸载与 mod 管理
-  updates.py           # GitHub Release 更新检查
+  updates.py           # 官方双源更新检查及自定义 GitHub 仓库
+  cnb_manifest.py      # 公开版本清单与固定附件地址
+  cnb_http.py          # 无凭据请求和受限跳转
+  cnb_update.py        # 国内下载、同版 GitHub 回退和程序复核
+  tool_update_zip.py   # 流式核验分发 ZIP，只提取根目录程序
   self_update.py       # 应用内下载、SHA256 校验与退出后替换
   child_process.py     # 启动外部程序时的干净环境变量
   resources.py         # 图标等打包资源路径
@@ -129,10 +133,14 @@ python run.py --page styleguide    # 隐藏样张页，集中展示全部控件�
 .\tools\preview_ui.cmd --page workspace --stage publish
 .\tools\preview_ui.cmd --page settings --tab appearance
 .\tools\preview_ui.cmd --page settings --tab about
+.\tools\preview_ui.cmd --page home --scenario help
+.\tools\preview_ui.cmd --page home --modules
 ```
 
 每次启动都会新建独立临时资料，保存外观只影响该次验收目录。可通过 `--theme light`、
 `--text-scale 200`、`--size 960x640` 检查不同布局。正常日用启动继续使用根目录 `run.cmd`。
+
+帮助预览使用真实模板和剪贴板，点复制会改写剪贴板内容，外部链接不会打开。「选择常用功能」预览仅保存合成资料，选择方案后可进入主窗口按 F1 核对当前页面标签。
 
 反馈修复提供以下可交互的离线场景：
 
@@ -286,7 +294,7 @@ $env:ADOFAI_UPDATE_INSTALL_TARGET = Join-Path $demo "target.exe"
 python run.py --page settings
 ```
 
-在「设置 → 软件更新」点击「检查更新 → 下载并安装更新」。下载完成后关闭主窗口：
+在「设置 → 更新与关于 → 软件更新」点击「检查更新 → 下载并安装更新」。下载完成后关闭主窗口：
 「取消」应返回应用，「否」应退出但保留包；重新打开后选择「是」应先校验，再等待助手
 确认接管，之后才退出。安装后检查假目标：
 
@@ -296,6 +304,21 @@ python tools/update_demo.py --out "$demo" --check
 
 应显示「替换成功」，并保留 `target.exe.old`。再次运行源码入口应显示本次安装结果。
 验收结束后关闭这个终端，避免将测试环境变量带入正常启动。不要将测试目标设为真实程序。
+
+### 国内更新与同版回退的离线验收
+
+在项目根目录分别运行以下命令。两个独立进程使用合成资料，禁用外部链接和真实网络传输。请勿设置真实安装目标。
+
+```powershell
+python tools/preview_ui.py --page settings --tab about --scenario cnb-update
+python tools/preview_ui.py --page settings --tab about --scenario cnb-fallback
+```
+
+两种场景都会显示合成新版。点击「下载并安装更新」，进度出现后可以取消，再次下载应能通过校验。第一种场景从模拟 CNB 获取 ZIP，第二种模拟附件服务不可用，改从 GitHub 取得同版 EXE。核对完成提示中的来源。源码预览不会替换当前程序。
+
+官方仓库使用 CNB 的 `main/update.json`。清单为不超过 64 KiB 的 UTF-8 JSON，对象字段为整数 `schema`（当前为 1）、三段数字字符串 `version`、中文纯文本 `notes`、ZIP 字节数 `size`、ZIP 摘要 `sha256` 及程序摘要 `exe_sha256`。两项摘要均为小写十六进制 SHA256。下载地址根据固定仓库及版本生成，不接受清单内指定的任意地址。
+
+国内源没有可用新版时会核对 GitHub。已选择国内版本后，传输不可用才尝试同版 GitHub EXE。独立从 GitHub 检查到的官方版本须提供程序摘要或同名校验文件，两者都存在时必须一致，否则停止自动安装并保留手动下载入口。取消、非预期跳转、长度或摘要校验失败会停止下载。ZIP 内的 `portable.txt` 不会写入安装目录。自定义仓库和既有本地假目标入口不经过国内源。
 
 ---
 

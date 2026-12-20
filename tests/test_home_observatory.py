@@ -24,7 +24,7 @@ def populate(page):
     records = [{"title": f"{index} " + "LongUnbrokenSyntheticSong"*8,
                 "created_at": "2026-12-12T12:00", "bvid": "BV_SYNTHETIC"}
                for index in range(30)]
-    page.set_data(local_count=12, matched_count=4, pending_count=3,
+    page.set_data(local_count=12, matched_count=4,
                   submitted_count=1, collection_count=2,
                   recent_records=records, recent_charts=[])
     return records
@@ -49,8 +49,8 @@ def test_home_long_overflow_records_last_keyboard_activation_and_bounds(app, the
     scroll = page.findChild(QScrollArea)
     for card in (page.hero, page.records_card, page.charts_card):
         assert card.geometry().right() < scroll.widget().width()
-    assert page.library_orbit.matched == 4
-    assert page.library_heading.text() == "已匹配 TUF 编号"
+    assert page.stat_values["matched"].text() == "4"
+    assert page.library_heading.text() == "本地谱面"
     assert "4 个独立编号" in page.library_summary.text()
     assert "%" not in page.library_summary.text()
     opened = []
@@ -64,7 +64,7 @@ def test_home_long_overflow_records_last_keyboard_activation_and_bounds(app, the
     app.processEvents()
     page.resize(*size)
     app.processEvents()
-    assert page.hero.width() == page.records_card.width() if page._recent_layout.direction() == page._recent_layout.Direction.TopToBottom else page.records_card.width() == page.charts_card.width()
+    assert page.hero.width() == page.records_card.width() if page._card_rows[1].direction() == page._card_rows[1].Direction.TopToBottom else page.records_card.width() == page.charts_card.width()
     page.close()
     page.deleteLater()
     app.processEvents()

@@ -18,6 +18,54 @@ class Interrupted(BaseException):
     pass
 
 
+@pytest.mark.parametrize("code, failures, attempts", [(5, 1, 2), (32, 2, 3), (33, 9, 4), (87, 1, 1)])
+def test_manifest_replace_retry_is_bounded(tmp_path, monkeypatch, code, failures, attempts):
+    path = tmp_path / "manifest.json"
+    path.write_text("{}", encoding="utf-8")
+    original = Path.replace
+    calls = []
+
+    def replace(source, target):
+        calls.append(target)
+        assert path.read_text(encoding="utf-8") == "{}"
+        if len(calls) <= failures:
+            error = PermissionError("synthetic lock")
+            error.winerror = code
+            raise error
+        return original(source, target)
+
+    monkeypatch.setattr(Path, "replace", replace)
+    if failures >= attempts:
+        with pytest.raises(PermissionError, match="synthetic lock"):
+            organizer._write_json(path, {"ok": True})
+        assert path.read_text(encoding="utf-8") == "{}"
+    else:
+        organizer._write_json(path, {"ok": True})
+        assert json.loads(path.read_text(encoding="utf-8")) == {"ok": True}
+    assert calls == [path] * attempts
+
+
+@pytest.mark.parametrize("changed", ["source", "target", "new_target"])
+def test_manifest_retry_stops_on_change(tmp_path, monkeypatch, changed):
+    path = tmp_path / "manifest.json"
+    if changed != "new_target":
+        path.write_text("{}", encoding="utf-8")
+    calls = []
+
+    def replace(source, target):
+        calls.append(target)
+        (source if changed == "source" else target).write_bytes(b"other")
+        error = PermissionError("synthetic lock")
+        error.winerror = 5
+        raise error
+
+    monkeypatch.setattr(Path, "replace", replace)
+    with pytest.raises(PermissionError, match="synthetic lock"):
+        organizer._write_json(path, {"ok": True})
+    assert calls == [path]
+    assert path.read_bytes() == (b"{}" if changed == "source" else b"other")
+
+
 def add_archive(db, root, relative="Incoming/Song.zip", song="Song", tuf_id=None):
     archive = root / relative
     archive.parent.mkdir(parents=True, exist_ok=True)

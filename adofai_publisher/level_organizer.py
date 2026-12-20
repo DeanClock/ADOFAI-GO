@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import shutil
+import time
 import uuid
 import zipfile
 from copy import deepcopy
@@ -190,6 +191,14 @@ def infer_organize_root(entries: list[dict[str, Any]]) -> Path | None:
     return result
 
 
+def _journal_file_state(path: Path) -> tuple[int, ...] | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_suffix(path.suffix + ".tmp")
@@ -197,7 +206,18 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
         json.dumps(payload, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
-    temp.replace(path)
+    # Windows 短时占用时只重试同一份记录的替换，不重复整理或撤销操作。
+    before = _journal_file_state(temp), _journal_file_state(path)
+    for delay in (0.02, 0.05, 0.1, None):
+        try:
+            temp.replace(path)
+            return
+        except PermissionError as exc:
+            if delay is None or getattr(exc, "winerror", None) not in (5, 32, 33):
+                raise
+            time.sleep(delay)
+            if before[0] is None or before != (_journal_file_state(temp), _journal_file_state(path)):
+                raise
 
 
 def _safe_chain(path: Path) -> None:

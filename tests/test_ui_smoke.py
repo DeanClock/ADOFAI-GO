@@ -61,13 +61,14 @@ from adofai_publisher.ui.organize_history import OrganizeHistoryDialog
 
 
 def _wait_for_thread(thread, timeout: int = 5000) -> None:
-    """等后台 QThread 收尾，不按固定时长 sleep。
-
-    ``QSignalSpy.wait`` 在超时前跑真实事件循环，主线程仍会处理 ``quit`` 与
-    ``singleShot(0)`` 回调；线程一结束就返回，不会因机器慢而误判。
-    """
+    """同时让 Python worker 获得 GIL、让主线程处理 quit 和回调。"""
     spy = QSignalSpy(thread.finished)
-    assert spy.wait(timeout), "后台线程没有在超时前结束"
+    deadline = time.monotonic() + timeout / 1000
+    while not spy.count() and time.monotonic() < deadline:
+        QApplication.processEvents()
+        time.sleep(0.001)
+    assert spy.count() == 1, "后台线程没有在超时前结束"
+    assert thread.wait(max(0, int((deadline - time.monotonic()) * 1000)))
 
 
 def test_qss_color_uses_argb_order():
@@ -1133,25 +1134,21 @@ def test_home_page_guide_launch_button_order_and_signal():
     from adofai_publisher.ui.home_page import HomePage
 
     page = HomePage()
-    actions = next(
-        layout
-        for layout in (
-            page.guide_card.body.itemAt(index).layout()
-            for index in range(page.guide_card.body.count())
-        )
-        if layout is not None and layout.indexOf(page.guide_workspace_button) >= 0
-    )
-    ordered = [
-        actions.itemAt(index).widget()
-        for index in range(actions.count())
-        if actions.itemAt(index).widget() is not None
+    page.guide_toggle.click()
+    guide = page.guide_card
+
+    def ordered():
+        return [guide._actions.itemAt(i).widget() for i in range(guide._actions.count())]
+
+    assert ordered() == [
+        guide._navigation["library"], guide._navigation["mods"], page.guide_launch_button,
     ]
-    assert ordered == [
-        page.guide_workspace_button,
-        page.guide_launch_button,
-        page.guide_obs_launch_button,
-        page.guide_obs_settings_button,
+    guide._tabs["创作"].click()
+    assert ordered() == [
+        page.guide_workspace_button, guide._navigation["preview"],
+        page.guide_obs_settings_button, page.guide_obs_launch_button, guide._navigation["settings"],
     ]
+    guide._tabs["游玩"].click()
     assert page.guide_launch_button.text() == "打开 ADOFAI"
 
     launched: list[bool] = []
@@ -2052,7 +2049,10 @@ def test_main_window_umm_action_failure_restores_buttons(tmp_path, monkeypatch):
 def test_main_window_umm_action_runs_off_ui_thread_and_recovers(tmp_path, monkeypatch):
     monkeypatch.setenv("ADOFAI_TUF_HOME", str(tmp_path))
     app = QApplication.instance() or QApplication([])
-    window = MainWindow(Settings(tmp_path / "settings.json"))
+    settings = Settings(tmp_path / "settings.json")
+    # 线程等待会运行事件循环，隔离无关的启动更新定时器。
+    settings.set("auto_check_updates", False)
+    window = MainWindow(settings)
     main_thread = QThread.currentThread()
     seen: list[bool] = []
 
@@ -3126,7 +3126,9 @@ def test_batch_bind_removes_non_contiguous_rows_correctly():
 def test_start_worker_callbacks_run_on_ui_thread(tmp_path, monkeypatch):
     monkeypatch.setenv("ADOFAI_TUF_HOME", str(tmp_path))
     app = QApplication.instance() or QApplication([])
-    window = MainWindow(Settings(tmp_path / "settings.json"))
+    settings = Settings(tmp_path / "settings.json")
+    settings.set("auto_check_updates", False)
+    window = MainWindow(settings)
     main_thread = QThread.currentThread()
     seen = []
 
@@ -3805,7 +3807,6 @@ def test_home_page_shows_stats_and_emits_actions():
     page.set_data(
         local_count=12,
         matched_count=9,
-        pending_count=3,
         submitted_count=6,
         collection_count=2,
         recent_records=[
@@ -3818,10 +3819,10 @@ def test_home_page_shows_stats_and_emits_actions():
         recent_charts=[chart],
     )
     assert page.stat_values["local"].text() == "12"
-    assert page.stat_values["pending"].text() == "3"
+    assert page.stat_values["matched"].text() == "9"
     assert page.stat_hints["local"].text() == "已匹配 9"
-    assert "待投稿 3" in page.pending_chip.text()
-    assert page.queue_tool.text().endswith("3")
+    assert "已投稿 6" in page.submission_summary.text()
+    assert page.queue_tool.text() == "待投稿队列"
     assert page.recent_records.count() == 1
     assert page.recent_charts.count() == 1
 
@@ -3846,7 +3847,7 @@ def test_home_page_shows_stats_and_emits_actions():
     app.processEvents()
 
 
-def test_main_window_home_summary_counts_pending_charts(tmp_path, monkeypatch):
+def test_main_window_home_summary_counts_matched_charts(tmp_path, monkeypatch):
     monkeypatch.setenv("ADOFAI_TUF_HOME", str(tmp_path))
     app = QApplication.instance() or QApplication([])
     window = MainWindow(Settings(tmp_path / "settings.json"))
@@ -3880,7 +3881,7 @@ def test_main_window_home_summary_counts_pending_charts(tmp_path, monkeypatch):
     window._refresh_home()
     assert window.home.stat_values["local"].text() == "3"
     assert window.home.stat_hints["local"].text() == "已匹配 2"
-    assert window.home.stat_values["pending"].text() == "1"
+    assert window.home.stat_values["matched"].text() == "2"
     assert window.home.stat_values["submitted"].text() == "1"
     assert window.home.recent_charts.count() == 3
     window.close()
@@ -3925,8 +3926,8 @@ def test_main_window_home_only_counts_submitted_as_submitted(tmp_path, monkeypat
     window._refresh_home()
     assert window.home.stat_hints["local"].text() == "已匹配 3"
     assert window.home.stat_values["submitted"].text() == "1"
-    assert window.home.stat_values["pending"].text() == "2"
-    assert "待投稿 2" in window.home.pending_chip.text()
+    assert window.home.stat_values["matched"].text() == "3"
+    assert "已投稿 1 张" in window.home.submission_summary.text()
     window.close()
     app.processEvents()
 

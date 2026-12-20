@@ -1392,9 +1392,10 @@ class ChartDetailDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         # 主窗口创建详情时也沿用谱面库开关，首次取曲绘前就要生效。
-        library = getattr(parent, "library", parent)
+        library = getattr(parent, "_library_page", parent)
         self._library = library if isinstance(library, ChartLibraryPage) else None
-        modules = self._library.enabled_modules if self._library else frozenset(MODULES)
+        manager = getattr(parent, "modules", None)
+        modules = self._library.enabled_modules if self._library else getattr(manager, "enabled", frozenset(MODULES))
         self._detail_modules = modules
         self._module_widgets: list[tuple[QWidget, frozenset[str]]] = []
         online = "online" in modules
@@ -2501,6 +2502,49 @@ class _LibraryStack(QStackedWidget):
         return current.minimumSizeHint() if current is not None else super().minimumSizeHint()
 
 
+def submitted_record_index(
+    records: list[dict[str, Any]],
+) -> tuple[dict[int, list[dict[str, Any]]], dict[int, int]]:
+    """首页详情和谱面库共享同一套编号与投稿状态判定。"""
+    mapping: dict[int, list[dict[str, Any]]] = {}
+    tuf_counts: dict[int, int] = {}
+    for record in records:
+        tuf_id = record.get("tuf_id")
+        if not tuf_id:
+            level = record.get("level")
+            if isinstance(level, dict):
+                tuf_id = level.get("tuf_id")
+        try:
+            key = int(tuf_id)
+        except (TypeError, ValueError):
+            continue
+        mapping.setdefault(key, []).append(record)
+        if is_tuf_submitted(record):
+            tuf_counts[key] = tuf_counts.get(key, 0) + 1
+    return mapping, tuf_counts
+
+
+def pending_charts(entries: list[dict[str, Any]], submitted_ids: set[int]) -> list[ChartItem]:
+    items: list[ChartItem] = []
+    for entry in entries:
+        level = LevelInfo.from_dict(entry)
+        if level is None or not level.tuf_id:
+            continue
+        if int(level.tuf_id) in submitted_ids:
+            continue
+        items.append(
+            ChartItem(
+                level=level,
+                source="local",
+                entry=dict(entry),
+                downloaded=True,
+                submitted=0,
+                matched=True,
+            )
+        )
+    return items
+
+
 class ChartLibraryPage(QWidget):
     searchRequested = Signal(dict)
     loadMoreRequested = Signal(dict)
@@ -2910,7 +2954,7 @@ class ChartLibraryPage(QWidget):
         slider_layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         slider_layout.setContentsMargins(14, 4, 14, 4)
         slider_layout.setSpacing(10)
-        self.local_difficulty_slider = DifficultyRangeSlider()
+        self.local_difficulty_slider = DifficultyRangeSlider(height=50)
         self.local_difficulty_slider.setMinimumWidth(180)
         self.local_difficulty_slider.rangeChanged.connect(lambda *_: self._apply_local_filter())
         slider_layout.addWidget(self.local_difficulty_slider, 0, 0)
@@ -3090,10 +3134,20 @@ class ChartLibraryPage(QWidget):
             control.ensurePolished()
             control.setMinimumHeight(0)
             control.setMinimumHeight(control.minimumSizeHint().height())
+        # 先同步换行后的卡片最小高度，避免滚动区沿用上一次的行数。
+        self.local_sort_panel.layout().activate()
         self.local_filters_content.layout().invalidate()
         self.local_filters_content.layout().activate()
         natural_height = self.local_filters_content.minimumSizeHint().height()
         height_limit = max(80, min(160, self.height() - 400)) if compact else natural_height
+        if compact:
+            # 短窗展开筛选时只预留一排工具的高度，换行的操作在筛选区内滚动。
+            margins = self.local_sort_panel.contentsMargins()
+            row_height = self.local_difficulty_slider.height() + margins.top() + margins.bottom()
+            inner = self.local_sort_panel.layout().contentsMargins()
+            row_height += inner.top() + inner.bottom()
+            extra = max(0, self.local_sort_panel.minimumSizeHint().height() - row_height)
+            height_limit = min(height_limit, natural_height - extra)
         self.local_filters_area.setFixedHeight(min(natural_height, height_limit))
 
     def _reflow_local_tool_row(self) -> None:
@@ -3850,25 +3904,9 @@ class ChartLibraryPage(QWidget):
         )
 
     def set_submitted_records(self, records: list[dict[str, Any]]) -> None:
-        mapping: dict[int, list[dict[str, Any]]] = {}
-        tuf_submitted: set[int] = set()
-        tuf_counts: dict[int, int] = {}
-        for record in records:
-            tuf_id = record.get("tuf_id")
-            if not tuf_id:
-                level = record.get("level")
-                if isinstance(level, dict):
-                    tuf_id = level.get("tuf_id")
-            try:
-                key = int(tuf_id)
-            except (TypeError, ValueError):
-                continue
-            mapping.setdefault(key, []).append(record)
-            if is_tuf_submitted(record):
-                tuf_submitted.add(key)
-                tuf_counts[key] = tuf_counts.get(key, 0) + 1
+        mapping, tuf_counts = submitted_record_index(records)
         self._submitted_records = mapping
-        self._tuf_submitted_ids = tuf_submitted
+        self._tuf_submitted_ids = set(tuf_counts)
         self._tuf_submitted_counts = tuf_counts
         self._apply_local_filter()
         online_items = self.online_model.items()
@@ -3883,23 +3921,7 @@ class ChartLibraryPage(QWidget):
         return list(self._submitted_records.get(int(tuf_id), []))
 
     def pending_items(self) -> list[ChartItem]:
-        items: list[ChartItem] = []
-        for entry in self._local_entries:
-            level = LevelInfo.from_dict(entry)
-            if level is None or not level.tuf_id:
-                continue
-            if int(level.tuf_id) in self._tuf_submitted_ids:
-                continue
-            items.append(
-                ChartItem(
-                    level=level,
-                    source="local",
-                    entry=dict(entry),
-                    downloaded=True,
-                    submitted=0,
-                    matched=True,
-                )
-            )
+        items = pending_charts(self._local_entries, self._tuf_submitted_ids)
         return self._sort_local_items(items)
 
     def meta(self) -> dict[str, Any]:

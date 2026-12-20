@@ -4,7 +4,7 @@ from math import cos, sin, pi, radians
 from random import Random
 from time import monotonic
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTime, QTimer, Signal
 from PySide6.QtGui import QColor, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QRadialGradient, QTextLayout, QTextOption
 from PySide6.QtWidgets import QApplication, QSizePolicy, QWidget, QStyledItemDelegate, QStyle
 
@@ -221,42 +221,76 @@ class ObservatoryArt(QWidget):
 
 
 class LibraryOrbit(QWidget):
-    """显示匹配的独立 TUF 编号数量，不把重复谱面混成匹配比例。"""
+    """本地时间星轨钟，中心显示小时，暖色星体指示分钟。"""
+
+    hourChanged = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.local = self.matched = 0
-        self.setFixedSize(116, 116)
+        self._time = QTime()
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._timer.timeout.connect(self._sync_time)
         theme_bus().changed.connect(self._refresh)
         self._refresh()
+        self._sync_time()
 
     def _refresh(self, *_):
         edge = round(116*text_scale()/100)
         self.setFixedSize(edge, edge)
         self.update()
 
-    def set_counts(self, local, matched):
-        self.local = max(0, int(local))
-        self.matched = max(0, int(matched))
-        self.setAccessibleName(f"已匹配独立 TUF 编号 {self.matched} 个")
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_time()
+
+    def hideEvent(self, event):
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def _sync_time(self):
+        previous = self._time
+        now = self._time = QTime.currentTime()
+        if self.isVisible():
+            self._timer.start(60000 - now.second() * 1000 - now.msec())
+        label = f"本地时间 {now.toString('HH:mm')}"
+        self.setAccessibleName(label)
+        self.setToolTip(label)
         self.update()
+        if previous.isValid() and previous.hour() != now.hour():
+            self.hourChanged.emit()
 
     def paintEvent(self, event):
         t = tokens()
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        rect = QRectF(self.rect()).adjusted(9, 9, -9, -9)
-        p.setPen(QPen(QColor(t.line_soft), 7))
+        scale = self.width() / 116
+        inset = 9 * scale
+        rect = QRectF(self.rect()).adjusted(inset, inset, -inset, -inset)
+        p.setPen(QPen(QColor(t.line_soft), 7 * scale))
         p.drawEllipse(rect)
-        p.setPen(QPen(QColor(t.data), 2))
-        p.drawEllipse(rect.adjusted(6, 6, -6, -6))
+        p.setPen(QPen(QColor(t.data), 2 * scale))
+        gap = 6 * scale
+        p.drawEllipse(rect.adjusted(gap, gap, -gap, -gap))
         p.setPen(Qt.PenStyle.NoPen)
+        center = rect.center()
+        radius = rect.width() / 2
+        p.setBrush(QColor(t.data))
+        for tick in range(12):
+            angle = tick * pi / 6
+            size = (2 if tick % 3 == 0 else 1) * scale
+            p.drawEllipse(center + QPointF(sin(angle), -cos(angle)) * radius, size, size)
+        angle = self._time.minute() * pi / 30
+        dot = center + QPointF(sin(angle), -cos(angle)) * radius
+        p.setBrush(_alpha(t.clay, 50))
+        p.drawEllipse(dot, 8 * scale, 8 * scale)
         p.setBrush(QColor(t.clay))
-        p.drawEllipse(QPointF(rect.right()-9, rect.top()+17), 5, 5)
+        p.drawEllipse(dot, 5 * scale, 5 * scale)
         font = self.font()
         font.setBold(True)
         font.setPointSizeF(19*text_scale()/100)
-        value = str(self.matched)
+        value = self._time.toString("HH")
         available = self.width()-42*text_scale()/100
         advance = QFontMetricsF(font).horizontalAdvance(value)
         if advance > available:

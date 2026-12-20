@@ -58,13 +58,15 @@ class SelfUpdateCancelled(SelfUpdateError):
 
 
 def pick_exe_asset(assets: Iterable[dict[str, Any]] | None) -> dict[str, Any] | None:
-    """从 Release assets 里挑出安装包 exe；优先名字带 ADOFAI 的那个。"""
+    """选择国内更新清单对应的 ZIP 或 GitHub 的 EXE，忽略普通 ZIP 附件。"""
     candidates: list[dict[str, Any]] = []
     for asset in assets or []:
         if not isinstance(asset, dict):
             continue
         name = str(asset.get("name") or "")
         url = str(asset.get("url") or "")
+        if url and asset.get("source") == "cnb" and name.lower().endswith(".zip"):
+            return asset
         if not url or not name.lower().endswith(".exe"):
             continue
         candidates.append(asset)
@@ -403,11 +405,15 @@ def download_release_update(
     cancel_event: threading.Event | None = None,
     on_stage: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """下载 exe，按需校验 SHA256，返回给界面和替换流程用的结果字典。
+    """下载并返回供界面和替换助手使用的 EXE。国内 ZIP 路径必须通过双重校验。
 
-    - 校验文件缺失：跳过校验，``checksum_verified`` 为 False（界面警告）；
+    - 传统 EXE 渠道缺少校验文件时，``checksum_verified`` 为 False（界面警告）；
     - 校验不通过：删除下载文件并抛 ``SelfUpdateError``。
     """
+    if exe_asset.get("source") in ("cnb", "official-github"):
+        from .cnb_update import download
+        return download(exe_asset, dest_dir=dest_dir, progress=progress,
+                        cancel_event=cancel_event, on_stage=on_stage)
     folder = Path(dest_dir) if dest_dir is not None else download_dir()
     folder.mkdir(parents=True, exist_ok=True)
     if dest_dir is None:

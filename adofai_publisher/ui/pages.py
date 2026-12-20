@@ -2775,8 +2775,8 @@ class SettingsPage(QWidget):
 
         self.update_card = Card(
             "软件更新",
-            "检查 GitHub Release；可下载并校验更新包，关闭时由你选择安装或保留。"
-            "登录状态与设置保存在程序文件外，更新不会影响它们。",
+            "官方仓库优先从国内 CNB 免登录更新，连接失败时尝试 GitHub。"
+            "关闭时可选择安装或保留，更新不改变资料目录。",
         )
         version_row = QHBoxLayout()
         version_row.addWidget(_label("当前版本", "Muted"))
@@ -2796,16 +2796,18 @@ class SettingsPage(QWidget):
         repo_row.addWidget(self.update_check_button)
         self.update_card.body.addLayout(repo_row)
         self.update_status = _label("未配置更新仓库", "Faint")
+        self.update_status.setTextFormat(Qt.TextFormat.PlainText)
         self.update_status.setWordWrap(True)
         self.update_card.body.addWidget(self.update_status)
         self.update_notes = QLabel("")
+        self.update_notes.setTextFormat(Qt.TextFormat.PlainText)
         self.update_notes.setObjectName("CardHint")
         self.update_notes.setWordWrap(True)
         self.update_notes.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
         self.update_notes.hide()
-        self.update_notes_scroll = publish_studio.CardViewport("更新说明", 144)
+        self.update_notes_scroll = publish_studio.CardViewport("更新说明", 96)
         self.update_notes_scroll.body.addWidget(self.update_notes)
         self.update_notes_scroll.hide()
         self.update_card.body.addWidget(self.update_notes_scroll)
@@ -2815,6 +2817,13 @@ class SettingsPage(QWidget):
         self.update_download_button.hide()
         self.update_download_button.clicked.connect(self._on_update_open)
         update_actions.addWidget(self.update_download_button)
+        self.update_github_button = QPushButton("GitHub 备用下载")
+        self.update_github_button.setObjectName("GhostButton")
+        self.update_github_button.hide()
+        self.update_github_button.clicked.connect(
+            lambda: self.updateOpenRequested.emit("https://github.com/DeanClock/ADOFAI-GO/releases/latest")
+        )
+        update_actions.addWidget(self.update_github_button)
         self.update_install_button = QPushButton("下载并安装更新")
         self.update_install_button.setObjectName("PrimaryButton")
         self.update_install_button.hide()
@@ -3062,6 +3071,7 @@ class SettingsPage(QWidget):
             self.update_notes.hide()
             self.update_notes_scroll.hide()
             self.update_download_button.hide()
+            self.update_github_button.hide()
             self.update_install_button.hide()
             self._reset_update_download_ui()
             if not str(self.settings.get("update_repo") or "").strip():
@@ -3639,6 +3649,16 @@ class SettingsPage(QWidget):
         """把「软件更新」卡片滚到可见。"""
         self.show_tab("about")
         self._scroll_area.ensureWidgetVisible(self.update_card, 0, 12)
+        self._reveal_update_action()
+
+    def _reveal_update_action(self) -> None:
+        # 大字号或窄窗口下卡片可能高于视口，单独保证当前操作可见。
+        if self.isVisible() and self.current_tab == "about":
+            for button in (self.update_cancel_button, self.update_install_button,
+                           self.update_download_button, self.update_github_button):
+                if button.isVisible():
+                    self._scroll_area.ensureWidgetVisible(button, 0, 12)
+                    break
 
     def set_sav_result(self, message: str, ok: bool | None) -> None:
         tone = "ok" if ok else ("warn" if ok is None else "bad")
@@ -3752,6 +3772,7 @@ class SettingsPage(QWidget):
         self.update_progress_panel.show()
         self.update_cancel_button.setEnabled(True)
         self.set_update_status("正在下载更新包…", None)
+        QTimer.singleShot(0, self, self._reveal_update_action)
 
     def set_update_download_progress(self, received: int, total: int) -> None:
         received = max(0, int(received or 0))
@@ -3772,6 +3793,9 @@ class SettingsPage(QWidget):
     def set_update_download_stage(self, stage: str) -> None:
         if stage == "checksum":
             self.set_update_status("正在校验 SHA256…", None)
+        elif stage == "github":
+            self.update_progress.setValue(0)
+            self.set_update_status("国内源暂不可用，正在从 GitHub 下载同一版本…", None)
 
     def set_update_download_cancelling(self) -> None:
         self.update_cancel_button.setEnabled(False)
@@ -3781,6 +3805,7 @@ class SettingsPage(QWidget):
         self, result: dict[str, Any], *, auto_install: bool = True
     ) -> None:
         verified = bool(result.get("checksum_verified"))
+        source = {"cnb": "CNB", "github": "GitHub"}.get(result.get("source"))
         self.update_progress.setValue(100)
         self.update_progress_panel.hide()
         self.update_cancel_button.setEnabled(True)
@@ -3789,6 +3814,8 @@ class SettingsPage(QWidget):
         self.set_update_busy(False)
         if verified:
             message = "更新包已下载并通过 SHA256 校验"
+            if source:
+                message += f"（{source}）"
         else:
             message = "更新包已下载（发布未提供 SHA256 校验文件，已跳过校验）"
         if auto_install:
@@ -3810,12 +3837,16 @@ class SettingsPage(QWidget):
     def show_update_result(self, result: dict[str, Any]) -> None:
         latest = str(result.get("latest") or "")
         current = str(result.get("current") or __version__)
+        origin = {"cnb": " · 国内 CNB", "github": " · GitHub"}.get(result.get("source"), "")
         self._reset_update_download_ui()
+        self.update_github_button.setVisible(bool(result.get("has_update")) and result.get("source") == "cnb")
         if result.get("has_update"):
             assets = result.get("assets") or []
             exe_asset = pick_exe_asset(assets)
-            message = f"发现新版本 {latest}（当前 v{current}）"
-            if exe_asset is None:
+            message = f"发现新版本 {latest}（当前 v{current}）{origin}"
+            if result.get("manual_only"):
+                message += "，未找到可核验的官方安装包，请打开发布页手动下载"
+            elif exe_asset is None:
                 message += "；该版本没有 exe 安装包，请打开发布页手动下载"
             self.set_update_status(message, "warn")
             body = " ".join(str(result.get("body") or "").split())
@@ -3829,9 +3860,11 @@ class SettingsPage(QWidget):
             )
             self.update_download_button.show()
             self.update_install_button.setVisible(exe_asset is not None)
+            if not self.update_check_button.visibleRegion().isEmpty():
+                QTimer.singleShot(0, self, self._reveal_update_action)
         else:
             self.set_update_status(
-                f"未发现新版本（当前 v{current}，最新 Release {latest}）",
+                f"未发现新版本（当前 v{current}，最新 Release {latest}）{origin}",
                 "ok",
             )
             self.update_notes.hide()
@@ -3843,6 +3876,9 @@ class SettingsPage(QWidget):
         self.update_notes.hide()
         self.update_notes_scroll.hide()
         self.update_download_button.hide()
+        self.update_github_button.setVisible(
+            self.update_repo_input.text().strip().casefold() == "deanclock/adofai-go"
+        )
         self.update_install_button.hide()
         self._reset_update_download_ui()
         self.set_update_status(message, "bad")

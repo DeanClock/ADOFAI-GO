@@ -150,6 +150,8 @@ from .chart_library import (
     ChartDetailDialog,
     ChartItem,
     ChartLibraryPage,
+    pending_charts,
+    submitted_record_index,
     SubmissionQueueDialog,
 )
 from .chart_analyzer import ChartAnalyzerDialog
@@ -182,7 +184,7 @@ from .window_placement import (
 )
 
 NAV_ITEMS = [
-    ("home", "⌂", "首页", "工具箱首页", "总览、待投稿与常用工具。"),
+    ("home", "⌂", "首页", "工具箱首页", "常用操作、待续办与最近动态。"),
     ("workspace", "◈", "工作台", "投稿工作台", "视频与封面 → 谱面与成绩 → 文案预览与发布。"),
     ("preview", "✦", "文案预览", "文案预览", "B 站与 TUF 的最终字段，一眼核对。"),
     ("history", "☰", "历史", "投稿历史", "随时载入旧记录，复用文案与判定。"),
@@ -326,8 +328,6 @@ class MainWindow(ModuleControl, QMainWindow):
         self._load_initial_draft()
         if allowed(self, "publish"):
             self._refresh_history()
-        if allowed(self, "local"):
-            self._refresh_library()
         self._restore_pending_update()
         self._initializing = False
         self._apply_module_views()
@@ -550,6 +550,12 @@ class MainWindow(ModuleControl, QMainWindow):
         self.account_menu_button.setMenu(account_menu)
         account_layout.addWidget(self.account_menu_button)
         top_layout.addWidget(accounts)
+        self.help_button = QPushButton("帮助与反馈")
+        self.help_button.setObjectName("GhostButton")
+        self.help_button.setAccessibleName("帮助与反馈")
+        self.help_button.setToolTip("查看操作指引、复制反馈模板（F1）")
+        self.help_button.clicked.connect(self._open_help)
+        top_layout.addWidget(self.help_button)
         main_layout.addWidget(top_bar)
         # 谱面库与工作台收紧页眉，把空间留给列表和阶段编辑区。
         self._top_bar = top_bar
@@ -565,12 +571,13 @@ class MainWindow(ModuleControl, QMainWindow):
         self.home.continuationRemoveRequested.connect(self._remove_continuation_item)
         self.home.continuationRestoreRequested.connect(self._restore_continuation_items)
         self.home.newDraftRequested.connect(self._new_draft)
-        self.workspace = WorkspacePage(self.settings)
-        self.publish_panel = self.workspace.publish_panel
+        self._workspace_page = None
+        self._workspace_accounts: tuple[bool, bool, str] | None = None
         self._preview_page = None
-        self.history = HistoryPage()
+        self._history_page = None
+        self._history_error = ""
         self.library_db = LevelLibraryDB()
-        self.library = ChartLibraryPage()
+        self._library_page = None
         self._umm_page = None
         self._hotkey_status = None
         self.settings_page = SettingsPage(self.settings)
@@ -579,10 +586,10 @@ class MainWindow(ModuleControl, QMainWindow):
         self.settings_page.appearancePreviewCancelled.connect(self._cancel_appearance_preview)
         self.pages = {
             "home": self.home,
-            "workspace": self.workspace,
+            "workspace": QWidget(),
             "preview": QWidget(),
-            "history": self.history,
-            "library": self.library,
+            "history": QWidget(),
+            "library": QWidget(),
             "umm": QWidget(),
             "settings": self.settings_page,
         }
@@ -600,23 +607,6 @@ class MainWindow(ModuleControl, QMainWindow):
         self.status_line.show_message("就绪")
         self.toast = Toast(self)
 
-        self.workspace.changed.connect(self._on_draft_changed)
-        self.workspace.lookupRequested.connect(self._lookup_level)
-        self.workspace.previewRequested.connect(self._open_preview)
-        self.workspace.recentRequested.connect(self._load_record)
-        self.workspace.uploadRequested.connect(self._start_upload)
-        self.workspace.tufRequested.connect(self._start_tuf)
-        self.workspace.bvidCommitted.connect(self._on_bvid_committed)
-        self.publish_panel.manualDoneRequested.connect(self._on_manual_done)
-        self.publish_panel.manualCancelRequested.connect(self._on_manual_cancel)
-        self.workspace.historyRequested.connect(lambda: self._navigate("history"))
-        self.workspace.draftRestoreRequested.connect(self._resume_saved_draft)
-        self.workspace.loginCheckRequested.connect(self._check_login)
-        self.workspace.openBiliRequested.connect(
-            lambda: QDesktopServices.openUrl(
-                QUrl("https://member.bilibili.com/platform/upload/video/frame")
-            )
-        )
         self.home.queueRequested.connect(self._open_submission_queue)
         self.home.analyzeRequested.connect(self._open_chart_analyzer)
         self.home.browseTufRequested.connect(
@@ -631,37 +621,11 @@ class MainWindow(ModuleControl, QMainWindow):
         self.home.chartRequested.connect(self._show_chart_detail)
         self.home.recordRequested.connect(self._load_record)
         self.home.guideWorkspaceRequested.connect(lambda: self._navigate("workspace"))
+        self.home.guidePageRequested.connect(self._guide_page)
         self.home.obsLaunchRequested.connect(self._obs_launch)
         self.home.obsSettingsRequested.connect(self._open_obs_settings)
         self.home.actionRequested.connect(self._module_action)
         self.settings_page.modulesRequested.connect(self._manage_modules)
-        self.publish_panel.reviewSyncRequested.connect(self._sync_review)
-        self.history.loadRequested.connect(self._load_record)
-        self.history.deleteRequested.connect(self._delete_record)
-        self.history.refreshRequested.connect(self._refresh_history)
-        self.history.clearRequested.connect(self._clear_history)
-        self.history.reviewSyncRequested.connect(self._sync_review)
-        self.history.tufListRequested.connect(self._open_tuf_submission_list)
-        self.library.refreshRequested.connect(self._refresh_library)
-        self.library.searchRequested.connect(self._browse_tuf)
-        self.library.loadMoreRequested.connect(self._browse_tuf_more)
-        self.library.downloadRequested.connect(self._download_library_card)
-        self.library.downloadTasksRequested.connect(self._show_download_tasks)
-        self.library.detailRequested.connect(self._show_chart_detail)
-        self.library.queueRequested.connect(self._open_submission_queue)
-        self.library.profileRequested.connect(self._show_level_profile)
-        self.library.importRequested.connect(self._import_level_dir)
-        self.library.pruneRequested.connect(self._prune_library)
-        self.library.openDirRequested.connect(self._open_level_dir)
-        self.library.redownloadRequested.connect(self._redownload_library_entry)
-        self.library.deleteRequested.connect(self._delete_library_entry)
-        self.library.deleteManyRequested.connect(self._delete_library_entries)
-        self.library.batchBindRequested.connect(self._open_batch_bind)
-        self.library.manageCollectionsRequested.connect(self._manage_collections)
-        self.library.diskOrganizeRequested.connect(self._open_disk_organizer)
-        self.library.organizeHistoryRequested.connect(
-            self._open_organize_history_from_library
-        )
         self.settings_page.persist_settings_callback = self._save_settings
         self.settings_page.loginRequested.connect(self._login)
         self.settings_page.clearLoginRequested.connect(self._clear_login_data)
@@ -689,6 +653,120 @@ class MainWindow(ModuleControl, QMainWindow):
         placeholder.deleteLater()
         self.pages[key] = page
         self.stack.insertWidget(index, page)
+
+    @property
+    def workspace(self) -> WorkspacePage:
+        if self._workspace_page is not None:
+            return self._workspace_page
+        page = WorkspacePage(self.settings)
+        page.set_modules(self.modules.enabled)
+        page.step_bar.set_theme(active_theme())
+        page.set_navigation_button_geometry()
+        # 回填时控件会发出 changed，接线前完成，避免将半份表单写回草稿。
+        page.load_draft(self.draft)
+        if allowed(self, "publish"):
+            page.set_recent(self.db.all())
+        if self._workspace_accounts is not None:
+            page.publish_panel.set_accounts(*self._workspace_accounts)
+            page.set_account_state(*self._workspace_accounts)
+        page.changed.connect(self._on_draft_changed)
+        page.lookupRequested.connect(self._lookup_level)
+        page.previewRequested.connect(self._open_preview)
+        page.recentRequested.connect(self._load_record)
+        page.uploadRequested.connect(self._start_upload)
+        page.tufRequested.connect(self._start_tuf)
+        page.bvidCommitted.connect(self._on_bvid_committed)
+        page.publish_panel.manualDoneRequested.connect(self._on_manual_done)
+        page.publish_panel.manualCancelRequested.connect(self._on_manual_cancel)
+        page.historyRequested.connect(lambda: self._navigate("history"))
+        page.draftRestoreRequested.connect(self._resume_saved_draft)
+        page.loginCheckRequested.connect(self._check_login)
+        page.openBiliRequested.connect(
+            lambda: QDesktopServices.openUrl(
+                QUrl("https://member.bilibili.com/platform/upload/video/frame")
+            )
+        )
+        page.publish_panel.reviewSyncRequested.connect(self._sync_review)
+        self._workspace_page = page
+        self.draft = page.collect()
+        self.modules.ensure_loaded("create")
+        self._install_page("workspace", page)
+        return page
+
+    @property
+    def publish_panel(self):
+        return self.workspace.publish_panel
+
+    def _update_workspace_accounts(self, bili: bool, tuf: bool, tuf_error: str = "") -> None:
+        self._workspace_accounts = (bili, tuf, tuf_error)
+        if self._workspace_page is not None:
+            self._workspace_page.publish_panel.set_accounts(bili, tuf, tuf_error)
+            self._workspace_page.set_account_state(bili, tuf, tuf_error)
+
+    def _replace_draft(self, draft: Draft) -> None:
+        self.draft = draft
+        if self._workspace_page is not None:
+            self._workspace_page.load_draft(draft)
+        else:
+            # 未创建编辑器时没有 changed 信号，仍需更新首页和安排草稿保存。
+            self._on_draft_changed()
+
+    @property
+    def history(self):
+        if self._history_page is not None:
+            return self._history_page
+        page = HistoryPage()
+        page.loadRequested.connect(self._load_record)
+        page.deleteRequested.connect(self._delete_record)
+        page.refreshRequested.connect(self._refresh_history)
+        page.clearRequested.connect(self._clear_history)
+        page.reviewSyncRequested.connect(self._sync_review)
+        page.tufListRequested.connect(self._open_tuf_submission_list)
+        page.set_records(self.db.all())
+        page.set_error(self._history_error)
+        page.review_sync_button.setEnabled(self._browser_job != "review")
+        page.tuf_list_button.setEnabled(self._browser_job != "tuf-list")
+        self._history_page = page
+        self.modules.ensure_loaded("publish")
+        self._install_page("history", page)
+        return page
+
+    @property
+    def library(self):
+        if self._library_page is not None:
+            return self._library_page
+        page = ChartLibraryPage()
+        page.set_modules(self.modules.enabled)
+        page.set_theme(active_theme())
+        if allowed(self, "publish"):
+            page.set_submitted_records(self.db.all())
+        self._populate_library(page)
+        page.set_download_tasks(self._download_queue.tasks())
+        page.refreshRequested.connect(self._refresh_library)
+        page.searchRequested.connect(self._browse_tuf)
+        page.loadMoreRequested.connect(self._browse_tuf_more)
+        page.downloadRequested.connect(self._download_library_card)
+        page.downloadTasksRequested.connect(self._show_download_tasks)
+        page.detailRequested.connect(self._show_chart_detail)
+        page.queueRequested.connect(self._open_submission_queue)
+        page.profileRequested.connect(self._show_level_profile)
+        page.importRequested.connect(self._import_level_dir)
+        page.pruneRequested.connect(self._prune_library)
+        page.openDirRequested.connect(self._open_level_dir)
+        page.redownloadRequested.connect(self._redownload_library_entry)
+        page.deleteRequested.connect(self._delete_library_entry)
+        page.deleteManyRequested.connect(self._delete_library_entries)
+        page.batchBindRequested.connect(self._open_batch_bind)
+        page.manageCollectionsRequested.connect(self._manage_collections)
+        page.diskOrganizeRequested.connect(self._open_disk_organizer)
+        page.organizeHistoryRequested.connect(
+            self._open_organize_history_from_library
+        )
+        self._library_page = page
+        for module in ("online", "local"):
+            self.modules.ensure_loaded(module)
+        self._install_page("library", page)
+        return page
 
     @property
     def preview(self):
@@ -732,6 +810,7 @@ class MainWindow(ModuleControl, QMainWindow):
         return page
 
     def _bind_shortcuts(self) -> None:
+        QShortcut(QKeySequence("F1"), self, activated=self._open_help)
         QShortcut(QKeySequence("Ctrl+N"), self, activated=self._new_draft)
         QShortcut(QKeySequence("Ctrl+J"), self, activated=self._shortcut_publish)
         for index, (key, *_rest) in enumerate(NAV_ITEMS):
@@ -741,6 +820,18 @@ class MainWindow(ModuleControl, QMainWindow):
                 self,
                 activated=lambda _=False, k=key: self._navigate(k),
             )
+
+    def _open_help(self) -> None:
+        from .help_dialog import HelpDialog
+
+        if self._closing:
+            return
+        dialog = self.findChild(HelpDialog)
+        if dialog is not None and dialog.isVisible():
+            dialog.raise_()
+            dialog.activateWindow()
+            return
+        HelpDialog(self).open()
 
     def _restore_user_data(self, plan: dict[str, Any], selected: set[str]) -> tuple[bool, str]:
         from ..data_restore import restore_backup
@@ -772,7 +863,8 @@ class MainWindow(ModuleControl, QMainWindow):
                 self.settings = restored_settings
                 self.settings_page.settings = restored_settings
                 self.settings_page.load()
-                self.workspace.settings = restored_settings
+                if self._workspace_page is not None:
+                    self._workspace_page.settings = restored_settings
                 if self._preview_page is not None:
                     self.preview.settings = restored_settings
                 if self._umm_page is not None:
@@ -788,8 +880,7 @@ class MainWindow(ModuleControl, QMainWindow):
                 self.library_db.load()
                 self._refresh_library()
             if "draft.json" in selected:
-                self.draft = load_draft() or Draft()
-                self.workspace.load_draft(self.draft)
+                self._replace_draft(load_draft() or Draft())
                 self._refresh_home()
         except Exception as exc:
             logging.getLogger("adofai").exception("受控恢复失败")
@@ -829,7 +920,6 @@ class MainWindow(ModuleControl, QMainWindow):
         )
 
     def _load_initial_draft(self) -> None:
-        self.workspace.load_draft(self.draft)
         self._navigate("home")
         if allowed(self, "create") and (self.draft.video_path or self.draft.level or self.draft.title):
             self.toast.show_message("已恢复上次未完成的投稿草稿", "ok")
@@ -897,9 +987,17 @@ class MainWindow(ModuleControl, QMainWindow):
             return
         if key != "settings":
             self._cancel_appearance_preview()
-        if key != "workspace":
+        if key == "workspace":
+            _ = self.workspace
+        else:
             self._sync_workspace()
-        if key == "preview":
+        first_history = key == "history" and self._history_page is None
+        first_library = key == "library" and self._library_page is None
+        if first_history:
+            _ = self.history
+        elif first_library:
+            _ = self.library
+        elif key == "preview":
             _ = self.preview
         elif key == "umm":
             _ = self.umm
@@ -916,9 +1014,10 @@ class MainWindow(ModuleControl, QMainWindow):
         elif key == "preview":
             self.preview.refresh(self.draft)
         elif key == "library":
-            self._refresh_library()
+            if not first_library:
+                self._refresh_library()
             self._ensure_online_browse()
-        elif key == "history":
+        elif key == "history" and not first_history:
             self._refresh_history()
         elif key == "settings" and reload_settings and not already_settings:
             self.settings_page.load()
@@ -1004,17 +1103,17 @@ class MainWindow(ModuleControl, QMainWindow):
     def _sync_workspace(self) -> None:
         if not allowed(self, "create"):
             return
-        if not hasattr(self, "workspace"):
+        if self._workspace_page is None:
             return
-        draft = self.workspace.collect()
-        self.draft = draft
+        self.draft = self._workspace_page.collect()
         if self.settings.get("restore_last_draft"):
             self._save_timer.start()
 
     def _on_draft_changed(self) -> None:
         if not allowed(self, "create"):
             return
-        self.draft = self.workspace.collect()
+        if self._workspace_page is not None:
+            self.draft = self._workspace_page.collect()
         self.home.set_has_draft(bool(self.draft.video_path or self.draft.level or self.draft.title))
         if self.stack.currentWidget() is self.home:
             self._refresh_home_continuations()
@@ -1095,8 +1194,7 @@ class MainWindow(ModuleControl, QMainWindow):
                 self, "没有草稿", "还没有保存过的草稿，从下一步开始新投稿吧。"
             )
             return
-        self.draft = draft
-        self.workspace.load_draft(draft)
+        self._replace_draft(draft)
         self._navigate("workspace")
         self.toast.show_message("已恢复上次草稿", "ok")
 
@@ -1104,8 +1202,9 @@ class MainWindow(ModuleControl, QMainWindow):
         if not allowed(self, "publish"):
             return
         if (
-            self.stack.currentWidget() is self.workspace
-            and self.workspace.current_step == 2
+            self._workspace_page is not None
+            and self.stack.currentWidget() is self._workspace_page
+            and self._workspace_page.current_step == 2
             and self.draft.bvid
             and self._publish_mode() == "dual"
         ):
@@ -1125,8 +1224,7 @@ class MainWindow(ModuleControl, QMainWindow):
         except (OSError, ValueError) as exc:
             self._storage_error("草稿", exc)
             return
-        self.draft = Draft(partition=self.settings.get("default_partition") or "单机游戏")
-        self.workspace.load_draft(self.draft)
+        self._replace_draft(Draft(partition=self.settings.get("default_partition") or "单机游戏"))
         self._current_history_id = ""
         self._navigate("workspace")
         self.toast.show_message("已新建投稿草稿", "ok")
@@ -1432,7 +1530,8 @@ class MainWindow(ModuleControl, QMainWindow):
             # 线程被强制 quit 可能报错；失败不能盖掉 closeEvent 设好的 pending。
             return
         self._download_queue.mark_failed(task_id, message)
-        self.library.online_status.setText(f"下载失败：{message}")
+        if self._library_page is not None:
+            self._library_page.online_status.setText(f"下载失败：{message}")
         self.toast.show_message(message, "bad", 6000)
         self._sync_download_ui()
         self._save_download_queue()
@@ -1448,7 +1547,8 @@ class MainWindow(ModuleControl, QMainWindow):
             # 状态由 closeEvent 的 interrupted→pending 逻辑决定。
             return
         self._download_queue.mark_cancelled(task_id, message)
-        self.library.online_status.setText("下载已取消，未完成文件已清理")
+        if self._library_page is not None:
+            self._library_page.online_status.setText("下载已取消，未完成文件已清理")
         self.status_line.show_message(message or "下载已取消")
         self._sync_download_ui()
         self._save_download_queue()
@@ -1520,7 +1620,8 @@ class MainWindow(ModuleControl, QMainWindow):
             return
         self._download_ui_timer.stop()
         tasks = self._download_queue.tasks()
-        self.library.set_download_tasks(tasks)
+        if self._library_page is not None:
+            self._library_page.set_download_tasks(tasks)
         if self._download_dialog is not None:
             self._download_dialog.set_tasks(
                 tasks,
@@ -1563,24 +1664,36 @@ class MainWindow(ModuleControl, QMainWindow):
                 size = Path(path).stat().st_size
             except OSError:
                 size = 0
-        if self.workspace._level is not None and self.workspace._level.tuf_id == level.tuf_id:
-            self.workspace.draft.chart_path = path
+        current = self._workspace_page._level if self._workspace_page is not None else self.draft.level
+        if current is not None and current.tuf_id == level.tuf_id:
+            self.draft.chart_path = path
+            if self._workspace_page is not None:
+                self._workspace_page.draft.chart_path = path
             self._on_draft_changed()
-        self.library.mark_downloaded(level.tuf_id, path, entry)
+        if self._library_page is not None:
+            self._library_page.mark_downloaded(level.tuf_id, path, entry)
         self._refresh_library()
         self.toast.show_message("谱面已保存到谱面库", "ok")
 
     def _on_chart_download_failed(self, message: str) -> None:
-        self.library.set_download_failed(message)
+        if self._library_page is not None:
+            self._library_page.set_download_failed(message)
         self.toast.show_message(message, "bad", 6000)
 
     def _show_chart_detail(self, item: ChartItem) -> None:
         if not isinstance(item, ChartItem):
             return
+        page = self._library_page
+        if page is not None:
+            records = page.records_for(item.level.tuf_id)
+        elif allowed(self, "publish") and item.level.tuf_id:
+            records = submitted_record_index(self.db.all())[0].get(int(item.level.tuf_id), [])
+        else:
+            records = []
         dialog = ChartDetailDialog(
             item,
-            self.library.meta(),
-            self.library.records_for(item.level.tuf_id),
+            page.meta() if page is not None else {},
+            records,
             self,
             collections=[name for name, _count in self.library_db.collections()],
         )
@@ -1803,10 +1916,18 @@ class MainWindow(ModuleControl, QMainWindow):
         dialog.accept()
         QTimer.singleShot(0, lambda: self._load_record(record))
 
+    def _pending_charts(self) -> list[ChartItem]:
+        if self._library_page is not None:
+            return self._library_page.pending_items()
+        # 尚未打开谱面库时使用默认的最近更新降序。
+        _, counts = submitted_record_index(self.db.all())
+        items = pending_charts(self.library_db.all(), set(counts))
+        return sorted(items, key=lambda item: str((item.entry or {}).get("updated_at") or ""), reverse=True)
+
     def _open_submission_queue(self) -> None:
         if not allowed(self, "publish"):
             return
-        dialog = SubmissionQueueDialog(self.library.pending_items(), self)
+        dialog = SubmissionQueueDialog(self._pending_charts(), self)
         dialog.publishRequested.connect(
             lambda item: self._queue_publish(dialog, item)
         )
@@ -1814,7 +1935,7 @@ class MainWindow(ModuleControl, QMainWindow):
             lambda item: self._queue_detail(dialog, item)
         )
         dialog.refreshRequested.connect(
-            lambda: dialog.set_items(self.library.pending_items())
+            lambda: dialog.set_items(self._pending_charts())
         )
         dialog.exec()
 
@@ -1975,9 +2096,8 @@ class MainWindow(ModuleControl, QMainWindow):
             partition=self.settings.get("default_partition") or "单机游戏"
         )
         draft.level = level
-        self.draft = draft
         self._current_history_id = ""
-        self.workspace.load_draft(draft)
+        self._replace_draft(draft)
         self.workspace.bind_level(level)
         self.draft = self.workspace.collect()
         persisted = self._persist_draft()
@@ -2870,11 +2990,13 @@ class MainWindow(ModuleControl, QMainWindow):
             return False
         return True
 
+    def _populate_library(self, page: ChartLibraryPage) -> None:
+        page.set_collection_names([name for name, _count in self.library_db.collections()])
+        page.set_local_entries(self.library_db.all())
+
     def _refresh_library(self) -> None:
-        self.library.set_collection_names(
-            [name for name, _count in self.library_db.collections()]
-        )
-        self.library.set_local_entries(self.library_db.all())
+        if self._library_page is not None:
+            self._populate_library(self._library_page)
         self._refresh_home()
 
     def _refresh_home(self) -> None:
@@ -2927,7 +3049,6 @@ class MainWindow(ModuleControl, QMainWindow):
         self.home.set_data(
             local_count=len(entries),
             matched_count=len(matched_ids),
-            pending_count=len(matched_ids - submitted_ids),
             submitted_count=len(matched_ids & submitted_ids),
             collection_count=len(self.library_db.collections()),
             recent_records=records,
@@ -3284,7 +3405,7 @@ class MainWindow(ModuleControl, QMainWindow):
         self.check_button.setEnabled(True)
         self.check_button.setText("检查登录")
         self.check_button.setToolTip("")
-        if hasattr(self, "history"):
+        if self._history_page is not None:
             self.history.review_sync_button.setEnabled(True)
             self.history.tuf_list_button.setEnabled(True)
         # 登录检查会刷掉状态栏，结束后把未完成下载的提示补回来。
@@ -3339,8 +3460,7 @@ class MainWindow(ModuleControl, QMainWindow):
         tuf = bool(data.get("tuf"))
         tuf_error = str(data.get("tuf_error") or "")
         self._set_account_chips(bili, tuf, data.get("tuf_name", ""), tuf_error)
-        self.publish_panel.set_accounts(bili, tuf, tuf_error)
-        self.workspace.set_account_state(bili, tuf, tuf_error)
+        self._update_workspace_accounts(bili, tuf, tuf_error)
         self.settings_page.set_login_status(bili, tuf)
         if bili and tuf:
             self.toast.show_message("双站登录态正常", "ok")
@@ -3424,8 +3544,7 @@ class MainWindow(ModuleControl, QMainWindow):
         bili = bool(data.get("bili"))
         tuf = bool(data.get("tuf"))
         self._set_account_chips(bili, tuf)
-        self.publish_panel.set_accounts(bili, tuf)
-        self.workspace.set_account_state(bili, tuf)
+        self._update_workspace_accounts(bili, tuf)
         self.settings_page.set_login_status(bili, tuf)
         self.toast.show_message("双站登录完成", "ok")
 
@@ -3826,6 +3945,11 @@ class MainWindow(ModuleControl, QMainWindow):
         self.toast.show_message(f"TUF 提交失败：{first_line}", "error", 8000)
         self.status_line.show_message("TUF 提交失败")
 
+    def _set_history_error(self, message: str) -> None:
+        self._history_error = message
+        if self._history_page is not None:
+            self._history_page.set_error(message)
+
     def _sync_review(self) -> None:
         """读回 TUF 审核状态；未登录只提示，绝不修改本地记录。"""
 
@@ -3847,7 +3971,8 @@ class MainWindow(ModuleControl, QMainWindow):
             return
         self._busy = True
         self._browser_job = "review"
-        self.history.review_sync_button.setEnabled(False)
+        if self._history_page is not None:
+            self._history_page.review_sync_button.setEnabled(False)
         self.status_line.show_message("正在同步 TUF 审核状态…")
         worker = TufReviewSyncWorker(self.settings, records)
         worker.log.connect(self._on_browser_log)
@@ -3860,7 +3985,8 @@ class MainWindow(ModuleControl, QMainWindow):
         )
 
     def _on_review_synced(self, data: dict[str, Any]) -> None:
-        self.history.review_sync_button.setEnabled(True)
+        if self._history_page is not None:
+            self._history_page.review_sync_button.setEnabled(True)
         updates = data.get("updates") or []
         current_review: dict[str, Any] | None = None
         applied = 0
@@ -3887,41 +4013,42 @@ class MainWindow(ModuleControl, QMainWindow):
                         if hasattr(self.draft, key):
                             setattr(self.draft, key, value)
         if current_review is not None and self.draft is not None:
-            self.publish_panel.set_review(
-                self.draft.review_status,
-                self.draft.review_checked_at,
-                self.draft.review_message,
-            )
+            if self._workspace_page is not None:
+                self._workspace_page.publish_panel.set_review(
+                    self.draft.review_status,
+                    self.draft.review_checked_at,
+                    self.draft.review_message,
+                )
             draft_saved = self._persist_draft() is not False
         if applied:
             self._refresh_history()
         if save_failed:
-            self.history.set_error("审核结果未能全部保存，请检查目录权限或磁盘空间后重试。")
+            self._set_history_error("审核结果未能全部保存，请检查目录权限或磁盘空间后重试。")
             return
         if not draft_saved:
             message = "历史审核结果已更新，但草稿未保存；请保留当前窗口后重试。"
-            self.history.set_error(message)
+            self._set_history_error(message)
             self.status_line.show_message(message)
             self.toast.show_message(message, "bad", 10000)
             return
 
         message = str(data.get("message") or "")
         if data.get("auth_error"):
-            self.history.set_error(message or "TUF 未登录，审核状态未更新。请登录后重新同步。")
+            self._set_history_error(message or "TUF 未登录，审核状态未更新。请登录后重新同步。")
             self.toast.show_message(
                 message or "TUF 未登录，审核状态未更新", "warn", 7000
             )
             self.status_line.show_message("审核状态未同步：TUF 未登录")
             return
         if data.get("retryable"):
-            self.history.set_error(message or "TUF 服务暂不可用，请稍后重新同步。")
+            self._set_history_error(message or "TUF 服务暂不可用，请稍后重新同步。")
             self.toast.show_message(
                 message or "TUF 服务暂不可用，请稍后重试", "warn", 7000
             )
             self.status_line.show_message("审核状态未同步：服务暂不可用")
             return
         failed = data.get("failed") or []
-        self.history.set_error(f"{len(failed)} 条审核记录读取失败，可重新同步。" if failed else "")
+        self._set_history_error(f"{len(failed)} 条审核记录读取失败，可重新同步。" if failed else "")
         if applied:
             self.toast.show_message(f"审核状态已同步：更新 {applied} 条", "ok", 5000)
         else:
@@ -3931,9 +4058,10 @@ class MainWindow(ModuleControl, QMainWindow):
         )
 
     def _on_review_failed(self, message: str) -> None:
-        self.history.review_sync_button.setEnabled(True)
+        if self._history_page is not None:
+            self._history_page.review_sync_button.setEnabled(True)
         first_line = (message or "同步审核状态失败").splitlines()[0][:180]
-        self.history.set_error(f"同步审核状态失败：{first_line}。可重新同步。")
+        self._set_history_error(f"同步审核状态失败：{first_line}。可重新同步。")
         logging.getLogger("adofai").error("同步审核状态失败：%s", first_line)
         self.toast.show_message(f"同步审核状态失败：{first_line}", "error", 8000)
         self.status_line.show_message("同步审核状态失败")
@@ -3977,7 +4105,8 @@ class MainWindow(ModuleControl, QMainWindow):
             return
         self._busy = True
         self._browser_job = "tuf-list"
-        self.history.tuf_list_button.setEnabled(False)
+        if self._history_page is not None:
+            self._history_page.tuf_list_button.setEnabled(False)
         self.status_line.show_message("正在读取 TUF 投稿记录…")
         worker = TufSubmissionListWorker(self.settings)
         self._tuf_list_worker = worker
@@ -4038,10 +4167,12 @@ class MainWindow(ModuleControl, QMainWindow):
 
     def _refresh_history(self) -> None:
         records = self.db.all()
-        self.history.set_records(records)
-        self.history.remember(records)
-        self.workspace.set_recent(records)
-        self.library.set_submitted_records(records)
+        if self._history_page is not None:
+            self._history_page.set_records(records)
+        if self._workspace_page is not None:
+            self._workspace_page.set_recent(records)
+        if self._library_page is not None:
+            self._library_page.set_submitted_records(records)
         self._refresh_home()
 
     def _load_record(self, record: dict[str, Any]) -> None:
@@ -4067,9 +4198,8 @@ class MainWindow(ModuleControl, QMainWindow):
                 self._refresh_history()
             elif box.clickedButton() is not discard:
                 return
-        self.draft = draft
         self._current_history_id = record.get("id", "")
-        self.workspace.load_draft(draft)
+        self._replace_draft(draft)
         self._navigate("workspace")
         self._refresh_home_continuations()
         self.toast.show_message("已载入历史记录，可修改后重新发布", "ok")
@@ -4164,11 +4294,12 @@ class MainWindow(ModuleControl, QMainWindow):
             return False
         self._appearance_preview = None
         self._apply_theme()
-        self.workspace.settings = self.settings
         if self._preview_page is not None:
             self.preview.settings = self.settings
-        self.workspace.refresh_snippets()
-        self.workspace.set_publish_mode(self._publish_mode())
+        if self._workspace_page is not None:
+            self._workspace_page.settings = self.settings
+            self._workspace_page.refresh_snippets()
+            self._workspace_page.set_publish_mode(self._publish_mode())
         self.toast.show_message("设置已保存", "ok")
         return True
 
@@ -4206,8 +4337,7 @@ class MainWindow(ModuleControl, QMainWindow):
             self.toast.show_message(f"清除失败：{exc}", "error", 6000)
             return
         self._set_account_chips(False, False)
-        self.publish_panel.set_accounts(False, False)
-        self.workspace.set_account_state(False, False)
+        self._update_workspace_accounts(False, False)
         self.settings_page.set_login_status(False, False)
         self.toast.show_message("登录数据已清除，下次使用需要重新登录", "ok")
 
@@ -4838,11 +4968,11 @@ class MainWindow(ModuleControl, QMainWindow):
             self.status_line.refresh_theme()
         if hasattr(self, "toast"):
             self.toast.update()
-        if hasattr(self, "workspace"):
-            self.workspace.step_bar.set_theme(theme)
-            self.workspace.set_navigation_button_geometry()
-        if hasattr(self, "library"):
-            self.library.set_theme(theme)
+        if getattr(self, "_workspace_page", None) is not None:
+            self._workspace_page.step_bar.set_theme(theme)
+            self._workspace_page.set_navigation_button_geometry()
+        if getattr(self, "_library_page", None) is not None:
+            self._library_page.set_theme(theme)
         for page in getattr(self, "pages", {}).values():
             refresh = getattr(page, "refresh_theme", None)
             if callable(refresh):
@@ -5070,6 +5200,7 @@ class MainWindow(ModuleControl, QMainWindow):
         if not hasattr(self, "page_subtitle"):
             return
         compact = self.width() < 1180
+        self.help_button.setText("帮助" if compact else "帮助与反馈")
         self.page_subtitle.setVisible(not compact)
         compact_accounts = compact and text_scale() >= 150
         self.bili_chip.setVisible(not compact_accounts)

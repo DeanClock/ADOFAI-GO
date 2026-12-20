@@ -133,7 +133,12 @@ class NavItem(QAbstractButton):
         parent = self.parentWidget()
         if parent is None:
             return [self]
-        items = [child for child in parent.children() if isinstance(child, NavItem)]
+        layout = parent.layout()
+        if layout is None:
+            return [self]
+        items = [button for i in range(layout.count())
+                 if isinstance(button := layout.itemAt(i).widget(), NavItem)
+                 and not button.isHidden() and button.isEnabled()]
         return items or [self]
 
     def keyPressEvent(self, event) -> None:  # type: ignore[override]
@@ -302,7 +307,7 @@ class SideBar(QWidget):
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         nav_host = QWidget()
-        nav_layout = QVBoxLayout(nav_host)
+        nav_layout = self._nav_layout = QVBoxLayout(nav_host)
         nav_layout.setContentsMargins(0, 0, 0, 0)
         nav_layout.setSpacing(6)
         scroll.setWidget(nav_host)
@@ -328,6 +333,16 @@ class SideBar(QWidget):
         hint.setWordWrap(True)
         layout.addWidget(hint)
         self._hint = hint
+
+    def set_order(self, order):
+        """移动已有按钮，保留选中状态以及与 Ctrl+数字对应的编号。"""
+        previous = self.toggle_button
+        for index, key in enumerate(order):
+            button = self.buttons[key]
+            self._nav_layout.removeWidget(button)
+            self._nav_layout.insertWidget(index, button)
+            QWidget.setTabOrder(previous, button)
+            previous = button
 
     def paintEvent(self, event):
         super().paintEvent(event)

@@ -9,7 +9,7 @@ from typing import Any
 
 import requests
 
-from .self_update import RELEASE_FILE_ENV, release_asset_local_path
+from .self_update import RELEASE_FILE_ENV, SelfUpdateError, release_asset_local_path
 
 GITHUB_API = "https://api.github.com"
 USER_AGENT = "ADOFAI-GO-Update-Checker"
@@ -130,7 +130,7 @@ def _normalize_assets(
 def _load_release_override() -> tuple[dict[str, Any], Path] | None:
     """本地验收开关：``ADOFAI_UPDATE_RELEASE_FILE`` 指向一份 Release JSON。
 
-    只在显式设置环境变量时生效，且打包版一律忽略——正式更新只走 GitHub，
+    只在显式设置环境变量时生效，且打包版一律忽略，正式更新只走线上发布源，
     不会因为环境变量去读本地文件。离线验收靠它，配合 ``tools/update_demo.py``。
     """
     if getattr(sys, "frozen", False):
@@ -160,12 +160,52 @@ def check_for_update(
 ) -> dict[str, Any]:
     normalized = normalize_repo(repo)
     override = _load_release_override()
+    mirror = None
+    if override is None and normalized.casefold() == "deanclock/adofai-go":
+        from . import cnb_update
+        try:
+            manifest = cnb_update.fetch_manifest(timeout=min(5.0, timeout))
+            version = manifest["version"]
+            newer = is_newer(version, current_version)
+            mirror = {
+                "repo": normalized, "source": "cnb", "current": current_version,
+                "latest": f"v{version}", "has_update": newer, "body": manifest["notes"],
+                "html_url": cnb_update.RELEASES,
+                "assets": [{"source": "cnb", "manifest": manifest, "size": manifest["size"],
+                            "url": cnb_update.package_url(version),
+                            "name": f"ADOFAI-GO-v{version}.zip"}],
+            }
+            if newer:
+                return mirror
+        except (SelfUpdateError, ValueError):
+            # 首次发布前可能没有清单。绝不将失效清单中的字段带到备用源。
+            mirror = None
+    try:
+        # 两站发版可能存在时间差，国内源暂无新版时也核对 GitHub。
+        result = _github_release(normalized, current_version, override,
+                                 min(timeout, 4.0) if mirror else timeout)
+    except UpdateError:
+        if mirror and compare_versions(mirror["latest"], current_version) == 0:
+            return mirror
+        if override is None and normalized.casefold() == "deanclock/adofai-go":
+            raise UpdateError("国内 CNB 和 GitHub 都未能确认最新版本，请稍后再试或手动下载") from None
+        raise
+    if mirror and not result["has_update"] and compare_versions(mirror["latest"], result["latest"]) >= 0:
+        return mirror
+    return result
+
+
+def _github_release(normalized, current_version, override, timeout):
     local_base: Path | None = None
+    official = override is None and normalized.casefold() == "deanclock/adofai-go"
     if override is not None:
         payload, release_file = override
         local_base = release_file.parent
     else:
-        url = f"{GITHUB_API}/repos/{normalized}/releases/latest"
+        slug = "DeanClock/ADOFAI-GO" if official else normalized
+        url = f"{GITHUB_API}/repos/{slug}/releases/latest"
+        # 官方查询不使用本机 netrc，也不将版本检查重定向到其他站点。
+        options = {"allow_redirects": False, "auth": lambda request: request} if official else {}
         try:
             response = requests.get(
                 url,
@@ -175,6 +215,7 @@ def check_for_update(
                     "X-GitHub-Api-Version": "2022-11-28",
                 },
                 timeout=timeout,
+                **options,
             )
         except requests.Timeout as exc:
             raise UpdateError("网络请求超时，请检查网络后重试") from exc
@@ -204,12 +245,22 @@ def check_for_update(
     except ValueError as exc:
         raise UpdateError(f"更新信息解析失败：{exc}") from exc
 
+    try:
+        assets = _normalize_assets(payload.get("assets"), local_base=local_base)
+    except (ValueError, TypeError, OverflowError):
+        raise UpdateError("更新信息解析失败：附件大小无效") from None
+    if official:
+        from .cnb_update import github_assets
+        assets = github_assets(tag, assets, payload.get("assets"))
     return {
         "repo": normalized,
+        "source": "local" if override is not None else "github",
         "current": current_version,
         "latest": tag,
         "has_update": newer,
         "body": str(payload.get("body") or ""),
-        "html_url": _release_url(normalized, payload),
-        "assets": _normalize_assets(payload.get("assets"), local_base=local_base),
+        "html_url": ("https://github.com/DeanClock/ADOFAI-GO/releases/latest" if official
+                     else _release_url(normalized, payload)),
+        "manual_only": official and not assets,
+        "assets": assets,
     }

@@ -63,7 +63,7 @@ def main() -> int:
     parser.add_argument("--size", default="1280x860")
     parser.add_argument(
         "--scenario",
-        choices=("upload-login-cancel", "archive-import", "batch-stop", "disk-organize", "binding-ambiguity", "download-retry", "beta-recovery", "scan-cancel", "data-backup", "preflight", "continuation", "task-navigation"),
+        choices=("upload-login-cancel", "archive-import", "batch-stop", "disk-organize", "binding-ambiguity", "download-retry", "beta-recovery", "scan-cancel", "data-backup", "preflight", "continuation", "task-navigation", "cnb-update", "cnb-fallback", "help"),
         default="",
         help="离线合成反馈验收场景",
     )
@@ -112,6 +112,11 @@ def main() -> int:
     umm_page.UmmPage._browse_dir = lambda self: None
 
     demo_workers = ()
+    cnb_demo = args.scenario in ("cnb-update", "cnb-fallback")
+    if cnb_demo:
+        from tools.preview_cnb import install
+
+        demo_workers = install(profile, fallback=args.scenario == "cnb-fallback")
     if args.large_chart:
         from tools.preview_large_chart import install_sample
 
@@ -275,9 +280,8 @@ def main() -> int:
         draft.cover_path = str(cover)
     if args.publish_overflow:
         draft.description = "\n".join(f"第 {n:02d} 行 · 合成简介，仅用于检查滚动。" for n in range(1, 41))
-    window.workspace.load_draft(draft)
-    window.draft = draft
-    initial_records = () if args.scenario == "beta-recovery" else (
+    window._replace_draft(draft)
+    initial_records = () if cnb_demo or args.modules or args.scenario in ("beta-recovery", "help") else (
         ("draft", "bili_uploaded", "failed", "bili_only", "submitted", "submitted", "submitted", "bili_only")
         if args.scenario == "continuation"
         else ("draft", "bili_only", "failed")
@@ -366,6 +370,15 @@ def main() -> int:
     window.resize(width, height)
     window.show()
     window.open_page(args.page, args.tab, stage=args.stage)
+    if args.scenario == "help":
+        window.setWindowTitle("ADOFAI GO · 帮助与反馈 · 离线合成验收")
+        QTimer.singleShot(0, window, window._open_help)
+    if cnb_demo:
+        label = "GitHub 回退" if args.scenario == "cnb-fallback" else "CNB 免登录更新"
+        window.setWindowTitle(f"ADOFAI GO · {label} · 离线合成验收")
+        window.settings_page.focus_update_section()
+        window._check_update("DeanClock/ADOFAI-GO", silent=True)
+        QTimer.singleShot(600, window, window.settings_page.focus_update_section)
     if args.scan_guard:
         window.status_line.show_message("合成扫描完成 · 演示上限 128 字节 · 已拦截 1 个，正常读取 1 个")
     if args.scenario == "task-navigation":
@@ -413,7 +426,7 @@ def main() -> int:
             print(f"验收样本：{samples}", flush=True)
 
         QTimer.singleShot(500, locate_card)
-    if args.scenario and args.scenario not in ("preflight", "continuation", "task-navigation"):
+    if args.scenario and not cnb_demo and args.scenario not in ("preflight", "continuation", "task-navigation", "help"):
         from tools.preview_feedback import FeedbackPreview
 
         controller = FeedbackPreview
