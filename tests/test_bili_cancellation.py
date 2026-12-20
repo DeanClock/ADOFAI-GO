@@ -2,6 +2,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -249,8 +250,15 @@ def test_real_qthread_keeps_busy_until_cleanup_finishes(window, tmp_path, monkey
         assert worker.outcome is None
     finally:
         release.set()
-    if thread.isRunning():
-        assert spy.wait(3000)
+    # 与线程回归保持一致，处理排队的 quit 并让 Python worker 完成清理。
+    # finished 可能已发出，不能只等下一次信号。
+    deadline = time.monotonic() + 3
+    while not spy.count() and time.monotonic() < deadline:
+        QApplication.processEvents()
+        time.sleep(0.001)
+    assert spy.count() == 1
+    assert thread.wait(max(0, int((deadline - time.monotonic()) * 1000)))
+    assert context.closed
     window._collect_completed_upload()
     assert not thread.isRunning()
     assert not window._busy
