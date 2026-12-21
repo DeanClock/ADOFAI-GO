@@ -12,7 +12,9 @@
 - 依赖见 `requirements.txt`；开发、测试与打包依赖见 `requirements-dev.txt`
 
 ```powershell
-python -m pip install -r requirements-dev.txt
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\run.cmd
 ```
 
 ---

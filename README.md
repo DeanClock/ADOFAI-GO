@@ -1,216 +1,116 @@
 <div align="center">
 
-<img src="adofai_publisher/assets/icons/app-logo.png" width="96" alt="ADOFAI GO">
+<img src="docs/brand-banner.png" width="100%" alt="ADOFAI GO · 模块化工具箱与个性化工作台">
 
-# ADOFAI GO
+用 ADOFAI GO 管理《冰与火之舞》谱面，在线找新关卡，配置模组，录制和分享通关视频。<br>
+只想玩谱？选「轻量游玩」，不用登录，也不用投稿。
 
-面向《冰与火之舞》（A Dance of Fire and Ice）玩家的非官方 Windows 工具箱。
-可以只用本地谱面库，也能在线找谱、管理模组、准备视频文案，或按需向 B 站和 TUF 投稿。
+**[国内下载 ZIP](https://cnb.cool/DeanClock/ADOFAI-GO/-/releases)**　·　**[GitHub 下载 EXE](https://github.com/DeanClock/ADOFAI-GO/releases/latest)**　·　[快速上手](docs/QUICKSTART.md)　·　[反馈问题](https://github.com/DeanClock/ADOFAI-GO/issues/new/choose)
 
-**v0.18.1 Beta** · Windows 10/11 · Python 3.11+ / PySide6 · MIT
-
-[**下载最新版**](https://github.com/DeanClock/ADOFAI-GO/releases/latest) ·
-[国内下载（CNB）](https://cnb.cool/DeanClock/ADOFAI-GO/-/releases) ·
-[快速开始](#quickstart) ·
-[操作指引](docs/QUICKSTART.md) ·
-[问题反馈](https://github.com/DeanClock/ADOFAI-GO/issues) ·
-[核心功能](#features) ·
-[界面预览](#screenshots) ·
-[常见问题](#faq) ·
-[更新日志](CHANGELOG.md) ·
-[开发指南](docs/DEVELOPMENT.md)
+Windows 10 / 11　·　Beta　·　非官方项目　·　[许可](LICENSE)
 
 </div>
 
----
+![轻量游玩模式的浅色首页，侧栏只保留首页、谱面库和设置](docs/home-light.png)
 
-<a id="why"></a>
-## 为什么用 ADOFAI GO
+[下载与安装](#download) · [选择常用功能](#features) · [第一次导入谱面](#quickstart) · [界面预览](#screenshots) · [常见问题](#faq) · [更新日志](CHANGELOG.md)
 
-只想玩谱面时，首次打开选择「轻量游玩」，再去「谱面库 → 本地谱面」导入目录。无需先登录。以后可在「设置 → 功能与个性化」启用其他功能。
+<a id="download"></a>
+## 下载与安装
 
-遇到问题时，按 F1 或点主窗口右上角的「帮助与反馈」。可以查看操作指引，也可以预览并复制问题或建议模板。附加环境摘要默认关闭，软件不会代为发送反馈。
+| 下载渠道 | 选哪个文件 | 如何运行 |
+| --- | --- | --- |
+| [国内 CNB](https://cnb.cool/DeanClock/ADOFAI-GO/-/releases) | 最新版本的 Windows 分发 ZIP，免登录下载 | 完整解压到可写目录，双击 `ADOFAI GO.exe` |
+| [GitHub Releases](https://github.com/DeanClock/ADOFAI-GO/releases/latest) | 展开 **Assets**，选以 `.exe` 结尾的文件 | 直接双击，无需解压 |
 
-需要向 B 站和 TUF 投稿时，传统流程要填两遍同样的数据：
+两种方式都不用安装 Python。GitHub 上的 `licenses.zip` 是许可材料，`.sha256` 用于校验文件，`Source code` 是源码。
 
-1. 录好通关视频。
-2. 打开 B 站投稿页，手写标题、简介、标签，上传视频。
-3. 等审核 / 发布，复制 BV 号。
-4. 打开 TUF 论坛，再手填一遍谱面、判定、准度、视频链接。
-
-判定次数、准度、物量校验都容易抄错。ADOFAI GO 把流程压成一次录入、自动双投：
-
-1. 拖入视频。
-2. 输入 TUF 编号或关卡名，自动带出谱面信息。
-3. 照游戏结算页填判定，准度与物量自动校验。
-4. 一键生成 B 站标题 / 简介 / 标签并自动上传，抓取 BV 号。
-5. 点「提交 TUF 记录」，复用登录态直接提交。
-
-数据全部保存在本机，不上传任何第三方服务器（B 站与 TUF 本身除外）。
-
----
+**已有旧版？** 建议先在「设置 → 数据安全」备份，再到「设置 → 更新与关于」检查更新。默认优先使用 CNB，必要时回退到 GitHub。使用 v0.17.x 或更早版本的玩家请先[升级到已修复压缩包扫描问题的版本](CHANGELOG.md)，再扫描谱面目录。
 
 <a id="features"></a>
-## 核心功能
+## 你想用它做什么？
 
-### 投稿工作台
+首次打开时选择一组常用功能。之后随时可以在「设置 → 功能与个性化」调整。
 
-- **三阶段投稿**：视频与封面 → 谱面与成绩 → 文案预览与发布；顶部切换「双投（B 站 + TUF）」与「仅 B 站」，步骤条提供缺项提示与字段定位。
-- **投稿前检查清单**：视频、封面、TUF 谱面、成绩、文案和登录态分项显示；必须项与建议项可直接跳到对应编辑位置，登录项可触发现有检查。
-- **谱面自动带出**：输入关卡名或 TUF 编号，自动补齐曲名、曲师、谱师、难度、BPM、时长与可击中物量；支持 `song:`、`bpm:>`、`#123` 等 TUF 搜索语法。
-- **判定与准度**：9 项判定按 TUF 权重实时计算 X-精准度，物量按「打击数」校验，与 TUF 前端同口径。
-- **文案生成**：按模板生成标题 / 简介 / 标签，常用词条一键插入或直接新增；改判定会刷新未被手动改过的文案。
-- **自动发布**：Playwright 驱动本机 Chrome / Edge 填表、选视频、上传并抓 BV；复用登录态提交 TUF，16:9 主图与 4:3 副图分别预览并进对应框。
-- **发布进度提示**：执行发布卡片按 BV、TUF 记录与审核状态显示下一步；重新打开草稿后仍按已保存字段恢复。
+| 我想…… | 选这个预设 | 可以从这里开始 |
+| --- | --- | --- |
+| 玩电脑里已有的谱面 | **轻量游玩** | 导入目录，按难度筛选，建合集或随机抽谱 |
+| 找新谱、装模组 | **谱面探索** | 在「在线 TUF」搜索下载，或到「模组」管理 UMM 与模组 |
+| 录制通关、准备文案 | **视频创作** | 联动 OBS 录制，在工作台添加视频和封面，预览文案 |
+| 把通关记录分享出去 | **完整体验** | 开启全部功能，按需选择仅投 B 站或 B 站与 TUF 双投 |
 
-### 谱面库与解析
+### 按习惯安排首页
 
-- **在线 TUF**：按关键词、P/G/U 难度区间、Q 难度桶、特殊难度、标签与 Curation 筛选，排序、分页、下载一键入库。
-- **下载任务中心**：最多 2 个并发，逐任务显示进度 / 解压 / 取消 / 重试；队列持久化，重开后点「继续下载」才继续。
-- **本地谱面库**：已下载 / 未匹配 / 已投稿状态，合集管理、批量绑定、随机抽谱、批量删除（只移除索引，不动磁盘文件）。
-- **谱面解析**：支持 `.adofai` / `.ard` / `.zip` / `.adozip`，读取 BPM、物量、中旋、自动砖与事件；容错旧版 `pathData`、缺失 / 多余逗号与裸控制字符。
-- **磁盘整理**：按分类 / 难度 / 合集预览迁移，自动备份并生成可撤销历史，冲突项绝不覆盖。
+从本地谱面、在线找谱、模组管理、视频创作和投稿发布五组功能中按需选择。启用投稿时也需要视频创作。停用功能会保留已有数据。
 
-### 模组与游戏联动
+把最常用的操作放到首页，最多六项。还可以调整侧栏顺序、排列或隐藏首页区块。只想玩谱时，让「启动游戏」和「本地谱面」排在最前面。经常录视频时，把「工作台」和「文案预览」加回来。
 
-- **内置 UMM**：自动探测 Steam 游戏目录，一键安装 / 卸载 UMM 本体，识别 Doorstop 与 Assembly 两种注入方式。
-- **模组管理**：8 个常用 ADOFAI mod 的安装、启停、卸载；ADOFAI Tools 在线资源浏览与安装。
-- **Bridge 开打**：谱面库「在游戏中打开」通过 Bridge Mod 按绝对路径载入谱面，不移动、不复制原文件。
-- **启动与热键**：一键启动 ADOFAI（Steam 版走 `steam://`），游戏内唤起热键默认 `Alt+X`。
-- **OBS 录制**：自动查找并启动 OBS，通过 WebSocket 开始 / 停止录制，停止后给出保存路径。
+<details>
+<summary>查看首次使用时的功能选择界面</summary>
 
-### 本地优先与自动更新
+![选择常用功能和排列首页操作](docs/choose.png)
 
-- **数据在本机**：设置、历史、草稿与谱面库都在 `%APPDATA%\AdofaiTufBridge\`（便携版在 exe 同目录）。“设置 → 数据安全”支持个人备份导出、逐项受控恢复与脱敏诊断包导出，不自动上传资料。
-- **凭证只复用 Cookie**：不保存账号密码，不读取浏览器密码库；日志统一脱敏，不记录 Cookie。
-- **无遥测**：不收集、不上传使用数据；联网只发生在 B 站、TUF、GitHub 更新仓库，以及你手动使用的模组资源源。
-- **软件更新**：默认仓库优先通过国内 CNB 检查更新，免登录。镜像未就绪时会查询 GitHub，自定义仓库仍走 GitHub。点击更新提示可前往设置页。国内分发包会校验 ZIP 和程序的 SHA256，只提取程序，保留原有的资料目录。下载后可在关闭窗口时选择安装、保留更新包或返回应用。确认安装后由独立助手替换程序，替换失败时尝试回滚。
-- **外观设置**：默认暖色深色主题，可切换浅色或跟随系统；支持文字缩放、减少动画及本地静态图片背景，工作区域保持不透明。
+</details>
 
----
+<a id="quickstart"></a>
+## 第一次导入谱面
+
+1. 选择「轻量游玩」，点击「开始使用」。
+2. 打开「谱面库 → 本地谱面」，点击「导入本地目录」，选择存放谱面的文件夹。
+3. 扫描结束后，在列表中双击谱面或按 Enter 查看详情。
+
+想直接从谱面库开打？先启用「模组管理」，在「模组 → UMM 与本地模组」检查 Bridge 状态。首次安装或更新后，完全重启游戏，再从谱面库选择「在游戏中打开」。
+
+[更多操作指引](docs/QUICKSTART.md) · [完整使用指南](docs/GUIDE.md)
 
 <a id="screenshots"></a>
 ## 界面预览
 
-| 首页 | 谱面与判定 | 文案预览 |
-| :---: | :---: | :---: |
-| <img src="docs/workbench.png" width="100%" alt="首页"> | <img src="docs/step2.png" width="100%" alt="谱面与判定"> | <img src="docs/preview.png" width="100%" alt="文案预览"> |
-| 首页汇总谱面库、待投稿队列、最近投稿与快捷工具 | 绑定 TUF 谱面后录入 9 项判定 | 左侧 B 站效果，右侧 TUF 提交字段 |
+开启完整体验后，可以从首页继续处理草稿和下载任务。深浅主题与功能选择相互独立。以下界面及上方首页使用示例数据。
 
----
+![完整体验的深色首页，显示常用操作、谱面统计和待续办](docs/home-dark.png)
 
-<a id="quickstart"></a>
-## 快速开始
-
-### 普通用户
-
-1. **下载并运行**：到 [Releases](https://github.com/DeanClock/ADOFAI-GO/releases/latest) 下载最新 `exe`，双击即可；默认把设置与数据放在 `%APPDATA%\AdofaiTufBridge\`。想做成便携版，就在 exe 同目录放一个 `portable.txt`（桌面分发 zip 里已自带），数据会改放 exe 同目录的 `ADOFAI GO 数据\`。升级时先完全退出旧版，再用新 exe 覆盖，登录态、谱面库、草稿都会保留。
-2. **首次登录**：打开「设置 → 账号与浏览器」，点「打开浏览器登录双站」，在弹出的窗口里分别登录 B 站和 TUF，两个站点都登录后自动结束等待。工具不保存账号密码。
-3. **开始投稿**：把视频拖进「工作台」，按三个阶段填完信息；在第三阶段的发布区域点「上传到 B 站」，拿到 BV 号后点「提交 TUF 记录」。这次投稿会写入「历史」。切换阶段或查看预览不会自动发布。
-
-> 双击提示「应用程序控制策略已阻止此文件」是 Windows 智能应用控制（SAC）拦截了未签名程序，可在「Windows 安全中心 → 应用和浏览器控制 → 智能应用控制」中关闭；也可以先用源码版 `run.cmd`。
+| 本地谱面库 | 视频文案与发布 |
+| :---: | :---: |
+| [![按难度、合集和状态筛选谱面](docs/library-local-dark.png)](docs/library-local-dark.png) | [![核对封面、标题、简介与常用词条](docs/workspace-publish-dark.png)](docs/workspace-publish-dark.png) |
+| 查看谱面信息、匹配 TUF 编号、预览磁盘整理计划 | 按模板生成文案，发布前逐项检查 |
 
 <details>
-<summary><b>从源码运行（开发者）</b></summary>
+<summary>找谱、游戏联动和投稿还能做什么？</summary>
 
-需要 Python 3.11+、Windows 10/11：
-
-```powershell
-git clone https://github.com/DeanClock/ADOFAI-GO.git
-cd ADOFAI-GO
-python -m pip install -r requirements.txt
-.\run.cmd
-```
-
-`run.cmd` 会自动选择仓库 `.venv` 里能导入 PySide6 的 Python，失败时按 `.venv\pyvenv.cfg` 回退，从任意目录运行都可以。排障时只打印将要执行的命令、不启动界面：
-
-```powershell
-.\run.cmd --print-command --page workspace --tab 4
-```
-
-常用页面直达参数：
-
-```powershell
-python run.py --page library        # 04 谱面库
-python run.py --page analyzer       # 谱面分析器
-python run.py --page umm            # 05 模组
-python run.py --page styleguide     # 隐藏样张页
-python run.py --selftest            # 运行自检，结果写入 selftest.log
-.\run.cmd --page workspace --stage publish  # 第三阶段：文案预览与发布
-.\run.cmd --page settings --tab appearance # 外观、背景与文字缩放
-```
-
-测试、打包与自检见[开发指南](docs/DEVELOPMENT.md)。
+- **在线找谱**　按关键词、难度、标签等筛选 TUF 谱面。下载任务可取消、重试，中断后可手动继续。
+- **谱面分析**　读取 `.adofai`、`.ard`、`.zip` 和 `.adozip`，查看 BPM、物量和事件。
+- **游戏联动**　管理 UMM 与本地模组，通过 Bridge 打开谱面，配置游戏内唤起快捷键。
+- **创作与投稿**　依次准备视频与封面、谱面与成绩、文案与发布。录入判定后检查准度与物量，复用已有信息准备双投。预览不会自动发布。
+- **投稿续办**　若已上传但缺少 BV 号，先在 B 站稿件管理核对，再回到工作台补填，避免重复上传。
 
 </details>
-
----
 
 <a id="faq"></a>
 ## 常见问题
 
-<details>
-<summary><b>B 站页面没有自动填上，或遇到验证码 / 风控？</b></summary>
+**为什么找不到某个页面？**<br>
+侧栏随启用的功能变化。到「设置 → 功能与个性化」检查对应功能。只使用本地谱面时无需登录，投稿时再登录相应平台。
 
-B 站投稿页改版时选择器可能失效，工具会写日志并保留浏览器窗口，这时在窗口里手动补填即可，工具仍会继续等待并尝试抓 BV 号。工具不会绕过验证码；建议使用日常活跃、频率正常的账号，不要短时间连续大量投稿。
+**导入会移动原文件吗？**<br>
+常规扫描建立本地索引。开启自动解压时会写出解压文件并保留原包。「磁盘整理」会移动文件，请先核对预览再确认。移除库内索引不会删除原谱面。
 
-</details>
+**设置、谱面库和草稿保存在哪里？**<br>
+普通模式在 `%APPDATA%\AdofaiTufBridge\`。程序旁有 `portable.txt` 时，使用同目录下的 `ADOFAI GO 数据\`。更换下载渠道或移动程序前，请先确认数据目录并备份。个人备份不包含谱面媒体和登录态。
 
-<details>
-<summary><b>TUF 提示未登录？</b></summary>
+**Windows 阻止运行怎么办？**<br>
+先核对下载来源、版本和校验值。来源不明或校验不一致时请勿运行。需要帮助时，提供拦截提示和软件版本，避免公开个人路径。
 
-打开「设置 → 打开浏览器登录双站」重新登录 TUF。Cookie 失效后 TUF 接口返回未登录是正常的安全行为；工具通过浏览器上下文请求，刷新令牌会自动回写。
+[更多常见问题与登录排查](docs/GUIDE.md#faq)
 
-</details>
+## 帮助与反馈
 
-<details>
-<summary><b>登录时报「工具浏览器窗口仍在运行」？</b></summary>
+在遇到问题的页面按 **F1**，选择「反馈问题」或「功能建议」，复制模板后到 [GitHub Issues](https://github.com/DeanClock/ADOFAI-GO/issues) 搜索或提交。环境摘要默认关闭，软件不会代发。
 
-这是浏览器配置目录被占用，不是账号问题。关闭工具打开的 Edge / Chrome 窗口（不是你日常使用的那个），再点「检查登录」；仍然失败就打开「设置 → 清除登录数据」后重新登录一次。
+公开前请检查截图与文字，移除账号、个人路径、登录信息和备份内容。安全漏洞请按[安全策略](SECURITY.md)处理。
 
-</details>
+## 开发与许可
 
-<details>
-<summary><b>提示找不到浏览器？</b></summary>
+从源码运行需要 Python 3.11+ 和 PySide6，详见[开发指南](docs/DEVELOPMENT.md)。本项目由 DeanClock 维护，与《冰与火之舞》（A Dance of Fire and Ice）、B 站及 TUF 官方无隶属关系。
 
-设置页可选 `Chrome`、`Edge` 或 `内置 Chromium`。三者都不可用时，先安装 Chrome / Edge，或执行：
-
-```powershell
-python -m playwright install chromium
-```
-
-</details>
-
-<details>
-<summary><b>界面中文显示成方块？</b></summary>
-
-程序启动时会注册微软雅黑（`C:\Windows\Fonts\msyh.ttc`）。系统精简掉该字体时，请安装中文字体，或在设置里换用系统自带中文字体。
-
-</details>
-
-<details>
-<summary><b>视频太大传不上去？</b></summary>
-
-B 站网页投稿对大文件不友好，超过 8GB 时工具会提示。建议先压缩 / 剪辑，或改用 B 站客户端投稿后手动粘贴 BV 号。
-
-</details>
-
-完整 FAQ（TUF 字段、登录排查、数据兼容等）见[使用指南](docs/GUIDE.md#faq)。
-
----
-
-<a id="docs"></a>
-## 文档与许可
-
-| 文档 | 内容 |
-| --- | --- |
-| [使用指南](docs/GUIDE.md) | 界面导览、第一次使用、判定与准度、文案模板、数据位置、完整 FAQ、已知边界与安全声明 |
-| [开发指南](docs/DEVELOPMENT.md) | 仓库结构、测试、打包、自检与开源发布前检查 |
-| [更新日志](CHANGELOG.md) | 从 v0.4.0 到当前版本的全部更新记录 |
-| [安全策略](SECURITY.md) | 支持范围、漏洞报告方式与威胁模型 |
-| [第三方组件与许可](THIRD_PARTY_NOTICES.md) | 依赖版本、许可证清单、许可证全文位置与 PySide6 / Qt 的 LGPLv3 说明 |
-| [许可证](LICENSE) | MIT |
-
-- 所有历史、草稿、设置都在本机；工具不发送遥测，也不保存账号密码。
-- 本项目采用 **MIT** 许可证。PySide6 以 **LGPLv3** 使用（未修改、动态链接），其源码获取与替换 / 重新链接方式见[第三方组件与许可](THIRD_PARTY_NOTICES.md)。
-- 作者：**DeanClock**
+当前版本采用 [MIT 许可证](LICENSE)。第三方组件分别适用各自的许可，详见[第三方组件与许可](THIRD_PARTY_NOTICES.md)。

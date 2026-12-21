@@ -2,7 +2,14 @@
 
 先按要做的事找入口。完整选项见 [使用指南](GUIDE.md)，源码运行方法见 [开发指南](DEVELOPMENT.md)。
 
-解压分发 ZIP 后运行其中的 `ADOFAI GO.exe`；从源码运行可双击仓库根目录的 `run.cmd`。
+## 下载与首次启动
+
+- [国内 CNB](https://cnb.cool/DeanClock/ADOFAI-GO/-/releases) 提供免登录下载的分发 ZIP。完整解压到可写目录，运行其中的 `ADOFAI GO.exe`。
+- [GitHub Releases](https://github.com/DeanClock/ADOFAI-GO/releases/latest) 在 Assets 中提供独立 `.exe`，双击即可运行。`licenses.zip`、`.sha256` 和 Source code 都不是应用安装包。
+- 两种成品都无需安装 Python。从源码运行请先按[开发指南](DEVELOPMENT.md)创建环境。
+
+已经在用旧版？先到「设置 → 数据安全」备份，再到「设置 → 更新与关于」检查更新。默认优先使用 CNB，必要时回退到 GitHub。若手动更换版本，请留意程序旁的 `portable.txt`，避免切换数据目录后误以为资料丢失。
+
 首次使用可以先选择「轻量游玩」，到「谱面库 → 本地谱面」导入一个存放谱面的目录。需要投稿时，再到「设置 → 账号与浏览器」登录对应平台。
 
 想在线找谱、管理模组可以选「谱面探索」，制作视频可以选「视频创作」，希望包含投稿功能可以选「完整体验」。首次选择不影响以后调整，到「设置 → 功能与个性化」即可更改。首页的「上手指引」按启用的功能显示游玩、找谱或创作路线。
