@@ -4,7 +4,6 @@ import os
 import re
 import shutil
 import time
-import zipfile
 from pathlib import Path
 from typing import Any, BinaryIO
 from urllib.parse import urlparse
@@ -14,6 +13,8 @@ import requests
 from .lookup_transport import TransportCancelled, TransportError
 
 from .archive_extract import (
+    ARCHIVE_SUFFIXES,
+    is_package_file,
     MAX_ARCHIVE_BYTES,
     ArchiveDestinationConflict,
     ArchiveExtractionCancelled,
@@ -22,6 +23,7 @@ from .archive_extract import (
     is_archive_candidate,
     is_chart_archive,
 )
+from .chart_formats import package_suffix
 from .ard_parser import _decode_chart_payload
 from .level_paths import chart_folder
 from .models import LevelInfo
@@ -33,8 +35,7 @@ USER_AGENT = (
 )
 
 FALLBACK_FILENAME = "{song} - {charter} ({tuf_id}).ard"
-CHART_SUFFIXES = (".ard", ".adofai", ".zip", ".adozip")
-ARCHIVE_SUFFIXES = (".zip", ".adozip")
+CHART_SUFFIXES = (".ard", ".adofai", *ARCHIVE_SUFFIXES)
 
 # 在线谱面 JSON 正常只有几十 KB；超过 20 MB 直接放弃，避免把异常响应读进内存。
 MAX_CHART_JSON_BYTES = 20 * 1024 * 1024
@@ -346,15 +347,17 @@ class LevelLookup:
                 if piece is None:
                     break
                 if piece:
-                    first = piece
-                    break
+                    first += piece
+                    if len(first) >= 8:
+                        break
             suffix = _download_suffix(response, first)
-            archive_candidate = first.startswith(b"PK") or Path(
+            archive_candidate = suffix in ARCHIVE_SUFFIXES or first.startswith(b"PK") or Path(
                 urlparse(str(getattr(response, "url", ""))).path,
             ).suffix.lower() in ARCHIVE_SUFFIXES
+            limited = (extract and archive_candidate) or bool(package_suffix(first))
+            if limited and max(total_bytes, len(first)) > MAX_ARCHIVE_BYTES:
+                raise LookupError("压缩包文件大小超过安全限制")
             if extract and archive_candidate:
-                if max(total_bytes, len(first)) > MAX_ARCHIVE_BYTES:
-                    raise LookupError("压缩包文件大小超过安全限制")
                 base = _extraction_base(dest, level, organize)
                 base.parent.mkdir(parents=True, exist_ok=True)
                 if total_bytes > shutil.disk_usage(base.parent).free:
@@ -385,7 +388,7 @@ class LevelLookup:
                     _raise_if_cancelled(cancel_event)
                     if chunk:
                         total += len(chunk)
-                        if extract and archive_candidate and total > MAX_ARCHIVE_BYTES:
+                        if limited and total > MAX_ARCHIVE_BYTES:
                             raise LookupError("压缩包文件大小超过安全限制")
                         handle.write(chunk)
                     now = time.monotonic()
@@ -405,7 +408,8 @@ class LevelLookup:
                 head = handle.read(8)
             if head[:3] == b"\xef\xbb\xbf":
                 head = head[3:]
-            if not (head.startswith(b"PK") or head[:1] in (b"{", b"[")) and not (extract and archive_candidate):
+            valid_head = package_suffix(head) or head.startswith((b"PK", b"{", b"["))
+            if not valid_head and not (extract and archive_candidate):
                 raise LookupError("下载内容不是有效的谱面文件")
             if extract and (archive_candidate or is_chart_archive(target)):
                 _raise_if_cancelled(cancel_event)
@@ -469,6 +473,8 @@ def _unwrap_chart_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _download_suffix(response: Any, first: bytes) -> str:
+    if detected := package_suffix(first):
+        return detected
     url_suffix = Path(urlparse(str(getattr(response, "url", ""))).path).suffix.lower()
     if first.startswith(b"PK"):
         if url_suffix in (".ard", ".zip", ".adozip"):
@@ -575,7 +581,7 @@ def save_level_file(
 ) -> Path:
     source_path = Path(source)
     suffix = ""
-    if source_path.suffix.lower() in ARCHIVE_SUFFIXES and zipfile.is_zipfile(source_path):
+    if source_path.suffix.lower() in ARCHIVE_SUFFIXES and is_package_file(source_path):
         suffix = source_path.suffix.lower()
     target = build_level_path(
         dest_dir,

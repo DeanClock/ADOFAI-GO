@@ -4182,21 +4182,43 @@ def find_submit_block(
     return ""
 
 
-def _title_hint(title: str) -> str:
-    return " ".join((title or "").split())[:10]
+_MANAGER_VIDEO_LINK = re.compile(
+    r"(?:(?:https?:)?//(?:www\.)?bilibili\.com)?/video/(BV[0-9A-Za-z]{10})/?(?:[?#].*)?"
+)
 
 
 def find_manager_bvid(page: Any, title: str) -> str:
-    """在稿件管理页找本次视频的 BV：只认和本次标题相邻的那个，避免抓到旧视频。"""
+    """按填入的完整标题匹配稿件链接，同名多稿时留给用户确认。"""
+    expected = " ".join((title or "")[:80].split())
+    if not expected:
+        return ""
+    try:
+        links = page.eval_on_selector_all(
+            "a[href]:visible",
+            """nodes => nodes.map(a => [
+                a.innerText || '', a.getAttribute('title') || '', a.getAttribute('href') || ''
+            ])""",
+        )
+    except Exception:
+        links = []
+    candidates = set()
+    for text, tooltip, href in links:
+        if expected not in (" ".join(text.split()), " ".join(tooltip.split())):
+            continue
+        match = _MANAGER_VIDEO_LINK.fullmatch(href.strip())
+        if match:
+            candidates.add(match[1])
+    if candidates:
+        return next(iter(candidates)) if len(candidates) == 1 else ""
 
-    body = page_text(page)
-    hint = _title_hint(title)
-    if not hint:
-        return ""
-    index = body.find(hint)
-    if index < 0:
-        return ""
-    return extract_bvid(body[index : index + 2000])
+    # 兼容旧版纯文本列表，不越过当前行去读下一条稿件。
+    for line in page_text(page).splitlines():
+        line = " ".join(line.split())
+        if line.startswith(expected + " "):
+            match = re.match(r"(BV[0-9A-Za-z]{10})(?![0-9A-Za-z])", line[len(expected) + 1:])
+            if match:
+                candidates.add(match[1])
+    return next(iter(candidates)) if len(candidates) == 1 else ""
 
 
 def _looks_submitted(page: Any, body: str, toasts: list[str]) -> bool:

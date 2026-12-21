@@ -415,7 +415,9 @@ dist\ADOFAI GO.exe --selftest
 
 ---
 
-## 开源发布前检查
+## 公开发布前检查
+
+自 v0.18.2 起，项目自有内容使用 [MITNC-1.0](../LICENSE)（`LicenseRef-MITNC-1.0`）。再分发时保留完整许可、版权声明和第 2 条限制。第三方组件保留各自许可，详见[第三方声明](../THIRD_PARTY_NOTICES.md)。
 
 - 不要提交 `browser_profile/`、`records.json`、`draft.json`、日志、`.env`、证书或密钥。
 - 截图和示例数据使用假账号、假 BV 号。

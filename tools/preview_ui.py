@@ -54,6 +54,7 @@ def main() -> int:
     parser.add_argument("--modules", action="store_true", help="首次使用与功能设置隔离验收")
     parser.add_argument("--large-chart", action="store_true", help="离线大谱面下载和解压验收")
     parser.add_argument("--scan-guard", action="store_true", help="用微型合成文件验证扫描保护")
+    parser.add_argument("--archive-formats", action="store_true", help="离线验收 7z、RAR4、RAR5 下载入库")
     parser.add_argument("--page", default="home")
     parser.add_argument("--local-mod", action="store_true", help="仅向临时游戏目录安装本地模组")
     parser.add_argument("--tab", default="")
@@ -359,6 +360,25 @@ def main() -> int:
         if len(result) != 2 or result.failed_count != 1:
             raise RuntimeError("扫描保护验收结果异常")
         window.setWindowTitle("ADOFAI GO · 扫描保护隔离验收")
+    elif args.archive_formats:
+        import runpy
+        from adofai_publisher.levellookup import LevelLookup
+
+        fixture = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tests/test_download_formats.py"))
+        samples = profile / "format-samples"
+        for index, (label, payload) in enumerate((
+            ("7z", fixture["_SEVEN_Z_ARCHIVE"]),
+            ("RAR4", fixture["_RAR4_ARCHIVE"]),
+            ("RAR5", fixture["_build_rar5_stored"](fixture["_SYNTHETIC_FILES"])),
+        )):
+            lookup = LevelLookup()
+            lookup.session = fixture["_ChunkedArchiveSession"](payload)
+            level = LevelInfo(tuf_id=900001 + index, song=label, dl_link=fixture["_DISGUISED_URL"])
+            lookup.download_level(level.tuf_id, samples, "{song}", level=level, organize=False, extract=True)
+        result = window.library_db.scan(samples)
+        if len(window.library_db.all()) != 3 or result.failed_count:
+            raise RuntimeError("合成格式验收失败")
+        window.setWindowTitle("ADOFAI GO · 7z / RAR4 / RAR5 离线下载验收")
     elif not args.scenario:
         for index in range(8):
             item = LevelInfo(tuf_id=900001 + index, song=f"示例谱面 {index + 1} · Warm Orbit",
@@ -381,6 +401,8 @@ def main() -> int:
         QTimer.singleShot(600, window, window.settings_page.focus_update_section)
     if args.scan_guard:
         window.status_line.show_message("合成扫描完成 · 演示上限 128 字节 · 已拦截 1 个，正常读取 1 个")
+    if args.archive_formats:
+        window.status_line.show_message("7z、RAR4、RAR5 已分别下载并解压 · 同一张合成谱面共 3 份 · 原包已保留")
     if args.scenario == "task-navigation":
         window.setWindowTitle("ADOFAI GO · 更新与投稿记录隔离验收")
         window._check_update("")

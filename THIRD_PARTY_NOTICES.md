@@ -1,6 +1,6 @@
 # 第三方组件与许可声明
 
-ADOFAI GO 本体采用 **MIT** 许可证，全文见 [LICENSE](LICENSE)。
+自 v0.18.2 起，ADOFAI GO 自有内容采用 [MIT + NO CLAUDE（MITNC-1.0）](LICENSE)。软件免费使用，源码公开。许可第 2 条排除 Anthropic 及条款列明的相关主体，修改和再分发须保留相应限制。[v0.18.1 及更早版本的 MIT 授权](https://github.com/DeanClock/ADOFAI-GO/blob/v0.18.1/LICENSE) 以及其他已授予的 MIT 许可保持有效。
 本项目依赖并分发下列第三方组件；它们在 `licenses/` 目录下的许可证全文随源码与发行包一同提供。
 
 v0.17.34 沿用 v0.17.25（2026-11-28）实测锁定的组件版本，与 [requirements.txt](requirements.txt)、[requirements-dev.txt](requirements-dev.txt) 一致。
@@ -30,7 +30,7 @@ v0.17.34 沿用 v0.17.25（2026-11-28）实测锁定的组件版本，与 [requi
 | [PyInstaller](https://pypi.org/project/pyinstaller/) | 6.22.3 | GPL-2.0-or-later，附打包引导器例外 | 仅用于生成 exe，见下 |
 
 PyInstaller 的 GPL 只作用于其引导器（bootloader），其许可证附带例外，允许用它打包并分发非自由程序：
-本项目 exe 的许可证仍是 MIT，不受 GPL 影响。
+EXE 中的项目自有内容适用 MITNC-1.0，第三方组件仍适用各自的许可。
 
 ## 开发与测试组件（不随发行包分发）
 
@@ -95,7 +95,6 @@ PyInstaller 的 GPL 只作用于其引导器（bootloader），其许可证附�
 - **使用打包版**：exe 把 PySide6 / Qt 一并封装在单个文件中，无法原地替换其中的动态库。
   如需使用自己编译或修改的 PySide6 / Qt，请按 [开发指南](docs/DEVELOPMENT.md) 从源码重新打包（`.\build.ps1`）：
   先安装替换后的 PySide6，再重新构建即可。
-- 本应用不校验、不锁定所加载的 PySide6 / Qt 动态库，也没有添加任何禁止替换、禁止反向工程
-  （为调试上述修改）或禁止再分发的条款；MIT 许可证同样不附加此类限制。
+- 本应用不校验、不锁定所加载的 PySide6 / Qt 动态库，允许替换或重新链接这些库，以及为调试这些修改而进行反向工程。MITNC-1.0 的限制不适用于第三方库，也不限制 LGPL 保障的上述权利。
 
 Qt 同时提供商业许可，本项目不涉及，`licenses/LicenseRef-Qt-Commercial.txt` 仅用于保留 PySide6 wheel 中的原始引用。

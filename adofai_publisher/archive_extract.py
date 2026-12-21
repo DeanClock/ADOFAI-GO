@@ -20,6 +20,10 @@ import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
+from .chart_formats import package_stream, package_suffix
+
+ARCHIVE_SUFFIXES = (".zip", ".adozip", ".7z", ".rar")
+
 
 
 MAX_ARCHIVE_MEMBERS = 10_000
@@ -86,23 +90,26 @@ def _check_cancelled(cancel_event: threading.Event | None) -> None:
         raise ArchiveExtractionCancelled("解压已取消")
 
 
-def is_chart_archive(path: str | Path) -> bool:
-    target = Path(path)
-    if target.suffix.lower() in (".zip", ".adozip"):
-        return True
+def is_package_file(path: str | Path) -> bool:
     try:
-        return zipfile.is_zipfile(target)
+        with open(path, "rb") as source:
+            return bool(package_suffix(source.read(8))) or zipfile.is_zipfile(source)
     except OSError:
         return False
 
 
+def is_chart_archive(path: str | Path) -> bool:
+    return Path(path).suffix.lower() in ARCHIVE_SUFFIXES or is_package_file(path)
+
+
 def is_archive_candidate(path: str | Path) -> bool:
     target = Path(path)
-    if target.suffix.lower() in (".zip", ".adozip"):
+    if target.suffix.lower() in ARCHIVE_SUFFIXES:
         return True
     try:
         with target.open("rb") as handle:
-            if handle.read(2) == b"PK":
+            head = handle.read(8)
+            if head.startswith(b"PK") or package_suffix(head):
                 return True
         return zipfile.is_zipfile(target)
     except OSError:
@@ -594,15 +601,22 @@ def check_directory(handle, end_record):
 
 
 @contextmanager
-def open_chart_package(path):
+def _checked_zip(handle, cancel_event):
+    with package_stream(handle, cancel_event) as stream:
+        check_directory(stream, zipfile._EndRecData(stream))
+        with zipfile.ZipFile(stream) as archive:
+            yield archive
+
+
+@contextmanager
+def open_chart_package(path, cancel_event=None):
     """扫描和副本比对只使用经过预检的同一个文件句柄。"""
     try:
         with Path(path).open("rb") as handle:
             if os.fstat(handle.fileno()).st_size > MAX_ARCHIVE_BYTES:
                 raise ArchiveExtractionError("压缩包文件大小超过安全限制")
-            check_directory(handle, zipfile._EndRecData(handle))
-            with zipfile.ZipFile(handle) as archive:
-                members = _read_members(archive, None)
+            with _checked_zip(handle, cancel_event) as archive:
+                members = _read_members(archive, cancel_event)
                 yield archive, {m.info.filename: m for m in members}
     except (ValueError, zlib.error, struct.error, NotImplementedError) as exc:
         raise ArchiveExtractionError("谱面包格式异常") from exc
@@ -663,9 +677,9 @@ def extract_chart_archive(
             fingerprint = _fingerprint(before)
             if _fingerprint(os.fstat(handle.fileno())) != fingerprint:
                 raise ArchiveExtractionError("压缩包在读取前已变化")
-            end_record = zipfile._EndRecData(handle)
-            check_directory(handle, end_record)
-            with zipfile.ZipFile(handle) as opened:
+            archive_digest = _digest_handle(handle, cancel_event)
+            handle.seek(0)
+            with _checked_zip(handle, cancel_event) as opened:
                 members = _read_members(opened, cancel_event)
                 kept = [member for member in members if not member.ignored]
                 files = [member for member in kept if not member.directory]
@@ -679,7 +693,6 @@ def extract_chart_archive(
                     member.parts[0] == wrapper and (member.directory or len(member.parts) > 1)
                     for member in kept
                 )
-                archive_digest = _digest_handle(handle, cancel_event)
                 requested.parent.mkdir(parents=True, exist_ok=True)
                 _check_ancestors(requested.parent)
                 required = sum(member.info.file_size for member in files)
@@ -710,17 +723,17 @@ def extract_chart_archive(
                         if not member.ignored and parts:
                             _make_staging_directories(staging_ownership, parts)
                             manifest["/".join(parts)] = ("directory",)
-                        _stream_member(opened, handle, member, None, budget, cancel_event)
+                        _stream_member(opened, opened.fp, member, None, budget, cancel_event)
                         continue
                     files_written += 1
                     if files_written > MAX_ARCHIVE_MEMBERS:
                         raise ArchiveExtractionError("解压文件数量超过安全限制")
                     if member.ignored:
-                        _stream_member(opened, handle, member, None, budget, cancel_event)
+                        _stream_member(opened, opened.fp, member, None, budget, cancel_event)
                         continue
                     with target.open("xb") as writer:
                         _remember_staging_entry(staging_ownership, target, "file", os.fstat(writer.fileno()))
-                        size, digest = _stream_member(opened, handle, member, writer, budget, cancel_event)
+                        size, digest = _stream_member(opened, opened.fp, member, writer, budget, cancel_event)
                     relative = "/".join(parts)
                     manifest[relative] = ("file", size, digest)
                     names.append(relative)

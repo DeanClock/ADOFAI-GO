@@ -10,7 +10,7 @@ from typing import Any
 
 from .archive_extract import (
     MAX_ARCHIVE_MEMBERS, MAX_MAIN_BYTES, ArchiveExtractionError, open_chart_package,
-    read_chart_file, read_chart_member,
+    is_package_file, read_chart_file, read_chart_member,
 )
 from .text_utils import strip_rich_text
 
@@ -216,7 +216,7 @@ def list_chart_variants(path: str | Path) -> list[ChartVariant]:
         return variants
 
     try:
-        is_archive = zipfile.is_zipfile(target)
+        is_archive = is_package_file(target)
     except OSError:
         return []
 
@@ -262,7 +262,7 @@ def default_chart_member(container: str | Path) -> str:
     if target.is_dir():
         return ""
     try:
-        if zipfile.is_zipfile(target):
+        if is_package_file(target):
             with open_chart_package(target) as (archive, members):
                 return find_chart_member(archive.namelist())
     except (ArchiveExtractionError, zipfile.BadZipFile, OSError, RuntimeError):
@@ -309,7 +309,7 @@ def parse_chart_member(container: str | Path, member: str = "") -> ARDProfile:
         return profile
 
     try:
-        is_archive = zipfile.is_zipfile(target)
+        is_archive = is_package_file(target)
     except OSError:
         profile.error = "无法读取谱面文件"
         return profile
@@ -431,9 +431,9 @@ def _json_error_text(error: ValueError | None) -> str:
 
 
 def load_adofai_data(path: str) -> tuple[dict[str, Any] | None, str]:
-    """读取 .adofai、.ard、.zip、.adozip 谱面包，返回 (JSON 对象, 错误信息)。"""
+    """读取单谱面或 ZIP、adozip、7z、RAR 谱面包，返回 (JSON 对象, 错误信息)。"""
     try:
-        is_archive = zipfile.is_zipfile(path)
+        is_archive = is_package_file(path)
     except OSError:
         return None, "无法读取谱面文件"
     if is_archive:

@@ -7,7 +7,7 @@
 
 **[国内下载 ZIP](https://cnb.cool/DeanClock/ADOFAI-GO/-/releases)**　·　**[GitHub 下载 EXE](https://github.com/DeanClock/ADOFAI-GO/releases/latest)**　·　[快速上手](docs/QUICKSTART.md)　·　[反馈问题](https://github.com/DeanClock/ADOFAI-GO/issues/new/choose)
 
-Windows 10 / 11　·　Beta　·　非官方项目　·　[许可](LICENSE)
+Windows 10 / 11　·　**v0.18.2 Beta**　·　非官方项目　·　[许可](LICENSE)
 
 </div>
 
@@ -113,4 +113,4 @@ Windows 10 / 11　·　Beta　·　非官方项目　·　[许可](LICENSE)
 
 从源码运行需要 Python 3.11+ 和 PySide6，详见[开发指南](docs/DEVELOPMENT.md)。本项目由 DeanClock 维护，与《冰与火之舞》（A Dance of Fire and Ice）、B 站及 TUF 官方无隶属关系。
 
-当前版本采用 [MIT 许可证](LICENSE)。第三方组件分别适用各自的许可，详见[第三方组件与许可](THIRD_PARTY_NOTICES.md)。
+自 v0.18.2 起，ADOFAI GO 自有内容采用 [MIT + NO CLAUDE（MITNC-1.0）](LICENSE)。软件免费使用，源码公开。许可第 2 条排除 Anthropic 及条款列明的相关主体，修改和再分发须保留相应限制。[v0.18.1 及更早版本的 MIT 授权](https://github.com/DeanClock/ADOFAI-GO/blob/v0.18.1/LICENSE) 以及其他已授予的 MIT 许可保持有效。第三方组件分别适用各自的许可，详见[第三方组件与许可](THIRD_PARTY_NOTICES.md)。

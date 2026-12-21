@@ -6,6 +6,9 @@ from PyInstaller.utils.hooks import collect_all
 
 datas, binaries, hiddenimports = collect_all("playwright")
 datas += [
+    ("LICENSE", "."),
+    ("THIRD_PARTY_NOTICES.md", "."),
+    ("licenses", "licenses"),
     ("adofai_publisher/assets/icons/app-logo.png", "adofai_publisher/assets/icons"),
     ("adofai_publisher/assets/icons/app-icon.ico", "adofai_publisher/assets/icons"),
     (

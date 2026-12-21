@@ -23,7 +23,10 @@ from .ard_parser import (
     parse_chart_member,
 )
 from .config import base_dir
-from .archive_extract import MAX_TOTAL_BYTES, open_chart_package, ArchiveExtractionCancelled, ArchiveExtractionError, is_archive_candidate
+from .archive_extract import (
+    ARCHIVE_SUFFIXES, MAX_TOTAL_BYTES, ArchiveExtractionCancelled, ArchiveExtractionError,
+    is_archive_candidate, is_package_file, open_chart_package,
+)
 from .level_paths import category_for_path, classify_difficulty, normalize_collection_name
 from .models import LevelInfo
 
@@ -38,7 +41,6 @@ LIBRARY_SCHEMA_VERSION = 4
 # 这些来源的条目是本机解析出来的，可以重解析修正；download 等来源必须保留服务端数据。
 _REPARSABLE_SOURCES = frozenset({"scan", "analyze"})
 
-ARCHIVE_SUFFIXES = (".zip", ".adozip")
 _COPY_CHUNK_SIZE = 1024 * 1024
 _COPY_MAX_FILES = 10000
 _COPY_MAX_BYTES = MAX_TOTAL_BYTES
@@ -1609,7 +1611,7 @@ class LevelLibraryDB:
             if prepared_archive is not None:
                 profile = parse_ard(str(prepared_archive.main_path))
                 variant = prepared_archive.member
-            elif archive_source and not zipfile.is_zipfile(path):
+            elif archive_source and not is_package_file(path):
                 profile = ARDProfile(path=str(path), error="压缩包损坏或无法验证")
             elif variant:
                 if not archive_source:
@@ -1926,7 +1928,7 @@ def _archive_has_extracted_copy(
     try:
         _copy_check_ancestors(archive)
         archive_snapshot = _copy_snapshot(archive)
-        with open_chart_package(archive) as (package, _members):
+        with open_chart_package(archive, cancel_event) as (package, _members):
             manifest = _copy_archive_manifest(package, **cancel_kwargs)
             for folder in candidates:
                 _check_scan_cancelled(cancel_event)

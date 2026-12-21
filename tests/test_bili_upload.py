@@ -474,6 +474,57 @@ def test_wait_submit_result_times_out_without_evidence():
     assert wait_submit_result(page, timeout=180, clock=clock) == ("timeout", "")
 
 
+class ManagerPage(FakePage):
+    def __init__(self, links, body=""):
+        super().__init__(body=body)
+        self.links = links
+
+    def eval_on_selector_all(self, selector, script):
+        assert selector == "a[href]:visible"
+        return self.links
+
+
+@pytest.mark.parametrize("prefix", ["//www.bilibili.com", "https://www.bilibili.com", ""])
+def test_manager_title_link_without_visible_bvid(prefix):
+    title = "【冰与火之舞】carnation 97.48%"
+    page = ManagerPage([
+        [title[:-3] + "99%", "", "/video/BV1bb2222222"],
+        [title, "", prefix + "/video/BV1aa1111111/?p=1"],
+    ], body=title + "\n旧稿 BV1bb2222222")
+    assert find_manager_bvid(page, title) == "BV1aa1111111"
+
+
+def test_manager_uses_filled_title_and_duplicate_links():
+    title = "长" * 80 + "多余的字"
+    link = ["长…", title[:80], "/video/BV1aa1111111"]
+    assert find_manager_bvid(ManagerPage([link, link]), title) == "BV1aa1111111"
+
+
+@pytest.mark.parametrize("href", [
+    "//www.bilibili.com.invalid/video/BV1aa1111111", "/video/BV1aa1111111extra",
+    "/other?next=/video/BV1aa1111111", "javascript:/video/BV1aa1111111",
+    "//www.bilibili.com@invalid.example/video/BV1aa1111111",
+])
+def test_manager_rejects_non_video_links(href):
+    assert find_manager_bvid(ManagerPage([["标题", "", href]]), "标题") == ""
+
+
+def test_manager_ambiguous_links_do_not_fall_back_to_old_bvid():
+    page = ManagerPage([
+        ["标题", "", "/video/BV1aa1111111"],
+        ["标题", "", "/video/BV1bb2222222"],
+    ], "标题 BV1bb2222222")
+    assert find_manager_bvid(page, "标题") == ""
+
+
+@pytest.mark.parametrize("body", [
+    "标题\n旧视频 BV1bb2222222", "标题续集 BV1bb2222222",
+    "标题 BV1aa1111111\n标题 BV1bb2222222",
+])
+def test_manager_text_stays_with_one_title(body):
+    assert find_manager_bvid(FakePage(body=body), "标题") == ""
+
+
 def test_find_manager_bvid_only_accepts_the_matching_title():
     page = FakePage(
         body=(
@@ -1114,6 +1165,21 @@ def test_upload_worker_manual_timeout_closes_browser_only_at_the_end(
     assert held["closed_when_waiting"] is False
     assert context.closed is True
     assert manual
+
+
+def test_upload_worker_saves_manager_link_after_success(monkeypatch, tmp_path, caplog):
+    page = ManagerPage([
+        ["【冰与火之舞】carnation 97.48%", "", "//www.bilibili.com/video/BV1aa1111111/"],
+    ], "上传完成")
+    monkeypatch.setattr(
+        "adofai_publisher.workers.wait_submit_result", lambda *_a, **_k: ("submitted", ""),
+    )
+    finished, failed, context, manual = _run_worker(monkeypatch, tmp_path, page, caplog)
+    assert not failed and not manual and context.closed
+    assert len(finished) == 1
+    assert finished[0]["submitted"] is True
+    assert finished[0]["bvid"] == "BV1aa1111111"
+    assert finished[0]["url"] == "https://www.bilibili.com/video/BV1aa1111111"
 
 
 def test_upload_worker_finds_bvid_in_manager_after_manual_done(
