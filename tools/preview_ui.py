@@ -55,6 +55,7 @@ def main() -> int:
     parser.add_argument("--large-chart", action="store_true", help="离线大谱面下载和解压验收")
     parser.add_argument("--scan-guard", action="store_true", help="用微型合成文件验证扫描保护")
     parser.add_argument("--archive-formats", action="store_true", help="离线验收 7z、RAR4、RAR5 下载入库")
+    parser.add_argument("--archive-variants", action="store_true", help="离线验收未解压的多变体谱面")
     parser.add_argument("--page", default="home")
     parser.add_argument("--local-mod", action="store_true", help="仅向临时游戏目录安装本地模组")
     parser.add_argument("--tab", default="")
@@ -194,6 +195,7 @@ def main() -> int:
         def _start_worker(self, worker, on_finished=None, on_failed=None,
                           on_cancelled=None, on_thread_finished=None,
                           uses_browser_profile=False):
+            from adofai_publisher.ui.chart_library import ChartVariantSwitchWorker
             from adofai_publisher.workers import UmmActionWorker
 
             feedback = getattr(self, "_feedback", None)
@@ -202,7 +204,15 @@ def main() -> int:
                 and worker.action == "install_local_mod"
                 and Path(worker.payload["game_dir"]) == profile / "synthetic-game"
             )
-            if isinstance(worker, demo_workers) or local_demo or (feedback is not None and feedback.allows(worker)):
+            variant_demo = (
+                args.archive_variants and isinstance(worker, ChartVariantSwitchWorker)
+                and not uses_browser_profile
+                and Path(worker.library_path) == profile / "level_library.json"
+                and worker.member in {"level.adofai", "extra.adofai"}
+                and (worker.expected_entry or {}).get("path") == str(profile / "variant-samples" / "variants.rar")
+            )
+            if (isinstance(worker, demo_workers) or local_demo or variant_demo
+                    or (feedback is not None and feedback.allows(worker))):
                 return super()._start_worker(
                     worker, on_finished=on_finished, on_failed=on_failed,
                     on_cancelled=on_cancelled, on_thread_finished=on_thread_finished,
@@ -360,6 +370,23 @@ def main() -> int:
         if len(result) != 2 or result.failed_count != 1:
             raise RuntimeError("扫描保护验收结果异常")
         window.setWindowTitle("ADOFAI GO · 扫描保护隔离验收")
+    elif args.archive_variants:
+        import runpy
+
+        fixture = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tests/test_download_formats.py"))
+        samples = profile / "variant-samples"
+        samples.mkdir()
+        chart = fixture["_CHART_BYTES"]
+        payload = fixture["_build_rar4_stored"]([
+            ("level.adofai", chart),
+            ("extra.adofai", chart.replace(b"Archive Format", b"Extra").replace(b"184", b"210")),
+        ])
+        (samples / "variants.rar").write_bytes(payload)
+        result = window.library_db.scan(samples)
+        if len(result) != 1 or result.failed_count:
+            raise RuntimeError("多变体样本扫描失败")
+        window.library_db.save()
+        window.setWindowTitle("ADOFAI GO · RAR 多变体离线验收")
     elif args.archive_formats:
         import runpy
         from adofai_publisher.levellookup import LevelLookup

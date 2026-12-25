@@ -6,8 +6,10 @@ import os
 import platform
 import re
 import sys
+from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
+from types import MappingProxyType
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import PySide6
@@ -40,7 +42,7 @@ def _tail(path: Path) -> str:
         return stream.read().decode("utf-8", errors="replace")
 
 
-def diagnostics_preview() -> dict[str, str]:
+def diagnostics_preview() -> Mapping[str, str]:
     environment = {
         "application_version": __version__,
         "python": platform.python_version(),
@@ -53,7 +55,7 @@ def diagnostics_preview() -> dict[str, str]:
     entries = {}
     for path in sorted(log_dir().glob("app.log*")):
         if path.is_file() and not path.is_symlink() and path.suffix != ".zip":
-            text = _sanitized(_tail(path))[-MAX_TEXT_CHARS:]
+            text = _sanitized(_tail(path)).replace("\r\n", "\n").replace("\r", "\n")[-MAX_TEXT_CHARS:]
             if text.strip():
                 entries[f"logs/{path.name}"] = text
     entries["environment.json"] = json.dumps(environment, ensure_ascii=False, indent=2)
@@ -64,17 +66,23 @@ def diagnostics_preview() -> dict[str, str]:
         "日志中的本机路径与常见认证字段已替换；仍可能包含错误中出现的谱面名称或公开平台标识。\n"
         "导出前可检查全部文本，分享前请再次确认。此包不会自动上传。\n"
     )
-    return entries
+    return MappingProxyType(entries)
 
 
-def export_diagnostics(destination: Path | str) -> Path:
+def export_diagnostics(
+    destination: Path | str,
+    entries: Mapping[str, str] | None = None,
+) -> Path:
     path = Path(destination).expanduser()
     if path.suffix.lower() != ".zip":
         raise ValueError("诊断包文件名必须使用 .zip 扩展名。")
     path = Path(os.path.abspath(path))
     if not path.parent.is_dir() or path.parent.is_symlink():
         raise ValueError("请选择普通、已存在的保存目录。")
-    entries = diagnostics_preview()
+    if entries is None:
+        entries = diagnostics_preview()
+    elif not isinstance(entries, MappingProxyType):
+        raise TypeError("诊断包只能导出预览返回的不可变快照，请重新预览确认。")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW

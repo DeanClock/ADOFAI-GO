@@ -150,6 +150,8 @@ from .chart_library import (
     ChartDetailDialog,
     ChartItem,
     ChartLibraryPage,
+    ChartVariantSwitchWorker,
+    needs_background_variant_io,
     pending_charts,
     submitted_record_index,
     SubmissionQueueDialog,
@@ -263,6 +265,7 @@ class MainWindow(ModuleControl, QMainWindow):
         self._batch_dialog: BatchBindDialog | None = None
         self._batch_token: object | None = None
         self._organize_previews: dict[DiskOrganizerDialog, tuple[object, LevelOrganizePreviewWorker]] = {}
+        self._variant_switches: dict[ChartDetailDialog, dict[str, Any]] = {}
         self._tuf_list_dialog: Any = None
         self._tuf_list_worker: TufSubmissionListWorker | None = None
         # 最近一次浏览器/登录失败原文，设置页「复制诊断信息」会带上（脱敏后）。
@@ -837,8 +840,6 @@ class MainWindow(ModuleControl, QMainWindow):
         from ..data_restore import restore_backup
         from ..download_tasks import DownloadQueue
         from ..models import Draft
-        from ..config import settings_path
-        from ..wizard_state import load_draft
         self._prune_jobs()
         if (self._download_queue.active_tasks() or self._download_save_timer.isActive()
                 or self._download_threads or any(thread.isRunning() for thread in self._jobs)):
@@ -850,41 +851,60 @@ class MainWindow(ModuleControl, QMainWindow):
                 value = next(item["value"] for item in plan["items"]
                              if item["path"] == "download_queue.json")
                 restored_queue = DownloadQueue.from_dict(value, max_active=2)
-            result = restore_backup(plan, selected)
-            if restored_queue is not None:
-                self._download_queue = restored_queue
-                self._sync_download_ui()
-                self._refresh_home_continuations()
-            if "settings.json" in selected:
-                restored_settings = Settings(settings_path())
-                for key in ("obs_password", "adofaitools_token", "pending_update"):
-                    restored_settings.set(key, self.settings.get(key))
-                restored_settings.save()
-                self.settings = restored_settings
-                self.settings_page.settings = restored_settings
-                self.settings_page.load()
-                if self._workspace_page is not None:
-                    self._workspace_page.settings = restored_settings
-                if self._preview_page is not None:
-                    self.preview.settings = restored_settings
-                if self._umm_page is not None:
-                    self.umm.settings = restored_settings
-                self.modules = ModuleManager(restored_settings)
-                self._apply_module_views()
-                self._apply_theme()
-                self._reload_hotkey()
-            if "records.json" in selected:
-                self.db.load()
-                self._refresh_history()
-            if "level_library.json" in selected:
-                self.library_db.load()
-                self._refresh_library()
+            restored_draft = None
             if "draft.json" in selected:
-                self._replace_draft(load_draft() or Draft())
-                self._refresh_home()
+                value = next(item["value"] for item in plan["items"] if item["path"] == "draft.json")
+                restored_draft = Draft.from_dict(value, strict=True)
+            previous_queue, previous_draft = self._download_queue, self.draft
+            previous_settings, previous_modules = self.settings, self.modules
+            save_pending = self._save_timer.isActive()
+
+            def refresh(rollback: bool = False) -> None:
+                # 先统一各页面持有的对象，再调用可能触发信号或失败的界面刷新。
+                if restored_queue is not None:
+                    self._download_queue = previous_queue if rollback else restored_queue
+                if restored_draft is not None:
+                    self.draft = previous_draft if rollback else restored_draft
+                if "settings.json" in selected:
+                    candidate = previous_settings if rollback else Settings(previous_settings.path)
+                    if not rollback and (candidate.modules_damaged or candidate.recovery_error):
+                        raise ValueError("恢复后的设置无法正常读入。")
+                    self.settings = candidate
+                    self.modules = previous_modules if rollback else ModuleManager(candidate)
+                    for page in (self.settings_page, self._workspace_page, self._preview_page, self._umm_page):
+                        if page is not None:
+                            page.settings = candidate
+                if "records.json" in selected:
+                    self.db.load()
+                if "level_library.json" in selected:
+                    self.library_db.load(save_migration=False)
+                if restored_draft is not None:
+                    try:
+                        self._replace_draft(self.draft)
+                    finally:
+                        if rollback and not save_pending:
+                            self._save_timer.stop()
+                if restored_queue is not None:
+                    self._sync_download_ui()
+                    self._refresh_home_continuations()
+                if "records.json" in selected:
+                    self._refresh_history()
+                if "level_library.json" in selected:
+                    self._refresh_library()
+                if restored_draft is not None:
+                    self._refresh_home()
+                if "settings.json" in selected:
+                    self.settings_page.load()
+                    self._apply_module_views()
+                    self._apply_theme()
+
+            result = restore_backup(
+                plan, selected, local_settings=previous_settings.as_dict(),
+                apply_runtime=refresh, rollback_runtime=lambda: refresh(rollback=True),
+            )
         except Exception as exc:
             logging.getLogger("adofai").exception("受控恢复失败")
-            return False, f"恢复未完成：{exc}\n已保留恢复前的数据备份，请检查提示后重试。"
+            return False, f"恢复未完成：{exc}"
         return True, f"已恢复 {len(result['restored'])} 个文件。\n恢复前数据保存在：{result['safety_backup']}\n不会自动恢复登录凭据或执行撤销计划。"
 
     def start_hotkey_listener(self) -> None:
@@ -1130,6 +1150,7 @@ class MainWindow(ModuleControl, QMainWindow):
 
     def _show_data_recovery_status(self) -> None:
         messages = [str(error) for error in (
+            self.settings.recovery_error,
             self.db.recovery_error,
             self.library_db.recovery_error,
             draft_recovery_info().get("error"),
@@ -1723,6 +1744,7 @@ class MainWindow(ModuleControl, QMainWindow):
         dialog.variantRequested.connect(
             lambda member: self._apply_library_variant(dialog, item, member)
         )
+        self._ensure_variant_switch_hooks(dialog)
         dialog.tufFillRequested.connect(
             lambda key: self._fill_tuf_metadata(dialog, item, key)
         )
@@ -1738,7 +1760,10 @@ class MainWindow(ModuleControl, QMainWindow):
             self._delete_library_entry(key)
 
         dialog.removeRequested.connect(remove_entry)
-        dialog.exec()
+        try:
+            dialog.exec()
+        finally:
+            self._cancel_variant_switch(dialog, dialog_closed=True)
 
     def _open_chart_analyzer_from_detail(
         self, dialog: ChartDetailDialog, level_id: int
@@ -2678,6 +2703,16 @@ class MainWindow(ModuleControl, QMainWindow):
         if not key:
             dialog.set_variant_error("切换失败：条目缺少 key")
             return
+        self._ensure_variant_switch_hooks(dialog)
+        if needs_background_variant_io(item.entry):
+            dialog.set_variant_switching(member)
+            state = self._variant_switches.get(dialog)
+            if state is not None:
+                state["pending"] = (item, member)
+                state["worker"].cancel()
+                return
+            self._start_variant_switch(dialog, item, member)
+            return
         try:
             entry = self.library_db.set_variant(key, member)
         except (KeyError, OSError, ValueError) as exc:
@@ -2692,6 +2727,141 @@ class MainWindow(ModuleControl, QMainWindow):
             item.level = level
         dialog.refresh_entry(entry, note=f"已切换到变体：{member}")
         self.toast.show_message(f"已切换谱面变体：{member}", "ok")
+
+    def _ensure_variant_switch_hooks(self, dialog: ChartDetailDialog) -> None:
+        if getattr(dialog, "_variant_switch_hooks_installed", False):
+            return
+        dialog.finished.connect(
+            lambda _result: self._cancel_variant_switch(dialog, dialog_closed=True)
+        )
+        dialog.dialogClosed.connect(
+            lambda: self._cancel_variant_switch(dialog, dialog_closed=True)
+        )
+        dialog._variant_switch_hooks_installed = True
+
+    def _start_variant_switch(
+        self,
+        dialog: ChartDetailDialog,
+        item: ChartItem,
+        member: str,
+    ) -> None:
+        if self._closing or not self._dialog_alive(dialog):
+            return
+        key = str((item.entry or {}).get("key") or "")
+        expected = self.library_db.get(key)
+        if not key or expected is None:
+            dialog.set_variant_error("切换失败：谱面条目已不存在，请重新打开详情")
+            return
+        dialog.set_variant_switching(member)
+        worker = ChartVariantSwitchWorker(
+            str(self.library_db.path),
+            key,
+            member,
+            expected_entry=deepcopy(expected),
+        )
+        state: dict[str, Any] = {
+            "worker": worker,
+            "thread": None,
+            "item": item,
+            "member": member,
+            "pending": None,
+            "terminal": False,
+            "thread_finished": False,
+            "outcome": None,
+            "dialog_closed": False,
+        }
+        self._variant_switches[dialog] = state
+
+        def on_finished(entry: dict[str, Any]) -> None:
+            self._record_variant_switch(dialog, state, "finished", entry)
+
+        def on_failed(message: str) -> None:
+            self._record_variant_switch(dialog, state, "failed", message)
+
+        def on_cancelled(message: str) -> None:
+            self._record_variant_switch(dialog, state, "cancelled", message)
+
+        def on_thread_finished() -> None:
+            state["thread_finished"] = True
+            self._finish_variant_switch(dialog, state)
+
+        state["thread"] = self._start_worker(
+            worker,
+            on_finished=on_finished,
+            on_failed=on_failed,
+            on_cancelled=on_cancelled,
+            on_thread_finished=on_thread_finished,
+        )
+
+    def _record_variant_switch(
+        self,
+        dialog: ChartDetailDialog,
+        state: dict[str, Any],
+        outcome: str,
+        payload: Any,
+    ) -> None:
+        if self._variant_switches.get(dialog) is not state or state["terminal"]:
+            return
+        state["terminal"] = True
+        state["outcome"] = (outcome, payload)
+        self._finish_variant_switch(dialog, state)
+
+    def _finish_variant_switch(
+        self,
+        dialog: ChartDetailDialog,
+        state: dict[str, Any],
+    ) -> None:
+        if (
+            self._variant_switches.get(dialog) is not state
+            or not state["terminal"]
+            or not state["thread_finished"]
+        ):
+            return
+        outcome, payload = state["outcome"]
+        pending = state["pending"]
+        closed = bool(state["dialog_closed"]) or not self._dialog_alive(dialog)
+        if outcome == "finished":
+            self.library_db.load()
+            self._refresh_library()
+            if pending is None and not closed:
+                item = state["item"]
+                key = str((item.entry or {}).get("key") or "")
+                entry = self.library_db.get(key) or payload
+                item.entry = entry
+                level = LevelInfo.from_dict(entry)
+                if level is not None:
+                    item.level = level
+                member = state["member"]
+                dialog.refresh_entry(entry, note=f"已切换到变体：{member}")
+                self.toast.show_message(f"已切换谱面变体：{member}", "ok")
+        elif pending is None and not closed:
+            if outcome == "cancelled":
+                dialog.set_variant_error(payload or "已取消切换谱面变体")
+            else:
+                dialog.set_variant_error(f"切换失败：{payload}")
+        if pending is not None and not closed and not self._closing:
+            self._variant_switches.pop(dialog, None)
+            next_item, next_member = pending
+            self._start_variant_switch(dialog, next_item, next_member)
+        else:
+            self._variant_switches.pop(dialog, None)
+
+    def _cancel_variant_switch(
+        self,
+        dialog: ChartDetailDialog,
+        *,
+        dialog_closed: bool = False,
+    ) -> None:
+        state = self._variant_switches.get(dialog)
+        if state is None:
+            return
+        if dialog_closed:
+            state["dialog_closed"] = True
+        state["pending"] = None
+        worker = state.get("worker")
+        cancel = getattr(worker, "cancel", None)
+        if callable(cancel):
+            cancel()
 
     def _fill_tuf_metadata(
         self,
@@ -4288,6 +4458,10 @@ class MainWindow(ModuleControl, QMainWindow):
         self.settings.update(values)
         try:
             self.settings.save()
+        except ValueError as exc:
+            self.settings._data = previous
+            self.settings_page._appearance_error(str(exc))
+            return False
         except OSError:
             self.settings._data = previous
             self.settings_page._appearance_error("无法写入设置文件，请检查目录权限或磁盘空间后重试。")
@@ -5243,6 +5417,8 @@ class MainWindow(ModuleControl, QMainWindow):
         self._collect_completed_upload()
         self._collect_completed_update()
         self._prune_jobs()
+        for dialog in list(self._variant_switches):
+            self._cancel_variant_switch(dialog)
         running = [thread for thread in self._jobs if thread.isRunning()]
         # 线程停止不等于 UI 已收到终态；保留 worker 的整个交接窗口。
         update_in_flight = self._update_download_worker is not None and not self._pending_update
@@ -5317,7 +5493,7 @@ class MainWindow(ModuleControl, QMainWindow):
                         if self._persist_draft() is False:
                             raise OSError("草稿未能安全保存，请保留当前窗口后重试。")
                     self._save_window_state()
-                except OSError as exc:
+                except (OSError, ValueError) as exc:
                     QMessageBox.warning(self, "暂未退出", f"保存设置失败，应用未退出，也未启动更新安装。\n{exc}")
                 else:
                     self._collect_completed_upload()

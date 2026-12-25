@@ -253,9 +253,13 @@ def test_failed_settings_replace_preserves_original(tmp_path, monkeypatch):
     before = settings.path.read_bytes()
     from pathlib import Path
     original_replace = Path.replace
+    attempts = []
 
     def fail_target(path, target):
-        if path == settings.path.with_suffix(".tmp"):
+        if target == settings.path:
+            attempts.append(path)
+            assert path.parent == settings.path.parent
+            assert path.is_file() and path.suffix == ".tmp"
             raise PermissionError("synthetic read-only target")
         return original_replace(path, target)
 
@@ -264,3 +268,5 @@ def test_failed_settings_replace_preserves_original(tmp_path, monkeypatch):
     with pytest.raises(PermissionError):
         settings.save()
     assert settings.path.read_bytes() == before
+    assert len(attempts) == 1
+    assert not attempts[0].exists()

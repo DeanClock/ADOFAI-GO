@@ -6,7 +6,7 @@ os.environ.setdefault("ADOFAI_NO_AUTOLOGIN", "1")
 
 import pytest
 
-from adofai_publisher.browser import redact_secrets
+from adofai_publisher.browser import BILI_MANAGER_URL, redact_secrets
 from adofai_publisher.workers import (
     BiliUploadWorker,
     click_submit,
@@ -412,10 +412,30 @@ class FakeClock:
 
 def test_wait_submit_result_returns_bvid_from_url():
     page = FakePage(
-        url="https://member.bilibili.com/platform/upload-manager/article?bvid=BV1xx411c7mD"
+        url="https://member.bilibili.com/platform/upload/success?bvid=BV1xx411c7mD"
     )
 
     assert wait_submit_result(page) == ("submitted", "BV1xx411c7mD")
+
+
+def test_wait_submit_result_ignores_upload_manager_history_bv():
+    page = FakePage(
+        url="https://member.bilibili.com/platform/upload-manager/article?bvid=BV1xx411c7mD",
+        body="稿件投递成功 旧稿 BV1bb2222222 审核中",
+    )
+    clock = FakeClock()
+
+    assert wait_submit_result(page, timeout=180, clock=clock) == ("timeout", "")
+
+
+def test_wait_submit_result_does_not_treat_upload_manager_url_as_success():
+    page = FakePage(
+        url="https://member.bilibili.com/platform/upload-manager/article",
+        body="上传完成",
+    )
+    clock = FakeClock()
+
+    assert wait_submit_result(page, timeout=180, clock=clock) == ("timeout", "")
 
 
 def test_wait_submit_result_blocks_immediately():
@@ -482,6 +502,38 @@ class ManagerPage(FakePage):
     def eval_on_selector_all(self, selector, script):
         assert selector == "a[href]:visible"
         return self.links
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_unrelated_video_in_upload_description_is_not_submission(manual):
+    page = FakePage(body="上传完成\n参考视频 BV1bb2222222", url="https://member.bilibili.com/platform/upload/video/frame")
+    wait = wait_for_manual_finish if manual else wait_submit_result
+    assert wait(page, timeout=180, clock=FakeClock()) == ("timeout", "")
+
+
+def test_success_page_ignores_unrelated_links_and_description():
+    page = ManagerPage([["相关推荐", "", "/video/BV1bb2222222"]], body="稿件投递成功\n参考 BV1bb2222222")
+    assert wait_submit_result(page) == ("submitted", "")
+
+
+def test_wait_submit_result_uses_single_success_link():
+    page = ManagerPage(
+        [["查看稿件", "", "https://www.bilibili.com/video/BV1aa1111111/"]],
+        body="稿件投递成功",
+    )
+    page.url = "https://member.bilibili.com/platform/upload/video/frame"
+
+    assert wait_submit_result(page) == ("submitted", "BV1aa1111111")
+
+
+def test_wait_submit_result_ambiguous_success_links_do_not_bind():
+    page = ManagerPage([
+        ["查看稿件", "", "https://www.bilibili.com/video/BV1aa1111111/"],
+        ["查看稿件", "", "https://www.bilibili.com/video/BV1bb2222222/"],
+    ], body="稿件投递成功")
+    page.url = "https://member.bilibili.com/platform/upload/video/frame"
+
+    assert wait_submit_result(page) == ("submitted", "")
 
 
 @pytest.mark.parametrize("prefix", ["//www.bilibili.com", "https://www.bilibili.com", ""])
@@ -591,6 +643,26 @@ def test_wait_for_manual_finish_accepts_success_message():
     page = FakePage(body="稿件投递成功")
 
     assert wait_for_manual_finish(page) == ("submitted", "")
+
+
+def test_wait_for_manual_finish_uses_single_success_link():
+    page = ManagerPage(
+        [["查看稿件", "", "https://www.bilibili.com/video/BV1aa1111111/"]],
+        body="稿件投递成功",
+    )
+    page.url = "https://member.bilibili.com/platform/upload/video/frame"
+
+    assert wait_for_manual_finish(page) == ("submitted", "BV1aa1111111")
+
+
+def test_wait_for_manual_finish_ignores_upload_manager_history_bv():
+    page = FakePage(
+        url="https://member.bilibili.com/platform/upload-manager/article?bvid=BV1xx411c7mD",
+        body="稿件投递成功 旧稿 BV1bb2222222 审核中",
+    )
+    done = Flag(True)
+
+    assert wait_for_manual_finish(page, done=done) == ("done", "")
 
 
 def test_wait_for_manual_finish_returns_done_when_user_confirms():
@@ -1167,45 +1239,91 @@ def test_upload_worker_manual_timeout_closes_browser_only_at_the_end(
     assert manual
 
 
-def test_upload_worker_saves_manager_link_after_success(monkeypatch, tmp_path, caplog):
+def test_upload_worker_saves_current_bv_from_success_response(
+    monkeypatch, tmp_path, caplog
+):
     page = ManagerPage([
-        ["【冰与火之舞】carnation 97.48%", "", "//www.bilibili.com/video/BV1aa1111111/"],
+        ["【冰与火之舞】carnation 97.48%", "", "//www.bilibili.com/video/BV1bb2222222/"],
     ], "上传完成")
     monkeypatch.setattr(
-        "adofai_publisher.workers.wait_submit_result", lambda *_a, **_k: ("submitted", ""),
+        "adofai_publisher.workers.wait_submit_result",
+        lambda *_a, **_k: ("submitted", "BV1aa1111111"),
     )
     finished, failed, context, manual = _run_worker(monkeypatch, tmp_path, page, caplog)
     assert not failed and not manual and context.closed
-    assert len(finished) == 1
-    assert finished[0]["submitted"] is True
-    assert finished[0]["bvid"] == "BV1aa1111111"
-    assert finished[0]["url"] == "https://www.bilibili.com/video/BV1aa1111111"
+    assert finished == [{
+        "bvid": "BV1aa1111111",
+        "url": "https://www.bilibili.com/video/BV1aa1111111",
+        "submitted": True,
+    }]
 
 
-def test_upload_worker_finds_bvid_in_manager_after_manual_done(
+def test_upload_worker_keeps_success_without_bv_when_only_manager_draft_exists(
     monkeypatch, tmp_path, caplog
 ):
-    page = FakePage(
-        body=(
-            "上传完成\n【冰与火之舞】carnation 97.48% BV1aa1111111 审核中"
-        )
+    page = ManagerPage([
+        ["【冰与火之舞】carnation 97.48%", "", "//www.bilibili.com/video/BV1bb2222222/"],
+    ], "上传完成")
+    monkeypatch.setattr(
+        "adofai_publisher.workers.wait_submit_result",
+        lambda *_a, **_k: ("submitted", ""),
+    )
+
+    finished, failed, context, manual = _run_worker(monkeypatch, tmp_path, page, caplog)
+
+    assert failed == []
+    assert manual == []
+    assert context.closed is True
+    assert BILI_MANAGER_URL not in page.gotos
+    assert finished == [{"bvid": "", "submitted": True}]
+
+
+def test_upload_worker_manual_done_without_current_identity_fails(
+    monkeypatch, tmp_path, caplog
+):
+    page = ManagerPage([
+        ["【冰与火之舞】carnation 97.48%", "", "//www.bilibili.com/video/BV1bb2222222/"],
+    ], "上传完成")
+    monkeypatch.setattr(
+        "adofai_publisher.workers.wait_submit_result",
+        lambda *_a, **_k: ("timeout", ""),
     )
     monkeypatch.setattr(
         "adofai_publisher.workers.wait_for_manual_finish",
         lambda *_a, **_k: ("done", ""),
     )
+
+    finished, failed, context, manual = _run_worker(monkeypatch, tmp_path, page, caplog)
+
+    assert finished == []
+    assert failed and "没有检测到本次投稿成功的 BV 号或成功提示" in failed[0]
+    assert BILI_MANAGER_URL not in page.gotos
+    assert manual
+    assert context.closed is True
+
+
+def test_upload_worker_manual_success_without_bv_stays_success(
+    monkeypatch, tmp_path, caplog
+):
+    page = ManagerPage([
+        ["【冰与火之舞】carnation 97.48%", "", "//www.bilibili.com/video/BV1bb2222222/"],
+    ], "上传完成")
     monkeypatch.setattr(
         "adofai_publisher.workers.wait_submit_result",
         lambda *_a, **_k: ("timeout", ""),
     )
-
-    finished, failed, _context, manual = _run_worker(
-        monkeypatch, tmp_path, page, caplog
+    monkeypatch.setattr(
+        "adofai_publisher.workers.wait_for_manual_finish",
+        lambda *_a, **_k: ("submitted", ""),
     )
 
+    finished, failed, context, manual = _run_worker(monkeypatch, tmp_path, page, caplog)
+
     assert failed == []
-    assert finished[0]["bvid"] == "BV1aa1111111"
     assert manual
+    assert context.closed is True
+    assert BILI_MANAGER_URL not in page.gotos
+    assert finished == [{"bvid": "", "submitted": True}]
 
 
 def test_upload_worker_missing_submit_button_defers_to_manual(

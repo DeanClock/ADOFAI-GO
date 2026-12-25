@@ -3304,7 +3304,7 @@ class SettingsPage(QWidget):
         if not filename:
             return
         try:
-            result = export_diagnostics(filename)
+            result = export_diagnostics(filename, entries)
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "诊断包导出失败", str(exc))
             return

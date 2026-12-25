@@ -128,3 +128,25 @@ def test_backup_export_rejects_unknown_settings_field(tmp_path):
     (tmp_path / "settings.json").write_text('{"unknown_future_token_field":"safe"}', encoding="utf-8")
     with ZipFile(export_backup(tmp_path / "partial-settings.zip", tmp_path)) as archive:
         assert "settings.json" not in archive.namelist()
+
+
+def test_portable_directory_checks_without_windows_attributes(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from adofai_publisher import data_backup, data_restore
+
+    folder = tmp_path / "nested"
+    folder.mkdir()
+    source = folder / "sample.json"
+    source.write_text("{}", encoding="utf-8")
+    original = type(folder).stat
+
+    def portable_stat(path, **kwargs):
+        info = original(path, **kwargs)
+        return SimpleNamespace(st_mode=info.st_mode)
+
+    with monkeypatch.context() as patch:
+        for module in (data_backup, data_restore):
+            patch.setattr(module, "os", SimpleNamespace(name="posix"))
+        patch.setattr(type(folder), "stat", portable_stat)
+        assert data_backup._safe_source(tmp_path, source)
+        data_restore._safe_root(tmp_path)

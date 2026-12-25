@@ -425,6 +425,12 @@ class LevelLibraryDB:
         self._baseline_entries: dict[str, dict[str, Any]] = {}
         self._baseline_collections: set[str] = set()
         self._rekey_sources: set[str] = set()
+        self._path_index: dict[str, dict[str, None]] = {}
+        self._folder_index: dict[str, dict[str, None]] = {}
+        self._parent_index: dict[str, dict[str, None]] = {}
+        self._location_index_ready = False
+        self._location_index_count = 0
+        self._scan_cancel_event: threading.Event | None = None
         self.recovery_error = ""
         with _COMMIT_LOCKS_GUARD:
             self._commit_lock = _COMMIT_LOCKS.setdefault(
@@ -442,6 +448,7 @@ class LevelLibraryDB:
         self._baseline_entries = {}
         self._baseline_collections = set()
         self._rekey_sources = set()
+        self._invalidate_location_index()
         self.recovery_error = ""
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
@@ -656,6 +663,7 @@ class LevelLibraryDB:
             self._baseline_entries = deepcopy(current)
             self._baseline_collections = set(names)
             self._rekey_sources = set()
+            self._invalidate_location_index()
 
     def all(self) -> list[dict[str, Any]]:
         return sorted(
@@ -779,6 +787,117 @@ class LevelLibraryDB:
             return f"folder:{str(folder).lower()}"
         return f"file:{str(path).lower()}"
 
+    def _invalidate_location_index(self) -> None:
+        self._path_index = {}
+        self._folder_index = {}
+        self._parent_index = {}
+        self._location_index_ready = False
+        self._location_index_count = 0
+
+    @staticmethod
+    def _index_add_key(index: dict[str, dict[str, None]], location: str, key: str) -> None:
+        if not location:
+            return
+        index.setdefault(location, {})[key] = None
+
+    @staticmethod
+    def _index_remove_key(index: dict[str, dict[str, None]], location: str, key: str) -> None:
+        if not location:
+            return
+        bucket = index.get(location)
+        if not bucket:
+            return
+        bucket.pop(key, None)
+        if not bucket:
+            index.pop(location, None)
+
+    @staticmethod
+    def _entry_parent_location(entry: dict[str, Any]) -> str:
+        stored = str(entry.get("path") or "")
+        if not stored:
+            return ""
+        return _normalize_location(Path(stored).parent)
+
+    def _rebuild_location_index(
+        self, *, cancel_event: threading.Event | None = None,
+    ) -> None:
+        _check_scan_cancelled(cancel_event)
+        path_index: dict[str, dict[str, None]] = {}
+        folder_index: dict[str, dict[str, None]] = {}
+        parent_index: dict[str, dict[str, None]] = {}
+        for key, entry in self._entries.items():
+            _check_scan_cancelled(cancel_event)
+            stored = str(entry.get("path") or "")
+            archive = bool(stored and is_archive_source(stored))
+            self._index_add_key(path_index, _normalize_location(entry.get("path")), key)
+            if not archive:
+                self._index_add_key(folder_index, _normalize_location(entry.get("folder")), key)
+                if stored:
+                    self._index_add_key(parent_index, self._entry_parent_location(entry), key)
+        _check_scan_cancelled(cancel_event)
+        self._path_index = path_index
+        self._folder_index = folder_index
+        self._parent_index = parent_index
+        self._location_index_ready = True
+        self._location_index_count = len(self._entries)
+
+    def _ensure_location_index(self, cancel_event: threading.Event | None = None) -> None:
+        if not self._location_index_ready or self._location_index_count != len(self._entries):
+            self._rebuild_location_index(
+                cancel_event=cancel_event if cancel_event is not None else self._scan_cancel_event
+            )
+
+    def _index_remove_entry(self, key: str, entry: dict[str, Any] | None) -> None:
+        if not self._location_index_ready or entry is None:
+            return
+        stored = str(entry.get("path") or "")
+        archive = bool(stored and is_archive_source(stored))
+        self._index_remove_key(self._path_index, _normalize_location(entry.get("path")), key)
+        if not archive:
+            self._index_remove_key(self._folder_index, _normalize_location(entry.get("folder")), key)
+            if stored:
+                self._index_remove_key(self._parent_index, self._entry_parent_location(entry), key)
+
+    def _index_add_entry(self, key: str, entry: dict[str, Any]) -> None:
+        if not self._location_index_ready:
+            return
+        stored = str(entry.get("path") or "")
+        archive = bool(stored and is_archive_source(stored))
+        self._index_add_key(self._path_index, _normalize_location(entry.get("path")), key)
+        if not archive:
+            self._index_add_key(self._folder_index, _normalize_location(entry.get("folder")), key)
+            if stored:
+                self._index_add_key(self._parent_index, self._entry_parent_location(entry), key)
+
+    def _finish_location_index_update(self) -> None:
+        if self._location_index_ready:
+            self._location_index_count = len(self._entries)
+
+    def _update_location_index(
+        self,
+        old_key: str | None,
+        old_entry: dict[str, Any] | None,
+        new_key: str,
+        new_entry: dict[str, Any],
+        *,
+        reinserted: bool = False,
+    ) -> None:
+        if not self._location_index_ready:
+            return
+        if old_key is not None and old_entry is not None:
+            if old_key == new_key and not reinserted:
+                if (
+                    str(old_entry.get("path") or "") == str(new_entry.get("path") or "")
+                    and str(old_entry.get("folder") or "") == str(new_entry.get("folder") or "")
+                ):
+                    self._finish_location_index_update()
+                    return
+                self._rebuild_location_index(cancel_event=self._scan_cancel_event)
+                return
+            self._index_remove_entry(old_key, old_entry)
+        self._index_add_entry(new_key, new_entry)
+        self._finish_location_index_update()
+
     def _locate_existing_key(
         self,
         level: Any,
@@ -794,37 +913,72 @@ class LevelLibraryDB:
         path = Path(path)
         tuf = _tuf_id(level)
 
+        self._ensure_location_index()
         wanted_path = _normalize_location(path)
         if wanted_path:
-            for key, entry in self._entries.items():
-                stored = entry.get("path")
-                if stored and _normalize_location(stored) == wanted_path:
-                    if _tuf_compatible(tuf, _tuf_id(entry)):
-                        return key
+            for attempt in range(2):
+                stale = False
+                for key in self._path_index.get(wanted_path, ()):
+                    entry = self._entries.get(key)
+                    if entry is None or _normalize_location(entry.get("path")) != wanted_path:
+                        stale = True
+                        continue
+                    if not _tuf_compatible(tuf, _tuf_id(entry)):
+                        continue
+                    if stale:
+                        break
+                    return key
+                if stale and attempt == 0:
+                    self._rebuild_location_index(cancel_event=self._scan_cancel_event)
+                    continue
+                break
 
         folder_norm = _normalize_location(folder) if folder else ""
         if not folder_norm or is_archive_source(path):
             return None
 
-        candidates: list[str] = []
-        for key, entry in self._entries.items():
-            if not _tuf_compatible(tuf, _tuf_id(entry)):
-                continue
-            stored_path = str(entry.get("path") or "")
-            if stored_path:
+        for attempt in range(2):
+            candidates: list[str] = []
+            stale = False
+            for key in self._parent_index.get(folder_norm, ()):
+                entry = self._entries.get(key)
+                if entry is None:
+                    stale = True
+                    continue
+                stored_path = str(entry.get("path") or "")
+                if not stored_path:
+                    stale = True
+                    continue
                 if is_archive_source(stored_path):
                     # 压缩包按文件区分，不并入同目录的谱面条目。
                     continue
-                if _normalize_location(Path(stored_path).parent) == folder_norm:
+                if _normalize_location(Path(stored_path).parent) != folder_norm:
+                    stale = True
+                    continue
+                if _tuf_compatible(tuf, _tuf_id(entry)):
                     candidates.append(key)
-            elif _normalize_location(entry.get("folder")) == folder_norm:
-                candidates.append(key)
-        if not candidates:
-            return None
-        return min(
-            candidates,
-            key=lambda item: (_tuf_id(self._entries[item]) is None, item),
-        )
+            for key in self._folder_index.get(folder_norm, ()):
+                entry = self._entries.get(key)
+                if entry is None:
+                    stale = True
+                    continue
+                if str(entry.get("path") or ""):
+                    continue
+                if _normalize_location(entry.get("folder")) != folder_norm:
+                    stale = True
+                    continue
+                if _tuf_compatible(tuf, _tuf_id(entry)):
+                    candidates.append(key)
+            if stale and attempt == 0:
+                self._rebuild_location_index(cancel_event=self._scan_cancel_event)
+                continue
+            if not candidates:
+                return None
+            return min(
+                candidates,
+                key=lambda item: (_tuf_id(self._entries[item]) is None, item),
+            )
+        return None
 
     def _existing_key_for(
         self,
@@ -870,6 +1024,7 @@ class LevelLibraryDB:
     def _absorb_entry(self, keep_key: str, drop_key: str) -> dict[str, Any]:
         keep = self._entries[keep_key]
         drop = self._entries[drop_key]
+        old_keep = dict(keep)
         for field, value in drop.items():
             # parse_error 描述的是「本地文件能否解析」，不能从另一条记录借过来。
             if field in ("key", "added_at", "updated_at", "tags", "tuf_id", "parse_error"):
@@ -894,6 +1049,15 @@ class LevelLibraryDB:
         keep["updated_at"] = updated[-1] if updated else _now()
         self._entries[keep_key] = keep
         self._entries.pop(drop_key, None)
+        if self._location_index_ready:
+            self._index_remove_entry(drop_key, drop)
+            if (
+                str(old_keep.get("path") or "") != str(keep.get("path") or "")
+                or str(old_keep.get("folder") or "") != str(keep.get("folder") or "")
+            ):
+                self._rebuild_location_index(cancel_event=self._scan_cancel_event)
+            else:
+                self._finish_location_index_update()
         return keep
 
     @staticmethod
@@ -988,6 +1152,7 @@ class LevelLibraryDB:
         new_key = self.location_key(key, folder_path, chart_path)
         if new_key != key and new_key in self._entries:
             raise ValueError(f"目标位置已被条目 {new_key} 占用")
+        old_entry = dict(entry)
         self._record_rekey(key, new_key)
         self._entries.pop(key, None)
         entry["key"] = new_key
@@ -1009,6 +1174,7 @@ class LevelLibraryDB:
             pass
         entry["updated_at"] = _now()
         self._entries[new_key] = entry
+        self._update_location_index(key, old_entry, new_key, entry, reinserted=True)
         return entry
 
     def apply_archive_extraction(self, key: str, result: Any) -> dict[str, Any]:
@@ -1028,6 +1194,7 @@ class LevelLibraryDB:
             return entry
         except Exception:
             self._entries, self._rekey_sources = previous
+            self._invalidate_location_index()
             raise
 
     def _upsert_bound_entry(
@@ -1097,6 +1264,7 @@ class LevelLibraryDB:
         self._record_rekey(key, new_key)
         self._entries.pop(key, None)
         self._entries[new_key] = entry
+        self._update_location_index(key, existing, new_key, entry, reinserted=True)
         return entry
 
     def upsert(self, level: Any, path: Path | str, extra: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1124,6 +1292,7 @@ class LevelLibraryDB:
             existing = {}
         if existing and is_tuf_bound(existing):
             return self._upsert_bound_entry(existing, key, data, path, extra)
+        old_entry = existing if existing else None
 
         def keep(field: str, default: Any = None) -> Any:
             value = data.get(field)
@@ -1208,12 +1377,20 @@ class LevelLibraryDB:
         entry["added_at"] = existing.get("added_at") or _now()
         entry["updated_at"] = _now()
         self._entries[key] = entry
+        self._update_location_index(
+            key if old_entry is not None else None,
+            old_entry,
+            key,
+            entry,
+        )
         return entry
 
     def delete(self, key: str, delete_file: bool = False) -> bool:
         entry = self._entries.pop(key, None)
         if entry is None:
             return False
+        self._index_remove_entry(key, entry)
+        self._finish_location_index_update()
         if delete_file and entry.get("path"):
             try:
                 Path(entry["path"]).unlink()
@@ -1287,9 +1464,15 @@ class LevelLibraryDB:
             self._record_rekey(removed_key, new_key)
             self._entries.pop(removed_key, None)
         self._entries[new_key] = data
+        self._index_remove_entry(key, entry)
+        if duplicate_mode == "merge":
+            for dup_key, duplicate_entry in duplicates:
+                self._index_remove_entry(dup_key, duplicate_entry)
+        self._index_add_entry(new_key, data)
+        self._finish_location_index_update()
         return data
 
-    def set_variant(self, key: str, member: str) -> dict[str, Any]:
+    def set_variant(self, key: str, member: str, *, cancel_event=None) -> dict[str, Any]:
         """把条目切换到容器里的指定谱面变体，并按该成员重解析。
 
         只改索引里的解析结果，不移动或重命名磁盘文件。变体不存在/解析失败时
@@ -1301,7 +1484,8 @@ class LevelLibraryDB:
         container = variant_container(entry)
         if container is None:
             raise ValueError("找不到谱面容器")
-        profile = parse_chart_member(container, member)
+        profile = parse_chart_member(container, member, cancel_event=cancel_event)
+        _check_scan_cancelled(cancel_event)
         if profile.error:
             # 解析失败的成员不写入条目，避免把索引指向一个用不了的变体。
             raise ValueError(profile.error)
@@ -1370,6 +1554,10 @@ class LevelLibraryDB:
         self._entries.pop(keep_key, None)
         self._entries.pop(drop_key, None)
         self._entries[new_key] = merged
+        self._index_remove_entry(keep_key, keep)
+        self._index_remove_entry(drop_key, drop)
+        self._index_add_entry(new_key, merged)
+        self._finish_location_index_update()
         return merged
 
     def unbind_tuf(self, key: str) -> dict[str, Any]:
@@ -1393,6 +1581,7 @@ class LevelLibraryDB:
         self._record_rekey(key, new_key)
         self._entries.pop(key, None)
         self._entries[new_key] = entry
+        self._update_location_index(key, original, new_key, entry, reinserted=True)
         return entry
 
     def scan(
@@ -1407,6 +1596,8 @@ class LevelLibraryDB:
         previous = (
             deepcopy(self._entries), set(self._collection_names), set(self._rekey_sources)
         ) if cancel_event is not None else None
+        previous_cancel_event = self._scan_cancel_event
+        self._scan_cancel_event = cancel_event
         try:
             result = self._scan(
                 directory, cancel_event=cancel_event, archive_prepare=archive_prepare,
@@ -1416,7 +1607,10 @@ class LevelLibraryDB:
         except (ScanCancelled, ArchiveExtractionCancelled):
             if previous is not None:
                 self._entries, self._collection_names, self._rekey_sources = previous
+            self._invalidate_location_index()
             raise
+        finally:
+            self._scan_cancel_event = previous_cancel_event
 
     def _scan(
         self, directory: Path | str, *, cancel_event: threading.Event | None = None,
@@ -1434,6 +1628,7 @@ class LevelLibraryDB:
             return result
         _check_scan_cancelled(cancel_event)
         self.dedupe_locations()
+        self._ensure_location_index()
         files: list[Path] = []
         pending = [root]
         while pending:
@@ -1522,6 +1717,7 @@ class LevelLibraryDB:
                 result.scan_errors.append(f"扫描压缩包失败：{archive}：{exc}")
                 result.failed_count += 1
         _check_scan_cancelled(cancel_event)
+        self._ensure_location_index()
         return result
 
     def _entry_at_path(self, path: Path) -> dict[str, Any] | None:
@@ -1529,9 +1725,21 @@ class LevelLibraryDB:
         wanted = _normalize_location(path)
         if not wanted:
             return None
-        for entry in self._entries.values():
-            if _normalize_location(entry.get("path")) == wanted:
+        self._ensure_location_index()
+        for attempt in range(2):
+            stale = False
+            for key in self._path_index.get(wanted, ()):
+                entry = self._entries.get(key)
+                if entry is None or _normalize_location(entry.get("path")) != wanted:
+                    stale = True
+                    continue
+                if stale:
+                    break
                 return entry
+            if stale and attempt == 0:
+                self._rebuild_location_index(cancel_event=self._scan_cancel_event)
+                continue
+            return None
         return None
 
     def _entry_at_folder(self, folder: Path) -> dict[str, Any] | None:
@@ -1539,13 +1747,25 @@ class LevelLibraryDB:
         wanted = _normalize_location(folder)
         if not wanted:
             return None
-        for entry in self._entries.values():
-            if _normalize_location(entry.get("folder")) != wanted:
+        self._ensure_location_index()
+        for attempt in range(2):
+            stale = False
+            for key in self._folder_index.get(wanted, ()):
+                entry = self._entries.get(key)
+                if entry is None or _normalize_location(entry.get("folder")) != wanted:
+                    stale = True
+                    continue
+                stored = str(entry.get("path") or "")
+                if stored and is_archive_source(stored):
+                    stale = True
+                    continue
+                if stale:
+                    break
+                return entry
+            if stale and attempt == 0:
+                self._rebuild_location_index(cancel_event=self._scan_cancel_event)
                 continue
-            stored = str(entry.get("path") or "")
-            if stored and is_archive_source(stored):
-                continue
-            return entry
+            return None
         return None
 
     def _level_from_profile(
@@ -1611,15 +1831,20 @@ class LevelLibraryDB:
             if prepared_archive is not None:
                 profile = parse_ard(str(prepared_archive.main_path))
                 variant = prepared_archive.member
-            elif archive_source and not is_package_file(path):
-                profile = ARDProfile(path=str(path), error="压缩包损坏或无法验证")
+            elif archive_source:
+                if not is_package_file(path):
+                    profile = ARDProfile(path=str(path), error="压缩包损坏或无法验证")
+                else:
+                    # 默认成员名和谱面信息取自同一次解码，失败时不重开容器。
+                    profile = parse_chart_member(path, variant, cancel_event=cancel_event)
+                    if not variant and profile.path != str(path):
+                        variant = profile.path
             elif variant:
-                if not archive_source:
-                    member = folder / variant
-                    if not member.is_relative_to(folder) or ".." in Path(variant).parts:
-                        raise ValueError("已保存变体超出谱面目录")
-                    _copy_check_ancestors(member)
-                    _copy_snapshot(member)
+                member = folder / variant
+                if not member.is_relative_to(folder) or ".." in Path(variant).parts:
+                    raise ValueError("已保存变体超出谱面目录")
+                _copy_check_ancestors(member)
+                _copy_snapshot(member)
                 profile = parse_chart_member(container, variant)
             else:
                 profile = parse_ard(str(path))
@@ -1638,11 +1863,13 @@ class LevelLibraryDB:
                 for existing_key, current in list(self._entries.items()):
                     if current is existing:
                         self._entries.pop(existing_key, None)
+                        self._index_remove_entry(existing_key, existing)
+                        self._finish_location_index_update()
                         break
             result.skipped_count += 1
             return
         if not variant:
-            variant = _default_variant_name(container, path)
+            variant = path.name if archive_source else _default_variant_name(container, path)
         _check_scan_cancelled(cancel_event)
         try:
             relative = folder.relative_to(root).parts
@@ -1694,11 +1921,14 @@ class LevelLibraryDB:
             folder = entry.get("folder")
             if folder and not Path(folder).is_dir():
                 del self._entries[key]
+                self._index_remove_entry(key, entry)
                 removed.append(key)
                 continue
             if entry.get("path") and not Path(entry["path"]).is_file():
                 del self._entries[key]
+                self._index_remove_entry(key, entry)
                 removed.append(key)
+        self._finish_location_index_update()
         return removed
 
 

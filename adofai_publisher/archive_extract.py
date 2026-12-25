@@ -20,7 +20,7 @@ import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
-from .chart_formats import package_stream, package_suffix
+from .chart_formats import ignored_member, package_stream, package_suffix
 
 ARCHIVE_SUFFIXES = (".zip", ".adozip", ".7z", ".rar")
 
@@ -221,9 +221,7 @@ def _read_members(archive: zipfile.ZipFile, cancel_event, *, total_limit=None) -
             if previous is None and len(nodes) >= 20_000:
                 raise ArchiveExtractionError("压缩包目录节点超过安全限制")
             nodes[node_key] = (node_parts, node_directory)
-        ignored = any(part.casefold() == "__macosx" for part in parts) or parts[-1].casefold() in {
-            ".ds_store", "thumbs.db",
-        }
+        ignored = ignored_member(parts)
         members.append(_Member(info, parts, directory, ignored))
     if total_size > max(total_compressed, 1) * MAX_COMPRESSION_RATIO:
         raise ArchiveExtractionError("压缩包总压缩比超过安全限制")
@@ -601,8 +599,8 @@ def check_directory(handle, end_record):
 
 
 @contextmanager
-def _checked_zip(handle, cancel_event):
-    with package_stream(handle, cancel_event) as stream:
+def _checked_zip(handle, cancel_event, *, target_parent=None):
+    with package_stream(handle, cancel_event, target_parent=target_parent) as stream:
         check_directory(stream, zipfile._EndRecData(stream))
         with zipfile.ZipFile(stream) as archive:
             yield archive
@@ -622,7 +620,7 @@ def open_chart_package(path, cancel_event=None):
         raise ArchiveExtractionError("谱面包格式异常") from exc
 
 
-def read_chart_member(archive, member, budget=None):
+def read_chart_member(archive, member, budget=None, *, cancel_event=None):
     if member.info.file_size > MAX_MAIN_BYTES:
         raise ArchiveExtractionError("谱面大小超过解析安全限制")
     if budget is None:
@@ -630,7 +628,7 @@ def read_chart_member(archive, member, budget=None):
     if budget[0] + member.info.file_size > MAX_VARIANT_BYTES:
         raise ArchiveExtractionError("变体总量超过解析安全限制")
     with io.BytesIO() as output:
-        _stream_member(archive, archive.fp, member, output, budget, None,
+        _stream_member(archive, archive.fp, member, output, budget, cancel_event,
                        total_limit=MAX_VARIANT_BYTES)
         return output.getvalue()
 
@@ -679,7 +677,7 @@ def extract_chart_archive(
                 raise ArchiveExtractionError("压缩包在读取前已变化")
             archive_digest = _digest_handle(handle, cancel_event)
             handle.seek(0)
-            with _checked_zip(handle, cancel_event) as opened:
+            with _checked_zip(handle, cancel_event, target_parent=requested.parent) as opened:
                 members = _read_members(opened, cancel_event)
                 kept = [member for member in members if not member.ignored]
                 files = [member for member in kept if not member.directory]

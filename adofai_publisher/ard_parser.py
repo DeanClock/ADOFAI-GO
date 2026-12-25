@@ -170,7 +170,7 @@ class ChartVariant:
         return data
 
 
-def list_chart_variants(path: str | Path) -> list[ChartVariant]:
+def list_chart_variants(path: str | Path, *, cancel_event=None) -> list[ChartVariant]:
     """列出一个谱面包里所有 .adofai 变体（压缩包内成员，或文件夹下的文件）。
 
     返回项按 :func:`find_chart_member` 同样的偏好稳定排序：level/main 在前，
@@ -225,7 +225,7 @@ def list_chart_variants(path: str | Path) -> list[ChartVariant]:
         return [ChartVariant(member=target.name, profile=profile)]
 
     try:
-        with open_chart_package(target) as (archive, members):
+        with open_chart_package(target, cancel_event) as (archive, members):
             names = sorted(
                 (
                     name
@@ -237,9 +237,11 @@ def list_chart_variants(path: str | Path) -> list[ChartVariant]:
             )
             budget = [0]
             for name in names:
+                if cancel_event is not None and cancel_event.is_set():
+                    return []
                 profile = ARDProfile(path=name)
                 try:
-                    payload = read_chart_member(archive, members[name], budget)
+                    payload = read_chart_member(archive, members[name], budget, cancel_event=cancel_event)
                 except ArchiveExtractionError as exc:
                     profile.error = str(exc)
                 except (KeyError, OSError, RuntimeError):
@@ -270,7 +272,7 @@ def default_chart_member(container: str | Path) -> str:
     return target.name
 
 
-def parse_chart_member(container: str | Path, member: str = "") -> ARDProfile:
+def parse_chart_member(container: str | Path, member: str = "", *, cancel_event=None) -> ARDProfile:
     """只解析容器里指定的那一份谱面，不枚举其它变体。
 
     ``container`` 可以是压缩包、文件夹或单个 .adofai 文件；``member`` 是压缩包
@@ -328,7 +330,7 @@ def parse_chart_member(container: str | Path, member: str = "") -> ARDProfile:
         return profile
 
     try:
-        with open_chart_package(target) as (archive, members):
+        with open_chart_package(target, cancel_event) as (archive, members):
             names = archive.namelist()
             name = member or find_chart_member(names)
             if not name:
@@ -337,8 +339,9 @@ def parse_chart_member(container: str | Path, member: str = "") -> ARDProfile:
             if name not in names:
                 profile.error = f"谱面变体不存在：{name}"
                 return profile
+            profile.path = name
             try:
-                payload = read_chart_member(archive, members[name])
+                payload = read_chart_member(archive, members[name], cancel_event=cancel_event)
             except ArchiveExtractionError as exc:
                 profile.error = str(exc)
                 return profile
@@ -352,7 +355,6 @@ def parse_chart_member(container: str | Path, member: str = "") -> ARDProfile:
         profile.error = "谱面包解析失败"
         return profile
 
-    profile.path = name
     _fill_profile_from_payload(profile, payload)
     return profile
 

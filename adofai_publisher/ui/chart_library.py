@@ -2,11 +2,27 @@ from __future__ import annotations
 
 import random
 import re
+import threading
 from dataclasses import dataclass
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from PySide6.QtCore import QAbstractListModel, QEvent, QModelIndex, QRect, QRectF, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import (
+    QAbstractListModel,
+    QEvent,
+    QModelIndex,
+    QObject,
+    QRect,
+    QRectF,
+    QRunnable,
+    QSize,
+    QThreadPool,
+    Qt,
+    QTimer,
+    QUrl,
+    Signal,
+)
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -67,10 +83,18 @@ from ..download_tasks import (
     UNFINISHED_STATUSES,
     DownloadTask,
 )
+from ..archive_extract import ArchiveExtractionCancelled
 from ..ard_parser import list_chart_variants
+from ..chart_formats import package_suffix
 from ..models import LevelInfo
 from ..difficulty_icons import difficulty_pixmap
-from ..level_library import entry_variant, is_tuf_bound, variant_container
+from ..level_library import (
+    LevelLibraryDB,
+    ScanCancelled,
+    entry_variant,
+    is_tuf_bound,
+    variant_container,
+)
 from ..level_paths import CATEGORY_LABELS, category_color, entry_band, entry_category
 from ..modules import MODULES
 from ..submission_status import is_tuf_submitted
@@ -1365,6 +1389,143 @@ class _CoverView(QWidget):
         painter.drawPath(path)
 
 
+def _needs_background_variant_decode(container: Path) -> bool:
+    if container.suffix.lower() in {".7z", ".rar"}:
+        return True
+    try:
+        if not container.is_file():
+            return False
+        with container.open("rb") as stream:
+            return bool(package_suffix(stream.read(8)))
+    except OSError:
+        return False
+
+
+def needs_background_variant_io(entry: dict[str, Any] | None) -> bool:
+    container = variant_container(entry)
+    return container is not None and _needs_background_variant_decode(container)
+
+
+class _VariantListSignals(QObject):
+    finished = Signal(int, object)
+    failed = Signal(int, str)
+    cancelled = Signal(int)
+
+
+class _ChartVariantListTask(QRunnable):
+    def __init__(
+        self,
+        token: int,
+        container: Path,
+        cancel_event: threading.Event,
+        signals: _VariantListSignals,
+    ) -> None:
+        super().__init__()
+        self.setAutoDelete(True)
+        self._token = token
+        self._container = container
+        self._cancel_event = cancel_event
+        self._signals = signals
+
+    def run(self) -> None:
+        try:
+            variants = list_chart_variants(
+                self._container, cancel_event=self._cancel_event
+            )
+        except Exception as exc:
+            try:
+                if self._cancel_event.is_set() or isinstance(
+                    exc, ArchiveExtractionCancelled
+                ):
+                    self._signals.cancelled.emit(self._token)
+                else:
+                    self._signals.failed.emit(
+                        self._token, str(exc) or exc.__class__.__name__
+                    )
+            except RuntimeError:
+                pass
+            return
+        try:
+            if self._cancel_event.is_set():
+                self._signals.cancelled.emit(self._token)
+            else:
+                self._signals.finished.emit(self._token, list(variants or []))
+        except RuntimeError:
+            pass
+
+
+class ChartVariantSwitchWorker(QObject):
+    finished = Signal(object)
+    failed = Signal(str)
+    cancelled = Signal(str)
+
+    def __init__(
+        self,
+        library_path: str,
+        key: str,
+        member: str,
+        *,
+        expected_entry: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__()
+        self.library_path = library_path
+        self.key = key
+        self.member = member
+        self.expected_entry = deepcopy(expected_entry)
+        self._cancel_event = threading.Event()
+        self._terminal_lock = threading.Lock()
+        self._committing = False
+        self._terminal = False
+
+    def cancel(self) -> None:
+        with self._terminal_lock:
+            if not self._committing and not self._terminal:
+                self._cancel_event.set()
+
+    def run(self) -> None:
+        try:
+            if self._cancel_event.is_set():
+                raise ScanCancelled("已取消切换谱面变体")
+            db = LevelLibraryDB(
+                self.library_path,
+                migrate=False,
+                cancel_event=self._cancel_event,
+            )
+            current = db.get(self.key)
+            if current is None:
+                raise KeyError(self.key)
+            if self.expected_entry is not None and current != self.expected_entry:
+                raise ValueError("谱面条目已变化，请刷新后重试")
+            entry = db.set_variant(
+                self.key, self.member, cancel_event=self._cancel_event
+            )
+            if self._cancel_event.is_set():
+                raise ScanCancelled("已取消切换谱面变体")
+            with self._terminal_lock:
+                if self._cancel_event.is_set():
+                    raise ScanCancelled("已取消切换谱面变体")
+                self._committing = True
+            db.save()
+            with self._terminal_lock:
+                self._terminal = True
+            self.finished.emit(deepcopy(entry))
+        except Exception as exc:
+            with self._terminal_lock:
+                self._terminal = True
+                committing = self._committing
+            if not committing and (
+                self._cancel_event.is_set()
+                or isinstance(exc, (ScanCancelled, ArchiveExtractionCancelled))
+            ):
+                self.cancelled.emit("已取消切换谱面变体")
+                return
+            if isinstance(exc, KeyError):
+                message = "谱面条目已不存在，请重新打开详情"
+            else:
+                message = str(exc) or exc.__class__.__name__
+            self.failed.emit(message)
+
+
 class ChartDetailDialog(QDialog):
     downloadRequested = Signal(object)
     publishRequested = Signal(object)
@@ -1377,6 +1538,7 @@ class ChartDetailDialog(QDialog):
     collectionAssignRequested = Signal(str, str)
     recordLoadRequested = Signal(object)
     variantRequested = Signal(str)
+    dialogClosed = Signal()
     tufFillRequested = Signal(str)
     # 用公开接口分析在线谱面（不需要下载整包）。
     analyzeOnlineRequested = Signal(int)
@@ -1435,6 +1597,10 @@ class ChartDetailDialog(QDialog):
         self._variant_status: QLabel | None = None
         self._variant_frame: QFrame | None = None
         self._variant_layout = layout
+        self._variant_list_generation = 0
+        self._variant_list_cancel_event: threading.Event | None = None
+        self._variant_list_signals: dict[int, _VariantListSignals] = {}
+        self._variant_list_closed = False
         self._variant_location = (
             str((item.entry or {}).get("folder") or ""),
             str((item.entry or {}).get("path") or ""),
@@ -1518,7 +1684,7 @@ class ChartDetailDialog(QDialog):
         self._apply_row_values()
 
         self._variant_index = layout.count()
-        self._build_variant_section(layout)
+        self._request_variant_section(layout)
 
         if online:
             self._build_bind_section(layout)
@@ -1692,6 +1858,7 @@ class ChartDetailDialog(QDialog):
         outer.addLayout(actions)
         self._dialog_layout = DialogLayoutController(self, header, history_header)
         theme_bus().changed.connect(self._reflow_detail)
+        self.finished.connect(self._on_variant_dialog_finished)
         self.set_modules(modules)
         self._reflow_detail()
 
@@ -1719,6 +1886,11 @@ class ChartDetailDialog(QDialog):
         if self._cover_pending:
             self._cover_pending = False
             self._apply_cover()
+
+    def closeEvent(self, event):
+        self._on_variant_dialog_finished()
+        self.dialogClosed.emit()
+        super().closeEvent(event)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -1981,9 +2153,23 @@ class ChartDetailDialog(QDialog):
 
     # --- 谱面变体 -----------------------------------------------------------
 
-    def _rebuild_variant_section(self) -> None:
+    def _on_variant_dialog_finished(self, _result: int = 0) -> None:
+        self._variant_list_closed = True
+        self._cancel_variant_listing()
+
+    def _cancel_variant_listing(self) -> None:
+        event = self._variant_list_cancel_event
+        if event is not None:
+            event.set()
+        self._variant_list_cancel_event = None
+        self._variant_list_generation += 1
+
+    def _discard_variant_frame(self) -> None:
         for button in self._variant_buttons.values():
-            button.clicked.disconnect()
+            try:
+                button.clicked.disconnect()
+            except (RuntimeError, TypeError):
+                pass
         if self._variant_frame is not None:
             self._variant_frame.hide()
             self._variant_layout.removeWidget(self._variant_frame)
@@ -1993,36 +2179,141 @@ class ChartDetailDialog(QDialog):
         self._variant_buttons = {}
         self._variant_marks = {}
         self._variant_status = None
-        self._build_variant_section(self._variant_layout)
-        if self._variant_frame is not None:
-            self._variant_layout.removeWidget(self._variant_frame)
-            self._variant_layout.insertWidget(self._variant_index, self._variant_frame)
-            self._variant_frame.setVisible("local" in self._detail_modules)
-            self._variant_frame.setEnabled("local" in self._detail_modules)
 
-    def _build_variant_section(self, layout: QVBoxLayout) -> None:
+    def _variant_context(self) -> tuple[Path, str]:
         key = str((self.item.entry or {}).get("key") or "")
         if self.item.source != "local" or not key:
-            return
+            raise LookupError
         container = variant_container(self.item.entry)
-        if container is None:
-            return
-        try:
-            if not container.exists():
-                return
-            variants = list_chart_variants(container)
-        except OSError:
-            return
-        current = entry_variant(self.item.entry)
+        if container is None or not container.exists():
+            raise LookupError
+        return container, entry_variant(self.item.entry)
+
+    def _filtered_variants(self, variants: list[Any], container: Path, current: str) -> list[Any]:
         if container.is_dir():
-            # 文件夹条目只列同一层的谱面；否则扫描根目录会变成「整个库的变体」。
-            variants = [
+            return [
                 variant
                 for variant in variants
                 if "/" not in variant.member or variant.member == current
             ]
+        return list(variants)
+
+    def _insert_variant_frame(self, frame: QFrame) -> None:
+        self._variant_layout.insertWidget(self._variant_index, frame)
+        visible = "local" in self._detail_modules
+        frame.setVisible(visible)
+        frame.setEnabled(visible)
+
+    def _show_variant_loading(self) -> None:
+        self._discard_variant_frame()
+        frame = QFrame()
+        frame.setObjectName("FilterPanel")
+        box = QVBoxLayout(frame)
+        box.setContentsMargins(12, 10, 12, 10)
+        box.setSpacing(6)
+        title = QLabel("谱面变体")
+        title.setStyleSheet("font-weight: 600;")
+        box.addWidget(title)
+        hint = QLabel("正在读取这个谱面包里的谱面变体…")
+        hint.setObjectName("Faint")
+        hint.setWordWrap(True)
+        box.addWidget(hint)
+        self._variant_frame = frame
+        self._variant_status = QLabel("")
+        self._variant_status.setObjectName("Faint")
+        self._variant_status.setWordWrap(True)
+        self._variant_status.hide()
+        box.addWidget(self._variant_status)
+        self._insert_variant_frame(frame)
+
+    def _request_variant_section(self, layout: QVBoxLayout) -> None:
+        self._variant_layout = layout
+        try:
+            container, current = self._variant_context()
+        except (LookupError, OSError):
+            return
+        if _needs_background_variant_decode(container):
+            self._cancel_variant_listing()
+            self._show_variant_loading()
+            token = self._variant_list_generation
+            event = threading.Event()
+            signals = _VariantListSignals(self)
+            signals.finished.connect(
+                self._on_variant_listing_finished,
+                Qt.ConnectionType.QueuedConnection,
+            )
+            signals.failed.connect(
+                self._on_variant_listing_failed,
+                Qt.ConnectionType.QueuedConnection,
+            )
+            signals.cancelled.connect(
+                self._on_variant_listing_cancelled,
+                Qt.ConnectionType.QueuedConnection,
+            )
+            self._variant_list_cancel_event = event
+            self._variant_list_signals[token] = signals
+            task = _ChartVariantListTask(token, container, event, signals)
+            try:
+                QThreadPool.globalInstance().start(task)
+            except RuntimeError as exc:
+                signals.deleteLater()
+                self._variant_list_signals.pop(token, None)
+                self._variant_list_cancel_event = None
+                self._on_variant_listing_failed(token, str(exc))
+            return
+        self._cancel_variant_listing()
+        self._discard_variant_frame()
+        self._build_variant_section(layout)
+
+    def _release_variant_listing(self, token: int) -> bool:
+        signals = self._variant_list_signals.pop(token, None)
+        if signals is not None:
+            signals.deleteLater()
+        if token != self._variant_list_generation or self._variant_list_closed:
+            return False
+        self._variant_list_cancel_event = None
+        return True
+
+    def _on_variant_listing_finished(self, token: int, variants: list[Any]) -> None:
+        if not self._release_variant_listing(token):
+            return
+        try:
+            container, current = self._variant_context()
+        except (LookupError, OSError):
+            self._discard_variant_frame()
+            return
+        variants = self._filtered_variants(list(variants), container, current)
+        self._discard_variant_frame()
+        if len(variants) > 1:
+            self._render_variant_options(variants, container)
+
+    def _on_variant_listing_failed(self, token: int, message: str) -> None:
+        if not self._release_variant_listing(token):
+            return
+        if self._variant_status is not None:
+            self._variant_status.setText(f"读取谱面变体失败：{message}")
+            self._variant_status.show()
+
+    def _on_variant_listing_cancelled(self, token: int) -> None:
+        self._release_variant_listing(token)
+
+    def _rebuild_variant_section(self) -> None:
+        self._cancel_variant_listing()
+        self._discard_variant_frame()
+        self._request_variant_section(self._variant_layout)
+
+    def _build_variant_section(self, layout: QVBoxLayout) -> None:
+        try:
+            container, current = self._variant_context()
+            variants = list_chart_variants(container)
+        except (LookupError, OSError):
+            return
+        variants = self._filtered_variants(variants, container, current)
         if len(variants) <= 1:
             return
+        self._render_variant_options(variants, container)
+
+    def _render_variant_options(self, variants: list[Any], container: Path) -> None:
         self._variants = variants
 
         frame = QFrame()
@@ -2091,14 +2382,17 @@ class ChartDetailDialog(QDialog):
         self._variant_status.hide()
         box.addWidget(self._variant_status)
         self._apply_variant_marks()
-        layout.addWidget(frame)
+        self._insert_variant_frame(frame)
 
-    def _choose_variant(self, member: str) -> None:
+    def set_variant_switching(self, member: str) -> None:
         for button in self._variant_buttons.values():
             button.setEnabled(False)
         if self._variant_status is not None:
             self._variant_status.setText(f"正在切换变体：{member}…")
             self._variant_status.show()
+
+    def _choose_variant(self, member: str) -> None:
+        self.set_variant_switching(member)
         self.variantRequested.emit(member)
 
     def _apply_variant_marks(self) -> None:

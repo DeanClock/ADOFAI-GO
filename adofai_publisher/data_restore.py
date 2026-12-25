@@ -5,18 +5,29 @@ import json
 import os
 import stat
 from datetime import datetime
-from pathlib import Path, PurePosixPath
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable
 from zipfile import ZipFile
 
-from .config import DEFAULT_SETTINGS, base_dir
+from .config import base_dir, validate_settings
 from .modules import module_preferences
-from .data_backup import BACKUP_FORMAT, BACKUP_VERSION, DATA_FILES, DataBackupError, _without_sensitive
-from .download_tasks import STATUS_PENDING
+from .data_backup import (
+    BACKUP_FORMAT,
+    BACKUP_VERSION,
+    DATA_FILES,
+    MAX_BACKUP_BYTES,
+    MAX_BACKUP_MEMBERS,
+    MAX_FILE_BYTES,
+    SENSITIVE_FIELDS,
+    DataBackupError,
+    _is_archived_history_path,
+    _normalize_download_queue_payload,
+    _normalize_history_payload,
+    _without_sensitive,
+)
 
-MAX_BACKUP_BYTES = 32 * 1024 * 1024
-MAX_FILE_BYTES = 8 * 1024 * 1024
 RESTORABLE_FILES = tuple(name for name, _description in DATA_FILES)
+READ_CHUNK_BYTES = 64 * 1024
 
 
 class RestoreValidationError(DataBackupError):
@@ -36,28 +47,65 @@ def _safe_regular_file(path: Path) -> bool:
 def _safe_root(root: Path) -> None:
     try:
         info = root.stat(follow_symlinks=False)
-        if root.is_symlink() or info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        if root.is_symlink() or (os.name == "nt" and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
             raise RestoreValidationError("数据目录包含重解析点，已停止恢复。")
     except OSError as exc:
         raise RestoreValidationError(f"数据目录不可用：{exc}") from exc
 
 
+def _safe_member_name(name: Any) -> bool:
+    if not isinstance(name, str) or not name or name.startswith(("/", "\\")):
+        return False
+    parts = name.split("/")
+    return all(
+        part not in ("", ".", "..")
+        and ":" not in part
+        and "\\" not in part
+        and not any(ord(char) < 32 for char in part)
+        for part in parts
+    )
+
+
+def _read_archive_member(archive: ZipFile, info: Any, prior_bytes: int) -> bytes:
+    chunks = []
+    size = 0
+    try:
+        with archive.open(info) as stream:
+            while True:
+                chunk = stream.read(READ_CHUNK_BYTES)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > MAX_FILE_BYTES or prior_bytes + size > MAX_BACKUP_BYTES:
+                    raise RestoreValidationError("备份超过安全读取预算，已停止恢复。")
+                if size > info.file_size:
+                    raise RestoreValidationError(f"备份成员长度异常：{info.filename}")
+                chunks.append(chunk)
+    except RestoreValidationError:
+        raise
+    except Exception as exc:
+        raise RestoreValidationError(f"备份成员无法读取：{info.filename}；{exc}") from exc
+    if size != info.file_size:
+        raise RestoreValidationError(f"备份成员长度异常：{info.filename}")
+    return b"".join(chunks)
+
+
 def _archive_entries(archive: ZipFile) -> dict[str, bytes]:
     infos = archive.infolist()
     names = [info.filename for info in infos]
-    if len(names) != len(set(names)) or len(infos) > 64:
-        raise RestoreValidationError("备份包含重复或过多成员，已停止恢复。")
-    result = {}
+    if len(names) != len(set(names)):
+        raise RestoreValidationError("备份包含重复成员，已停止恢复。")
+    if len(infos) > MAX_BACKUP_MEMBERS:
+        raise RestoreValidationError("备份超过安全读取预算，已停止恢复。")
     total = 0
     for info in infos:
         name = info.filename
-        parts = PurePosixPath(name).parts
-        if not name or name.startswith(("/", "\\")) or ".." in parts or any(":" in part or not part or part in (".", "\\") for part in parts):
+        if not _safe_member_name(name):
             raise RestoreValidationError("备份含不安全的成员路径，已停止恢复。")
         if name == "backup-manifest.json":
             allowed_name = True
         else:
-            allowed_name = name in RESTORABLE_FILES
+            allowed_name = name in RESTORABLE_FILES or _is_archived_history_path(name)
         if not allowed_name:
             raise RestoreValidationError("备份含不支持的数据文件，已停止恢复。")
         if info.is_dir() or info.flag_bits & 1 or info.compress_type != 8 or info.create_system == 3 and info.external_attr >> 16 & 0o170000 != 0o100000:
@@ -65,13 +113,12 @@ def _archive_entries(archive: ZipFile) -> dict[str, bytes]:
         if info.file_size < 0 or info.file_size > MAX_FILE_BYTES or total + info.file_size > MAX_BACKUP_BYTES:
             raise RestoreValidationError("备份超过安全读取预算，已停止恢复。")
         total += info.file_size
-        try:
-            payload = archive.read(info)
-        except Exception as exc:
-            raise RestoreValidationError(f"备份成员无法读取：{name}；{exc}") from exc
-        if len(payload) != info.file_size:
-            raise RestoreValidationError(f"备份成员长度异常：{name}")
-        result[name] = payload
+    result = {}
+    actual_total = 0
+    for info in infos:
+        payload = _read_archive_member(archive, info, actual_total)
+        actual_total += len(payload)
+        result[info.filename] = payload
     return result
 
 
@@ -81,11 +128,12 @@ def _validated_json(name: str, payload: bytes) -> Any:
     except (UnicodeError, ValueError) as exc:
         raise RestoreValidationError(f"{name} 不是有效 JSON：{exc}") from exc
     if name == "settings.json":
-        if not isinstance(value, dict) or set(value) - set(DEFAULT_SETTINGS):
-            raise RestoreValidationError("设置包含本版本不支持的字段。")
-        if module_preferences(value)[1]:
-            raise RestoreValidationError("功能与个性化设置格式异常。")
-        return {key: item for key, item in value.items() if key not in ("adofaitools_token", "obs_password", "pending_update")}
+        if not isinstance(value, dict):
+            raise RestoreValidationError("设置文件应为 JSON 对象。")
+        try:
+            return validate_settings({k: v for k, v in value.items() if k not in SENSITIVE_FIELDS})
+        except ValueError as exc:
+            raise RestoreValidationError(f"设置格式异常：{exc}") from exc
     if name == "draft.json":
         from .models import Draft
         try:
@@ -104,18 +152,15 @@ def _validated_json(name: str, payload: bytes) -> Any:
         except ValueError as exc:
             raise RestoreValidationError(f"谱面索引格式异常：{exc}") from exc
     elif name == "download_queue.json":
-        from .download_tasks import DownloadTask
-        if not isinstance(value, dict) or not isinstance(value.get("tasks"), list):
-            raise RestoreValidationError("下载队列格式异常。")
-        for row in value["tasks"]:
-            try:
-                task = DownloadTask.from_dict(row)
-            except (ValueError, TypeError, AttributeError, OverflowError) as exc:
-                raise RestoreValidationError(f"下载任务格式异常：{exc}") from exc
-            if task is None:
-                raise RestoreValidationError("下载任务含无法识别的记录。")
-        value = dict(value)
-        value["tasks"] = [dict(row, status=STATUS_PENDING) if row.get("status") != "completed" else row for row in value["tasks"]]
+        try:
+            value = _normalize_download_queue_payload(value)
+        except (ValueError, TypeError, AttributeError, OverflowError) as exc:
+            raise RestoreValidationError(str(exc)) from exc
+    elif _is_archived_history_path(name):
+        try:
+            value = _normalize_history_payload(value)
+        except (ValueError, TypeError, AttributeError, OverflowError) as exc:
+            raise RestoreValidationError(str(exc)) from exc
     return _without_sensitive(value)
 
 
@@ -125,8 +170,6 @@ def inspect_backup(path: Path | str) -> dict[str, Any]:
         raise RestoreValidationError("请选择普通 ZIP 备份文件。")
     try:
         with ZipFile(archive_path) as archive:
-            if archive.testzip() is not None:
-                raise RestoreValidationError("ZIP 完整性校验失败。")
             entries = _archive_entries(archive)
     except RestoreValidationError:
         raise
@@ -143,19 +186,40 @@ def inspect_backup(path: Path | str) -> dict[str, Any]:
         raise RestoreValidationError("备份清单格式异常。")
     expected = {"backup-manifest.json"}
     items = []
+    archived = []
     for row in rows:
         name = row.get("path")
-        if name not in RESTORABLE_FILES or name in expected or name not in entries:
+        if not isinstance(name, str):
+            raise RestoreValidationError("备份清单格式异常。")
+        restorable = name in RESTORABLE_FILES
+        history = _is_archived_history_path(name)
+        if (not restorable and not history) or name in expected or name not in entries:
             raise RestoreValidationError("备份清单包含不支持或缺失的数据文件。")
         payload = entries[name]
         if not isinstance(row.get("sha256"), str) or not hashlib.sha256(payload).hexdigest() == row["sha256"] or row.get("bytes") != len(payload):
             raise RestoreValidationError(f"{name} 与备份清单摘要不一致。")
         cleaned = _validated_json(name, payload)
         expected.add(name)
-        items.append({"path": name, "description": next(description for candidate, description in DATA_FILES if candidate == name), "bytes": len(payload), "value": cleaned})
+        if history:
+            archived.append(
+                {
+                    "path": name,
+                    "description": "整理历史（只读归档）",
+                    "bytes": len(payload),
+                    "sha256": row["sha256"],
+                    "value": cleaned,
+                }
+            )
+        else:
+            items.append({"path": name, "description": next(description for candidate, description in DATA_FILES if candidate == name), "bytes": len(payload), "value": cleaned})
     if set(entries) != expected:
         raise RestoreValidationError("备份包含清单之外的文件，已停止恢复。")
-    return {"created_at": str(manifest.get("created_at") or ""), "application_version": str(manifest.get("application_version") or ""), "items": items}
+    return {
+        "created_at": str(manifest.get("created_at") or ""),
+        "application_version": str(manifest.get("application_version") or ""),
+        "items": items,
+        "archived": archived,
+    }
 
 
 def _write_atomic(target: Path, payload: bytes) -> Path:
@@ -179,14 +243,25 @@ def _write_atomic(target: Path, payload: bytes) -> Path:
     return target
 
 
-def restore_backup(plan: dict[str, Any], selected: set[str], root: Path | str | None = None) -> dict[str, Any]:
+def restore_backup(
+    plan: dict[str, Any], selected: set[str], root: Path | str | None = None, *,
+    local_settings: dict[str, Any] | None = None,
+    apply_runtime: Callable[[], None] | None = None,
+    rollback_runtime: Callable[[], None] | None = None,
+) -> dict[str, Any]:
     root = Path(root) if root is not None else base_dir()
-    if not selected or not selected.issubset({item["path"] for item in plan.get("items", [])}):
+    if not selected or not selected.issubset(RESTORABLE_FILES) or not selected.issubset({item["path"] for item in plan.get("items", [])}):
         raise RestoreValidationError("请选择备份中至少一项可恢复的数据。")
     _safe_root(root)
-    items = [item for item in plan["items"] if item["path"] in selected]
+    items = [dict(item) for item in plan["items"] if item["path"] in selected]
     snapshots = {}
     for item in items:
+        if item["path"] == "settings.json":
+            # 在写入前再核对用户确认的计划，敏感字段只取本机当前值。
+            value = _validated_json("settings.json", json.dumps(item["value"]).encode())
+            if local_settings is not None:
+                value.update({key: local_settings[key] for key in SENSITIVE_FIELDS if key in local_settings})
+            item["value"] = value
         target = root / item["path"]
         if target.exists() and not _safe_regular_file(target):
             raise RestoreValidationError(f"目标不是普通文件，未覆盖：{item['path']}")
@@ -201,6 +276,7 @@ def restore_backup(plan: dict[str, Any], selected: set[str], root: Path | str | 
     except Exception:
         raise OSError("现状备份未完成，未恢复任何数据。")
     completed = []
+    runtime_started = False
     try:
         for item in items:
             value = item["value"]
@@ -216,6 +292,9 @@ def restore_backup(plan: dict[str, Any], selected: set[str], root: Path | str | 
             payload = (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
             _write_atomic(root / item["path"], payload)
             completed.append(item["path"])
+        if apply_runtime is not None:
+            runtime_started = True
+            apply_runtime()
         receipt = {"restored": completed, "safety_backup": str(safety), "created_at": datetime.now().astimezone().isoformat(timespec="seconds")}
         (safety / "restore-result.json").write_text(json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception:
@@ -228,7 +307,12 @@ def restore_backup(plan: dict[str, Any], selected: set[str], root: Path | str | 
                     _write_atomic(root / name, original)
             except OSError as exc:
                 rollback_errors.append(f"{name}: {exc}")
+        if runtime_started and rollback_runtime is not None:
+            try:
+                rollback_runtime()
+            except Exception as exc:
+                rollback_errors.append(f"界面重载失败，请重新启动程序：{exc}")
         if rollback_errors:
-            raise OSError("恢复写入失败，部分文件未能回滚；现状备份仍在：" + "；".join(rollback_errors))
-        raise OSError("恢复写入失败，已回滚所选文件；恢复前备份已保留。")
+            raise OSError(f"恢复失败，部分操作未能回滚。现状备份保存在 {safety}。" + "；".join(rollback_errors))
+        raise OSError(f"恢复失败，已回滚所选文件。恢复前备份保存在 {safety}。")
     return receipt

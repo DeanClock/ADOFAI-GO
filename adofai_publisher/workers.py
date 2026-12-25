@@ -12,14 +12,13 @@ from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from PySide6.QtCore import QObject, Signal
 
 from .batch_match import LocalNumbers, numeric_queries
 from .browser import (
     BILI_HOME_URL,
-    BILI_MANAGER_URL,
     BILI_UPLOAD_URL,
     LOGIN_FAILURE_CLOSED,
     LOGIN_FAILURE_LAUNCH,
@@ -30,7 +29,6 @@ from .browser import (
     click_first,
     context_cookies,
     describe_launch,
-    extract_bvid,
     has_bili_login,
     is_context_closed,
     launch_context,
@@ -1619,27 +1617,6 @@ class BiliUploadWorker(QObject):
         finally:
             self.manual_resolved.emit()
 
-    def _lookup_manager_bvid(self, page: Any) -> str:
-        """到稿件管理页按标题找本次投稿的 BV。"""
-
-        if self._cancelled.is_set():
-            return ""
-        try:
-            page.goto(BILI_MANAGER_URL, wait_until="domcontentloaded", timeout=60000)
-        except Exception:
-            return ""
-        for _ in range(5):
-            if self._cancelled.is_set():
-                return ""
-            try:
-                page.wait_for_timeout(3000)
-                bvid = find_manager_bvid(page, self.title)
-            except Exception:
-                return ""
-            if bvid:
-                return bvid
-        return ""
-
     def _fail_cancelled(self) -> None:
         self._pending_outcome = {"kind": "cancelled", "message": "上传已取消"}
 
@@ -2009,10 +1986,6 @@ class BiliUploadWorker(QObject):
                 if state == "submitted":
                     bvid = detail
                     self._record_submitted({"bvid": bvid, "submitted": True})
-                    if not bvid:
-                        # 页面只说成功、没露 BV：去稿件管理页按标题补抓一次
-                        self.log.emit("页面已确认投稿成功，正在稿件管理页补抓 BV 号…")
-                        bvid = self._lookup_manager_bvid(page)
                 elif state == "cancelled":
                     self._fail_cancelled()
                     return
@@ -2037,7 +2010,7 @@ class BiliUploadWorker(QObject):
                         prompt = (
                             "180 秒内没等到投稿结果。\n"
                             "如果还停在投稿页，请手动点「立即投稿」；"
-                            "如果已经投出去了，请点「我已完成」，工具会去稿件管理页找 BV（最多 10 分钟）"
+                            "如果已经投出去了，请点「我已完成」。没有识别到 BV 时，请确认稿件后手动保存 BV。"
                         )
                     state, detail = self._manual_finish(page, prompt)
                     if state == "cancelled":
@@ -2050,23 +2023,20 @@ class BiliUploadWorker(QObject):
                         bvid = detail
                         self._record_submitted({"bvid": bvid, "submitted": True})
                     else:
-                        bvid = self._lookup_manager_bvid(page)
-                        if not bvid:
-                            if state == "done":
-                                self._record_failed(
-                                    "你点了「我已完成」，但稿件管理页里没有找到这次投稿的 BV 号。\n"
-                                    "请到 B 站稿件管理页确认投稿状态，拿到 BV 后"
-                                    "填到发布页的「保存 BV」。"
-                                )
-                            else:
-                                self._record_failed(
-                                    "等了 10 分钟，浏览器里没有检测到投稿成功"
-                                    "（没有 BV 号或成功提示），也没有收到「我已完成」。\n"
-                                    "如果在 B 站页面里已经投出去了，请到稿件管理页复制 BV，"
-                                    "填到发布页的「保存 BV」。"
-                                )
-                            return
-                        self.log.emit(f"在稿件管理页找到 BV 号：{bvid}")
+                        if state == "done":
+                            self._record_failed(
+                                "你点了「我已完成」，但没有检测到本次投稿成功的 BV 号或成功提示。\n"
+                                "请到 B 站稿件管理页确认投稿状态，拿到 BV 后"
+                                "填到发布页的「保存 BV」。"
+                            )
+                        else:
+                            self._record_failed(
+                                "等了 10 分钟，浏览器里没有检测到投稿成功"
+                                "（没有 BV 号或成功提示），也没有收到「我已完成」。\n"
+                                "如果在 B 站页面里已经投出去了，请到稿件管理页复制 BV，"
+                                "填到发布页的「保存 BV」。"
+                            )
+                        return
 
                 if bvid:
                     self.log.emit(f"已获取 BV 号：{bvid}")
@@ -3917,12 +3887,12 @@ def wait_for_manual_finish(
             url = str(page.url or "")
         except Exception:
             return "closed", ""
-        bvid = extract_bvid(url) or extract_bvid(body)
+        bvid = _submission_url_bvid(url)
         if bvid:
             return "submitted", bvid
         toasts = _toast_texts(page)
         if _looks_submitted(page, body, toasts):
-            return "submitted", ""
+            return "submitted", find_success_bvid(page, body)
         if done is not None and done.is_set():
             return "done", ""
         if not announced and log:
@@ -4127,7 +4097,7 @@ SUBMIT_SUCCESS_BODY_PHRASES = (
     "稿件已提交",
     "提交成功",
 )
-SUBMIT_SUCCESS_URL_HINTS = ("upload-manager", "upload/success", "video/success")
+SUBMIT_SUCCESS_URL_HINTS = ("upload/success", "video/success")
 
 
 def _toast_texts(page: Any) -> list[str]:
@@ -4182,16 +4152,36 @@ def find_submit_block(
     return ""
 
 
-_MANAGER_VIDEO_LINK = re.compile(
+_VIDEO_LINK = re.compile(
     r"(?:(?:https?:)?//(?:www\.)?bilibili\.com)?/video/(BV[0-9A-Za-z]{10})/?(?:[?#].*)?"
 )
 
 
-def find_manager_bvid(page: Any, title: str) -> str:
-    """按填入的完整标题匹配稿件链接，同名多稿时留给用户确认。"""
-    expected = " ".join((title or "")[:80].split())
-    if not expected:
+def _is_upload_manager_url(url: str) -> bool:
+    try:
+        path = urlsplit(url or "").path.lower()
+    except Exception:
+        path = (url or "").lower()
+    return "/upload-manager" in path
+
+
+def _submission_url_bvid(url: str) -> str:
+    match = _VIDEO_LINK.fullmatch(url)
+    if match:
+        return match[1]
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
         return ""
+    if parsed.hostname != "member.bilibili.com" or not parsed.path.rstrip("/").endswith(
+        ("/upload/success", "/video/success")
+    ):
+        return ""
+    values = parse_qs(parsed.query).get("bvid", [])
+    return values[0] if len(values) == 1 and re.fullmatch(r"BV[0-9A-Za-z]{10}", values[0]) else ""
+
+
+def _visible_video_links(page: Any) -> list[tuple[str, str, str]]:
     try:
         links = page.eval_on_selector_all(
             "a[href]:visible",
@@ -4200,16 +4190,48 @@ def find_manager_bvid(page: Any, title: str) -> str:
             ])""",
         )
     except Exception:
-        links = []
-    candidates = set()
-    for text, tooltip, href in links:
-        if expected not in (" ".join(text.split()), " ".join(tooltip.split())):
+        return []
+    return list(links or [])
+
+
+def find_success_bvid(page: Any, body: str) -> str:
+    """只认成功回执里的编号或查看稿件链接，忽略简介和推荐里的视频。"""
+    try:
+        url = str(page.url or "")
+    except Exception:
+        url = ""
+    if _is_upload_manager_url(url):
+        return ""
+    candidates = set(re.findall(
+        r"(?m)^[ \t]*(?:稿件投递成功|稿件已提交|提交成功|投稿成功)[ ：:\t]*(BV[0-9A-Za-z]{10})(?![0-9A-Za-z])",
+        body or "",
+    ))
+    for text, tooltip, href in _visible_video_links(page):
+        if not {str(text).strip(), str(tooltip).strip()} & {"查看稿件", "查看视频", "查看本次投稿"}:
             continue
-        match = _MANAGER_VIDEO_LINK.fullmatch(href.strip())
+        match = _VIDEO_LINK.fullmatch(str(href or "").strip())
+        if match:
+            candidates.add(match[1])
+    return next(iter(candidates)) if len(candidates) == 1 else ""
+
+
+def find_manager_bvids(page: Any, title: str) -> set[str]:
+    """返回稿件管理页中与填入标题完全匹配的可见稿件 BV 集合。"""
+    expected = " ".join((title or "")[:80].split())
+    if not expected:
+        return set()
+    candidates = set()
+    for text, tooltip, href in _visible_video_links(page):
+        if expected not in (
+            " ".join(str(text or "").split()),
+            " ".join(str(tooltip or "").split()),
+        ):
+            continue
+        match = _VIDEO_LINK.fullmatch(str(href or "").strip())
         if match:
             candidates.add(match[1])
     if candidates:
-        return next(iter(candidates)) if len(candidates) == 1 else ""
+        return candidates
 
     # 兼容旧版纯文本列表，不越过当前行去读下一条稿件。
     for line in page_text(page).splitlines():
@@ -4218,6 +4240,12 @@ def find_manager_bvid(page: Any, title: str) -> str:
             match = re.match(r"(BV[0-9A-Za-z]{10})(?![0-9A-Za-z])", line[len(expected) + 1:])
             if match:
                 candidates.add(match[1])
+    return candidates
+
+
+def find_manager_bvid(page: Any, title: str) -> str:
+    """按填入的完整标题匹配稿件链接，同名多稿时留给用户确认。"""
+    candidates = find_manager_bvids(page, title)
     return next(iter(candidates)) if len(candidates) == 1 else ""
 
 
@@ -4226,12 +4254,15 @@ def _looks_submitted(page: Any, body: str, toasts: list[str]) -> bool:
         url = str(page.url or "").lower()
     except Exception:
         url = ""
-    if any(hint in url for hint in SUBMIT_SUCCESS_URL_HINTS):
+    manager_page = _is_upload_manager_url(url)
+    if not manager_page and any(hint in url for hint in SUBMIT_SUCCESS_URL_HINTS):
         return True
     if any(
         phrase in text for text in toasts for phrase in SUBMIT_SUCCESS_PHRASES
     ):
         return True
+    if manager_page:
+        return False
     return any(phrase in (body or "") for phrase in SUBMIT_SUCCESS_BODY_PHRASES)
 
 
@@ -4263,7 +4294,7 @@ def wait_submit_result(
             url = str(page.url or "")
         except Exception:
             url = ""
-        bvid = extract_bvid(url) or extract_bvid(body)
+        bvid = _submission_url_bvid(url)
         if bvid:
             return "submitted", bvid
         toasts = _toast_texts(page)
@@ -4271,7 +4302,7 @@ def wait_submit_result(
         if reason:
             return "blocked", reason
         if _looks_submitted(page, body, toasts):
-            return "submitted", ""
+            return "submitted", find_success_bvid(page, body)
         if not _sleep(page, 600 if now() - started < block_window else 3000):
             return "closed", ""
     return "timeout", ""

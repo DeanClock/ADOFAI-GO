@@ -11,10 +11,8 @@ from typing import Any
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from . import __version__
-from .config import DEFAULT_SETTINGS, base_dir
-from .modules import module_preferences
-from .copy_snippets import normalize_copy_snippets
-from .download_tasks import DownloadTask, STATUS_PENDING
+from .config import base_dir, validate_settings
+from .download_tasks import DownloadTask, STATUS_CANCELLED, STATUS_CANCELLING
 from .level_library import _validate_library_payload
 from .models import Draft
 
@@ -22,6 +20,9 @@ BACKUP_FORMAT = "adofai-go-data-backup"
 BACKUP_VERSION = 1
 SENSITIVE_FIELDS = ("adofaitools_token", "obs_password", "pending_update")
 SENSITIVE_KEY_PARTS = ("password", "passwd", "token", "cookie", "secret", "credential", "authorization", "session", "api_key", "apikey", "access_key")
+MAX_BACKUP_BYTES = 32 * 1024 * 1024
+MAX_FILE_BYTES = 8 * 1024 * 1024
+MAX_BACKUP_MEMBERS = 64
 DATA_FILES = (
     ("settings.json", "应用设置（已排除敏感字段）"),
     ("draft.json", "未完成投稿草稿"),
@@ -57,15 +58,17 @@ def _safe_source(root: Path, path: Path) -> bool:
     current = path.parent
     while current != root:
         try:
-            attributes = current.stat(follow_symlinks=False).st_file_attributes
-            if current.is_symlink() or bool(attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            info = current.stat(follow_symlinks=False)
+            if current.is_symlink() or (os.name == "nt" and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
                 return False
         except OSError:
             return False
         current = current.parent
     try:
         root_info = root.stat(follow_symlinks=False)
-        return not root.is_symlink() and not bool(root_info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        return not root.is_symlink() and not (
+            os.name == "nt" and root_info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        )
     except OSError:
         return False
 
@@ -115,8 +118,55 @@ def _without_sensitive(value: Any) -> Any:
     return value
 
 
+def _is_archived_history_path(name: Any) -> bool:
+    if not isinstance(name, str) or not name or name.startswith(("/", "\\")):
+        return False
+    parts = name.split("/")
+    if len(parts) < 2 or parts[0] != "organize_history" or not parts[-1].lower().endswith(".json"):
+        return False
+    return all(
+        part not in ("", ".", "..")
+        and ":" not in part
+        and "\\" not in part
+        and not any(ord(char) < 32 for char in part)
+        for part in parts
+    )
+
+
+def _normalize_history_payload(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict) or not isinstance(raw.get("items"), list) or raw.get("version") not in (1, 2, 3):
+        raise ValueError("整理历史缺少 items 列表。")
+    if raw.get("version") == 3 and raw.get("mode") not in ("organize", "undo"):
+        raise ValueError("整理历史 mode 无法识别。")
+    cleaned = _without_sensitive(raw)
+    cleaned["status"] = "archived"
+    for row in cleaned["items"]:
+        if isinstance(row, dict) and row.get("status") == "pending":
+            row["status"] = "archived"
+    cleaned["backup_note"] = "这是个人备份中的历史记录，不是已确认可执行的撤销计划；恢复前必须重新核对当前路径与文件身份。"
+    return cleaned
+
+
+def _normalize_download_queue_payload(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict) or not isinstance(raw.get("tasks"), list):
+        raise ValueError("下载任务记录缺少 tasks 列表。")
+    normalized = dict(raw)
+    tasks = []
+    for row in raw["tasks"]:
+        try:
+            task = DownloadTask.from_dict(row)
+        except (ValueError, TypeError, AttributeError, OverflowError) as exc:
+            raise ValueError(f"下载任务格式异常：{exc}") from exc
+        if task is None:
+            raise ValueError("下载任务含无法识别的记录。")
+        status = STATUS_CANCELLED if row.get("status") == STATUS_CANCELLING else task.status
+        tasks.append({**row, "status": status})
+    normalized["tasks"] = tasks
+    return normalized
+
+
 def _normalize_payload(item: BackupItem) -> Any:
-    if item.target not in {name for name, _description in DATA_FILES} and not item.target.startswith("organize_history/"):
+    if item.target not in {name for name, _description in DATA_FILES} and not _is_archived_history_path(item.target):
         raise UnsupportedBackupData("不支持的数据文件路径。")
     try:
         raw = json.loads(item.source.read_text(encoding="utf-8"))
@@ -125,17 +175,14 @@ def _normalize_payload(item: BackupItem) -> Any:
     if item.target == "settings.json":
         if not isinstance(raw, dict):
             raise UnsupportedBackupData("设置文件应为 JSON 对象。")
-        unknown = set(raw) - set(DEFAULT_SETTINGS)
-        if unknown:
-            raise UnsupportedBackupData("设置含本版本不认识的字段：" + "、".join(sorted(map(str, unknown))))
-        if module_preferences(raw)[1]:
-            raise UnsupportedBackupData("功能与个性化设置格式异常。")
-        cleaned = {key: _without_sensitive(value) for key, value in raw.items()}
+        try:
+            public = validate_settings({k: v for k, v in raw.items() if k not in SENSITIVE_FIELDS})
+        except ValueError as exc:
+            raise UnsupportedBackupData(f"设置格式异常：{exc}") from exc
+        cleaned = _without_sensitive(public)
         for key in SENSITIVE_FIELDS:
             if key in raw:
                 cleaned[key] = {"backup_excluded": True}
-        if "copy_snippets" in cleaned:
-            cleaned["copy_snippets"] = normalize_copy_snippets(cleaned["copy_snippets"])
         return cleaned
     if item.target == "draft.json":
         try:
@@ -158,33 +205,30 @@ def _normalize_payload(item: BackupItem) -> Any:
             raise UnsupportedBackupData(f"谱面索引格式异常：{exc}") from exc
         return _without_sensitive(raw)
     if item.target == "download_queue.json":
-        if not isinstance(raw, dict) or not isinstance(raw.get("tasks"), list):
-            raise UnsupportedBackupData("下载任务记录缺少 tasks 列表。")
-        for row in raw["tasks"]:
-            try:
-                task = DownloadTask.from_dict(row)
-            except (ValueError, TypeError, AttributeError, OverflowError) as exc:
-                raise UnsupportedBackupData(f"下载任务格式异常：{exc}") from exc
-            if task is None:
-                raise UnsupportedBackupData("下载任务含无法识别的记录。")
-        cleaned = _without_sensitive(raw)
-        for row in cleaned["tasks"]:
-            if row.get("status") != "completed":
-                row["status"] = STATUS_PENDING
-        return cleaned
-    if not isinstance(raw, dict) or not isinstance(raw.get("items"), list) or raw.get("version") not in (1, 2, 3):
-        raise UnsupportedBackupData("整理历史缺少 items 列表。")
-    if not item.target.startswith("organize_history/"):
+        try:
+            return _without_sensitive(_normalize_download_queue_payload(raw))
+        except (ValueError, TypeError, AttributeError, OverflowError) as exc:
+            raise UnsupportedBackupData(str(exc)) from exc
+    if not _is_archived_history_path(item.target):
         raise UnsupportedBackupData("不支持的数据文件路径。")
-    if raw.get("version") == 3 and raw.get("mode") not in ("organize", "undo"):
-        raise UnsupportedBackupData("整理历史 mode 无法识别。")
-    cleaned = _without_sensitive(raw)
-    cleaned["status"] = "archived"
-    for row in cleaned["items"]:
-        if isinstance(row, dict) and row.get("status") == "pending":
-            row["status"] = "archived"
-    cleaned["backup_note"] = "这是个人备份中的历史记录，不是已确认可执行的撤销计划；恢复前必须重新核对当前路径与文件身份。"
-    return cleaned
+    try:
+        return _normalize_history_payload(raw)
+    except (ValueError, TypeError, AttributeError, OverflowError) as exc:
+        raise UnsupportedBackupData(str(exc)) from exc
+
+
+def _validate_backup_budget(entries: list[tuple[str, bytes]], manifest: bytes) -> None:
+    if len(entries) + 1 > MAX_BACKUP_MEMBERS:
+        raise DataBackupError("备份成员数量超过安全导出预算，已停止导出。")
+    if len(manifest) > MAX_FILE_BYTES:
+        raise DataBackupError("备份清单超过单项安全导出预算，已停止导出。")
+    total = len(manifest)
+    for name, payload in entries:
+        if len(payload) > MAX_FILE_BYTES:
+            raise DataBackupError(f"{name} 超过单项安全导出预算，已停止导出。")
+        total += len(payload)
+        if total > MAX_BACKUP_BYTES:
+            raise DataBackupError("备份总大小超过安全导出预算，已停止导出。")
 
 
 def _write_new_archive(path: Path, entries: list[tuple[str, bytes]], manifest: bytes) -> None:
@@ -238,8 +282,13 @@ def export_backup(destination: Path | str, root: Path | str | None = None) -> Pa
         "restore": "本备份仅供人工核对与后续受控恢复；导入前须备份现状并验证格式，不会自动覆盖数据。",
     }
     encoded_manifest = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    _validate_backup_budget(entries, encoded_manifest)
     try:
         _write_new_archive(path, entries, encoded_manifest)
+        if path.stat().st_size > MAX_BACKUP_BYTES:
+            raise DataBackupError("备份 ZIP 超过安全读取预算，已停止导出。")
+        if path.stat().st_size > MAX_BACKUP_BYTES:
+            raise DataBackupError("备份文件超过安全导出预算，未保留该备份。")
         with ZipFile(path) as archive:
             if archive.testzip() is not None or archive.read("backup-manifest.json") != encoded_manifest:
                 raise DataBackupError("备份完整性核对失败，未保留该备份。")

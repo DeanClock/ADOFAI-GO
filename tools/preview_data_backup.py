@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import logging
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -21,6 +20,7 @@ class DataBackupPreview(QObject):
         self.diagnostic_destination = profile / "诊断导出"
         self.diagnostic_destination.mkdir()
         self.archive = self.destination / "ADOFAI-GO-合成数据备份.zip"
+        self.sample = self.source / "含整理历史的合成备份.zip"
         self.restore_source = profile / "待恢复合成设置.json"
         self.diagnostics_archive = self.diagnostic_destination / "ADOFAI-GO-脱敏诊断.zip"
         self._seed()
@@ -32,7 +32,7 @@ class DataBackupPreview(QObject):
         self.verify_button = QPushButton("核对已导出的合成备份")
         self.verify_button.clicked.connect(self.verify)
         self.window.settings_page.data_safety_card.body.addWidget(self.verify_button)
-        self.restore_note = QLabel("可单独勾选「下载任务记录」，恢复后核对新队列再次保存的结果。")
+        self.restore_note = QLabel("预览并恢复备份将打开含整理历史的合成样本。勾选应用设置和谱面库索引，核对浅色主题与恢复前副本。")
         self.restore_note.setWordWrap(True)
         self.window.settings_page.data_safety_card.body.addWidget(self.restore_note)
         original = QFileDialog.getSaveFileName
@@ -45,8 +45,8 @@ class DataBackupPreview(QObject):
         QFileDialog.getSaveFileName = staticmethod(
             choose_save
         )
-        QFileDialog.getOpenFileName = staticmethod(lambda *_args, **_kwargs: (str(self.archive), "ZIP 备份 (*.zip)"))
         self._original_open_dialog = QFileDialog.getOpenFileName
+        QFileDialog.getOpenFileName = staticmethod(lambda *_args, **_kwargs: (str(self.sample), "ZIP 备份 (*.zip)"))
         self._restore = lambda: (setattr(QFileDialog, "getSaveFileName", self._original_file_dialog), setattr(QFileDialog, "getOpenFileName", self._original_open_dialog))
         log_dir = profile / "logs"
         log_dir.mkdir(exist_ok=True)
@@ -61,12 +61,17 @@ class DataBackupPreview(QObject):
         self.expected_task = queue.add(LevelInfo(tuf_id=900002, song="恢复后的合成任务"))
         save_queue(queue, self.source / "download_queue.json")
         from adofai_publisher.data_backup import export_backup
-        export_backup(self.archive, self.source)
-        self.restore_source.write_text(json.dumps(self.window.settings._data), encoding="utf-8")
+        history = self.source / "organize_history"
+        history.mkdir()
+        (history / "organize-example.json").write_text('{"version":3,"mode":"organize","items":[]}', encoding="utf-8")
+        export_backup(self.sample, self.source)
         self._original_restore = self.window.settings_page.restore_data_callback
         self.window.settings_page.restore_data_callback = self._restore_and_verify
         self.window.settings_page.data_diagnostics_button.clicked.disconnect()
         self.window.settings_page.data_diagnostics_button.clicked.connect(self._export_and_verify_diagnostics)
+
+    def allows(self, worker) -> bool:
+        return False
 
     def _seed(self) -> None:
         self.window.settings.update({"obs_password": "offline-synthetic-password", "adofaitools_token": "offline-synthetic-token"})
@@ -82,6 +87,9 @@ class DataBackupPreview(QObject):
 
     def verify(self) -> str:
         path = self.archive
+        if not path.is_file():
+            QMessageBox.information(self.window, "合成备份核对", "请先导出数据备份。")
+            return ""
         with ZipFile(path) as archive:
             assert archive.testzip() is None
             settings = json.loads(archive.read("settings.json"))
@@ -123,6 +131,7 @@ class DataBackupPreview(QObject):
         self._restore()
 
     def _restore_and_verify(self, plan, selected):
+        self.restore_source.write_bytes(self.window.settings.path.read_bytes())
         ok, message = self._original_restore(plan, selected)
         if ok and "download_queue.json" in selected:
             from adofai_publisher.download_tasks import load_queue
@@ -138,11 +147,7 @@ class DataBackupPreview(QObject):
         return ok, message
 
     def _export_and_verify_diagnostics(self):
-        from adofai_publisher.diagnostics import export_diagnostics
-        original_exec = QMessageBox.exec
-        QMessageBox.exec = lambda dialog: dialog.done(1)
-        try:
-            export_diagnostics(self.diagnostics_archive)
+        existed = self.diagnostics_archive.exists()
+        self.window.settings_page._export_diagnostics()
+        if not existed and self.diagnostics_archive.is_file():
             self.verify_diagnostics()
-        finally:
-            QMessageBox.exec = original_exec

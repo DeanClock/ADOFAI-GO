@@ -11,13 +11,7 @@
 请不要在公开 Issue 里粘贴 Cookie、登录态、`settings.json`、`records.json`、
 `draft.json` 或 `browser_profile` 目录内容。
 
-仓库启用 GitHub Security Advisories 后，请通过：
-
-```text
-Security -> Report a vulnerability
-```
-
-提交报告。报告里请包含：
+请通过 [GitHub 私密漏洞报告入口](https://github.com/DeanClock/ADOFAI-GO/security/advisories/new) 提交报告。报告里请包含：
 
 - 受影响版本；
 - 复现步骤；

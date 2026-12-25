@@ -126,6 +126,70 @@ def _synthetic_level():
 
 
 @pytest.mark.parametrize("suffix, archive_bytes", _ARCHIVE_CASES)
+def test_scan_one_conversion_and_cancel_refresh(tmp_path, monkeypatch, suffix, archive_bytes):
+    from threading import Event
+    from copy import deepcopy
+    from adofai_publisher.level_library import LevelLibraryDB, ScanCancelled
+
+    path = tmp_path / ("sample" + suffix)
+    path.write_bytes(archive_bytes)
+    db = LevelLibraryDB(tmp_path / "index.json")
+    event = Event()
+    seen = []
+    convert = chart_formats._convert
+
+    def observe(source, output, cancel):
+        seen.append((cancel, output))
+        return convert(source, output, cancel)
+
+    monkeypatch.setattr(chart_formats, "_convert", observe)
+    db.scan(tmp_path, cancel_event=event)
+    assert [item[0] for item in seen] == [event]
+    assert seen[0][1].closed
+    assert db.all()[0]["variant"] == "level.adofai"
+    before = deepcopy(db.all())
+
+    def interrupt(source, output, cancel):
+        event.set()
+        return observe(source, output, cancel)
+
+    monkeypatch.setattr(chart_formats, "_convert", interrupt)
+    with pytest.raises(ScanCancelled):
+        db.scan(tmp_path, cancel_event=event)
+    assert [item[0] for item in seen] == [event, event]
+    assert seen[-1][1].closed
+    assert db.all() == before and path.read_bytes() == archive_bytes
+
+
+def test_archive_refresh_keeps_selected_member_and_reads_once(tmp_path, monkeypatch):
+    from adofai_publisher.level_library import LevelLibraryDB
+
+    sample = tmp_path / "multi.rar"
+    sample.write_bytes(_build_rar4_stored([
+        ("level.adofai", _CHART_BYTES),
+        ("bonus.adofai", _CHART_BYTES.replace(b"184", b"210")),
+    ]))
+    db = LevelLibraryDB(tmp_path / "index.json")
+    db.scan(tmp_path)
+    entry = db.all()[0]
+    assert entry["bpm"] == 184
+    db.set_variant(entry["key"], "bonus.adofai")
+    db.save()
+    db = LevelLibraryDB(db.path)
+    calls = []
+    convert = chart_formats._convert
+
+    def observe(*args):
+        calls.append(1)
+        return convert(*args)
+
+    monkeypatch.setattr(chart_formats, "_convert", observe)
+    db.scan(tmp_path)
+    assert calls == [1]
+    assert [(e["variant"], e["bpm"]) for e in db.all()] == [("bonus.adofai", 210)]
+
+
+@pytest.mark.parametrize("suffix, archive_bytes", _ARCHIVE_CASES)
 def test_download_level_preserves_original_7z_or_rar_package(
     tmp_path, suffix, archive_bytes,
 ):

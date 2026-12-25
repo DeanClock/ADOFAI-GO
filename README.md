@@ -7,7 +7,7 @@
 
 **[国内下载 ZIP](https://cnb.cool/DeanClock/ADOFAI-GO/-/releases)**　·　**[GitHub 下载 EXE](https://github.com/DeanClock/ADOFAI-GO/releases/latest)**　·　[快速上手](docs/QUICKSTART.md)　·　[反馈问题](https://github.com/DeanClock/ADOFAI-GO/issues/new/choose)
 
-Windows 10 / 11　·　**v0.18.2 Beta**　·　非官方项目　·　[许可](LICENSE)
+Windows 10 / 11　·　**v0.18.3 Beta**　·　非官方项目　·　[许可](LICENSE)
 
 </div>
 
