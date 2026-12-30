@@ -149,6 +149,11 @@ class ChartAnalyzerDialog(QDialog):
             result_layout.addWidget(value, row, col * 2 + 1)
         result_layout.setColumnStretch(1, 1)
         result_layout.setColumnStretch(3, 1)
+        self.segment_button = QPushButton("分段分析与难点定位")
+        self.segment_button.setObjectName("GhostButton")
+        self.segment_button.setEnabled(False)
+        self.segment_button.clicked.connect(self._show_segments)
+        body.addWidget(self.segment_button)
         body.addWidget(result_frame)
 
         self.status = WrappedLabel("等待选择谱面文件。")
@@ -177,6 +182,13 @@ class ChartAnalyzerDialog(QDialog):
         self._dialog_layout = DialogLayoutController(
             self, online_row, file_row, on_reflow=self._reflow_results,
         )
+
+    def _show_segments(self):
+        if self.analysis and self.analysis.segments:
+            from .segment_view import SegmentDialog
+            dialog = SegmentDialog(self.analysis.segments, self)
+            dialog.exec()
+            dialog.deleteLater()
 
     def _reflow_results(self) -> None:
         # 放大文字时更早收成单列，不把四列字段压进窄窗。
@@ -241,6 +253,8 @@ class ChartAnalyzerDialog(QDialog):
         target = self._resolve_chart(Path(path))
         if target is None:
             self.analysis = None
+            self.segment_button.setEnabled(False)
+            self._clear_values()
             self._online_level = None
             self.path_label.setText(str(path))
             self.status.setText("没有找到 .adofai、.ard、.zip 或 .adozip 文件。")
@@ -262,6 +276,7 @@ class ChartAnalyzerDialog(QDialog):
     def request_online(self, level_id: int) -> None:
         """请求分析在线谱面；实际网络请求由主窗口的后台 worker 完成。"""
         number = int(level_id)
+        self.segment_button.setEnabled(False)
         self.online_input.setText(str(number))
         self.path_label.setText(f"TUF #{number} · 在线谱面")
         self.status.setText(f"正在读取 TUF #{number} 的在线谱面…")
@@ -282,6 +297,7 @@ class ChartAnalyzerDialog(QDialog):
         level: LevelInfo | None = None,
     ) -> None:
         self.analysis = analysis
+        self.segment_button.setEnabled(bool(analysis.ok and analysis.segments))
         self._online_level = level if analysis.source == "tuf" else None
         online = analysis.source == "tuf"
         if analysis.path:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -10,15 +11,17 @@ from .ard_parser import (
     load_adofai_data,
     profile_from_chart_data,
 )
+from .chart_speed import SpeedAnalysis, analyze_speed_events
+from .chart_segments import ChartSegment, analyze_segments
 from .models import LevelInfo
 
 
 def _as_float(value: Any) -> float | None:
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    return number if number > 0 else None
+    return number if math.isfinite(number) and number > 0 else None
 
 
 @dataclass
@@ -41,6 +44,8 @@ class ChartAnalysis:
     error: str = ""
     # "file" = 本地文件分析；"tuf" = 直接分析 TUF 在线谱面 JSON。
     source: str = "file"
+    # 仅用于分析窗口和内部线程传递，保留原有摘要导出格式。
+    segments: tuple[ChartSegment, ...] = field(default_factory=tuple, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -147,39 +152,15 @@ def _analyze_loaded(
         _tuf_id_from_path(target) if target is not None else None
     )
 
-    actions = data.get("actions") if isinstance(data, dict) else None
-    events_by_floor: dict[int, list[dict[str, Any]]] = {}
-    if isinstance(actions, list):
-        for action in actions:
-            if not isinstance(action, dict):
-                continue
-            try:
-                floor = int(action.get("floor") or 0)
-            except (TypeError, ValueError):
-                continue
-            kind = str(action.get("eventType") or action.get("type") or "")
-            if kind == "SetSpeed":
-                events_by_floor.setdefault(floor, []).append(action)
-
-    bpm = analysis.bpm
-    if bpm and analysis.tile_count:
-        speed = 1.0
-        total_seconds = 0.0
-        speed_min = 1.0
-        speed_max = 1.0
-        for floor in range(analysis.tile_count):
-            for action in events_by_floor.get(floor, ()):
-                value = _as_float(action.get("speed"))
-                if value:
-                    speed = value
-                    speed_min = min(speed_min, speed)
-                    speed_max = max(speed_max, speed)
-            total_seconds += 60.0 / (bpm * max(speed, 0.01))
-        analysis.chart_duration_ms = total_seconds * 1000 if total_seconds else None
-        analysis.speed_min = speed_min
-        analysis.speed_max = speed_max
-        if analysis.chart_duration_ms:
-            analysis.hits_per_second = analysis.tile_count / (total_seconds or 1)
+    speed_analysis: SpeedAnalysis | None = profile._speed_analysis
+    if speed_analysis is None:
+        actions = data.get("actions") if isinstance(data, dict) else None
+        speed_analysis = analyze_speed_events(actions, profile.bpm, profile.tile_count)
+    analysis.speed_min = speed_analysis.speed_min
+    analysis.speed_max = speed_analysis.speed_max
+    analysis.chart_duration_ms = speed_analysis.chart_duration_ms
+    analysis.hits_per_second = speed_analysis.hits_per_second
+    analysis.segments = analyze_segments(data, profile=profile)
     return analysis
 
 

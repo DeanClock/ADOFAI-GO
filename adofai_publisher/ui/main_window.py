@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import stat
 import sys
 import threading
 import time
@@ -73,6 +74,7 @@ from ..hotkey import GlobalHotkey, bring_window_to_front
 from ..histdb import HistoryDB
 from ..level_paths import category_for_path
 from ..level_library import (
+    LibraryConflictError,
     LevelLibraryDB,
     is_archive_source,
     local_fields_from_profile,
@@ -272,6 +274,7 @@ class MainWindow(ModuleControl, QMainWindow):
         self._last_login_error = ""
         self._meta_loading = False
         self._meta_failed = False
+        self._online_browse_deferred = False
         self._umm_update_worker: UmmUpdateWorker | None = None
         self._umm_action_worker: UmmActionWorker | None = None
         self._umm_action = ""
@@ -568,6 +571,8 @@ class MainWindow(ModuleControl, QMainWindow):
 
         self.stack = AnimatedStack()
         self.home = HomePage()
+        from .home_controls import HomeControls
+        self.home_controls = HomeControls(self)
         self.home.resumeDraftRequested.connect(lambda: self._navigate("workspace"))
         self.home.continuationRequested.connect(self._open_continuation_item)
         self.home.continuationCancelRequested.connect(self._cancel_continuation_item)
@@ -581,6 +586,7 @@ class MainWindow(ModuleControl, QMainWindow):
         self._history_error = ""
         self.library_db = LevelLibraryDB()
         self._library_page = None
+        self._scan_report: dict[str, Any] | None = None
         self._umm_page = None
         self._hotkey_status = None
         self.settings_page = SettingsPage(self.settings)
@@ -622,6 +628,7 @@ class MainWindow(ModuleControl, QMainWindow):
         self.home.ummRequested.connect(lambda: self._navigate("umm"))
         self.home.launchGameRequested.connect(self._launch_game)
         self.home.chartRequested.connect(self._show_chart_detail)
+        self.home.personalRequested.connect(self._open_personal_library)
         self.home.recordRequested.connect(self._load_record)
         self.home.guideWorkspaceRequested.connect(lambda: self._navigate("workspace"))
         self.home.guidePageRequested.connect(self._guide_page)
@@ -747,6 +754,7 @@ class MainWindow(ModuleControl, QMainWindow):
         page.set_download_tasks(self._download_queue.tasks())
         page.refreshRequested.connect(self._refresh_library)
         page.searchRequested.connect(self._browse_tuf)
+        page.online_button.clicked.connect(self._resume_online_browse)
         page.loadMoreRequested.connect(self._browse_tuf_more)
         page.downloadRequested.connect(self._download_library_card)
         page.downloadTasksRequested.connect(self._show_download_tasks)
@@ -754,6 +762,13 @@ class MainWindow(ModuleControl, QMainWindow):
         page.queueRequested.connect(self._open_submission_queue)
         page.profileRequested.connect(self._show_level_profile)
         page.importRequested.connect(self._import_level_dir)
+        page.rescanRequested.connect(lambda: self._import_level_dir(force_rescan=True))
+        page.reportRequested.connect(self._show_scan_report)
+        page.personalRequested.connect(self._edit_personal)
+        page.report_action.setEnabled(self._scan_report is not None)
+        page.gameOpenRequested.connect(self._open_chart_in_game)
+        page.publishRequested.connect(self._start_submission_from_level)
+        page.locateRequested.connect(self._locate_chart_source)
         page.pruneRequested.connect(self._prune_library)
         page.openDirRequested.connect(self._open_level_dir)
         page.redownloadRequested.connect(self._redownload_library_entry)
@@ -814,6 +829,9 @@ class MainWindow(ModuleControl, QMainWindow):
 
     def _bind_shortcuts(self) -> None:
         QShortcut(QKeySequence("F1"), self, activated=self._open_help)
+        QShortcut(QKeySequence("Ctrl+,"), self, activated=self._search_settings)
+        find = QShortcut(QKeySequence("Ctrl+F"), self.settings_page, activated=self._search_settings)
+        find.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         QShortcut(QKeySequence("Ctrl+N"), self, activated=self._new_draft)
         QShortcut(QKeySequence("Ctrl+J"), self, activated=self._shortcut_publish)
         for index, (key, *_rest) in enumerate(NAV_ITEMS):
@@ -823,6 +841,12 @@ class MainWindow(ModuleControl, QMainWindow):
                 self,
                 activated=lambda _=False, k=key: self._navigate(k),
             )
+
+    def _search_settings(self) -> None:
+        if self.stack.currentWidget() is not self.settings_page:
+            self._navigate("settings")
+        if self.stack.currentWidget() is self.settings_page:
+            self.settings_page.focus_search()
 
     def _open_help(self) -> None:
         from .help_dialog import HelpDialog
@@ -997,7 +1021,7 @@ class MainWindow(ModuleControl, QMainWindow):
             "按钮四态、表单、卡片、Chip、Issue、步骤条、Toast 与状态行。"
         )
 
-    def _navigate(self, key: str, *, reload_settings: bool = True) -> None:
+    def _navigate(self, key: str, *, reload_settings: bool = True, browse_online: bool = True) -> None:
         if key not in self.modules.available_pages():
             self.toast.show_message("该功能已停用，可在「功能与个性化」中开启。", "warn")
             self._manage_modules()
@@ -1036,7 +1060,9 @@ class MainWindow(ModuleControl, QMainWindow):
         elif key == "library":
             if not first_library:
                 self._refresh_library()
-            self._ensure_online_browse()
+            self._online_browse_deferred = not browse_online
+            if browse_online:
+                self._ensure_online_browse()
         elif key == "history" and not first_history:
             self._refresh_history()
         elif key == "settings" and reload_settings and not already_settings:
@@ -1288,6 +1314,12 @@ class MainWindow(ModuleControl, QMainWindow):
         if self.stack.currentWidget() is self.library:
             self.library.start_search()
 
+    def _resume_online_browse(self) -> None:
+        if self._online_browse_deferred:
+            self._online_browse_deferred = False
+            if not self.library._loading:
+                self._ensure_online_browse()
+
     def _ensure_online_browse(self) -> None:
         if not allowed(self, "online"):
             return
@@ -1308,7 +1340,7 @@ class MainWindow(ModuleControl, QMainWindow):
         self._start_worker(
             worker,
             on_finished=lambda payload: self.library.set_page(payload, append=False),
-            on_failed=self.library.set_error,
+            on_failed=lambda message: self.library.set_error(message, state.get("request_id")),
         )
 
     def _browse_tuf_more(self, state: dict[str, Any]) -> None:
@@ -1318,7 +1350,7 @@ class MainWindow(ModuleControl, QMainWindow):
         self._start_worker(
             worker,
             on_finished=lambda payload: self.library.set_page(payload, append=True),
-            on_failed=self.library.set_error,
+            on_failed=lambda message: self.library.set_error(message, state.get("request_id")),
         )
 
     def _level_root(self) -> Path:
@@ -1669,6 +1701,7 @@ class MainWindow(ModuleControl, QMainWindow):
             path,
             {
                 "source": "download",
+                "speed_bpms": (payload.get("level") or {}).get("speed_bpms", []),
                 "folder": str(folder) if folder is not None else "",
                 "category": category,
                 "band": band,
@@ -1704,6 +1737,8 @@ class MainWindow(ModuleControl, QMainWindow):
     def _show_chart_detail(self, item: ChartItem) -> None:
         if not isinstance(item, ChartItem):
             return
+        if item.source == "local" and item.entry:
+            self._remember_chart(item)
         page = self._library_page
         if page is not None:
             records = page.records_for(item.level.tuf_id)
@@ -1862,7 +1897,7 @@ class MainWindow(ModuleControl, QMainWindow):
         worker = GameOpenWorker(self.settings, str(chart), auto_install=True)
         self._start_worker(
             worker,
-            on_finished=self._on_game_open_finished,
+            on_finished=lambda result: self._game_chart_opened(item, result),
             on_failed=self._on_game_open_failed,
         )
 
@@ -1916,6 +1951,10 @@ class MainWindow(ModuleControl, QMainWindow):
             dialog.refresh_entry(entry, note="已安全解压，原压缩包已保留")
         if not self._closing and not self._close_decision_active:
             self._open_chart_in_game(item, dialog)
+
+    def _game_chart_opened(self, item: ChartItem, result: Any) -> None:
+        self._remember_chart(item)
+        self._on_game_open_finished(result)
 
     def _on_game_open_finished(self, result: Any) -> None:
         suffix = "（已启动游戏）" if getattr(result, "launched", False) else ""
@@ -2016,6 +2055,7 @@ class MainWindow(ModuleControl, QMainWindow):
             return
         try:
             analysis = ChartAnalysis(**raw)
+            analysis.segments = tuple(payload.get("segments") or ())
         except TypeError:
             dialog.set_status("在线谱面分析失败：结果格式不正确")
             return
@@ -2064,6 +2104,7 @@ class MainWindow(ModuleControl, QMainWindow):
             path,
             {
                 "source": "analyze",
+                "speed_bpms": local.get("speed_bpms", []),
                 "category": category,
                 "band": band,
                 "collection": collection,
@@ -3019,7 +3060,8 @@ class MainWindow(ModuleControl, QMainWindow):
             token is self._batch_token and dialog is self._batch_dialog
             and self._dialog_alive(dialog) and not dialog._stopping
         ):
-            dialog.set_row_results(key, results)
+            meta = self._batch_worker.row_meta.get(key) if self._batch_worker else None
+            dialog.set_row_results(key, results, meta)
 
     def _settle_batch_search(
         self, token: object, dialog: BatchBindDialog, worker: BatchLevelLookupWorker
@@ -3160,9 +3202,49 @@ class MainWindow(ModuleControl, QMainWindow):
             return False
         return True
 
+    def _open_personal_library(self, mode: str) -> None:
+        if not allowed(self, "local") or mode not in ("starred", "recent"):
+            return
+        self._navigate("library", browse_online=False)
+        if self.stack.currentWidget() is self.pages.get("library"):
+            self.library.show_tab("local")
+            self.library.show_personal(mode)
+
+    def _remember_chart(self, item: ChartItem) -> None:
+        key = str((item.entry or {}).get("key") or "")
+        if key and self.library_db.get(key) == item.entry:
+            if self._edit_personal([key], "opened", ""):
+                item.entry = dict(self.library_db.get(key))
+
+    def _edit_personal(self, keys: list[str], action: str, value: str) -> bool:
+        if not allowed(self, "local"):
+            return False
+        writers = (LevelScanWorker, LevelOrganizeWorker, ChartArchiveWorker, ChartVariantSwitchWorker)
+        if any(isinstance(worker, writers) and thread.isRunning()
+               for thread, worker in self._jobs.items()):
+            self.toast.show_message("谱面库正在更新，本次未保存个人记录", "warn")
+            return False
+        page = self._library_page
+        renamed = (action == "rename" and page is not None and keys
+                   and page.personal_filter.currentData() == "folder:" + keys[0])
+        try:
+            self.library_db.edit_personal(keys, action, value)
+        except (ValueError, OSError, KeyError) as exc:
+            if isinstance(exc, LibraryConflictError):
+                self.library_db.load()
+                self._refresh_library()
+            self.toast.show_message(f"个人记录未保存：{exc}", "bad", 6000)
+            return False
+        self._refresh_library()
+        if renamed:
+            page.personal_filter.setCurrentIndex(page.personal_filter.findData("folder:" + value.strip()))
+        if action != "opened":
+            self.toast.show_message("已保存个人谱面设置", "ok")
+        return True
+
     def _populate_library(self, page: ChartLibraryPage) -> None:
         page.set_collection_names([name for name, _count in self.library_db.collections()])
-        page.set_local_entries(self.library_db.all())
+        page.set_local_entries(self.library_db.all(), folders=self.library_db.personal_folders())
 
     def _refresh_library(self) -> None:
         if self._library_page is not None:
@@ -3343,12 +3425,84 @@ class MainWindow(ModuleControl, QMainWindow):
         self.settings_page.load()
         self.toast.show_message("已将导入目录设为默认谱面目录", "ok", 5000)
 
-    def _import_level_dir(self) -> None:
+    def _locate_chart_source(self, path: str) -> None:
+        if not allowed(self, "local") or not path:
+            return
+        target = Path(path)
+        # 对已跳过的联接只打开所在目录，不跟随联接进入目标。
+        try:
+            info = target.lstat()
+            is_directory = stat.S_ISDIR(info.st_mode) and not getattr(info, "st_file_attributes", 0) & 0x400
+        except OSError:
+            is_directory = False
+        folder = target if is_directory else target.parent
+        if not folder.is_absolute() or not folder.is_dir():
+            self.toast.show_message("找不到谱面所在目录，文件可能已移动", "warn")
+        elif not QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))):
+            self.toast.show_message("无法打开谱面所在目录", "warn")
+
+    def _show_scan_report(self) -> None:
+        if not allowed(self, "local") or not self._scan_report or self._closing:
+            return
+        from .scan_report import ScanReportDialog
+
+        report = self._scan_report
+        dialog = ScanReportDialog(report, self)
+        dialog.locateRequested.connect(self._locate_chart_source)
+        dialog.retryRequested.connect(lambda paths: self._retry_scan(report, paths))
+        dialog.exec()
+        dialog.deleteLater()
+
+    def _scan_busy(self) -> bool:
+        if any(isinstance(worker, LevelScanWorker) and thread.isRunning()
+               for thread, worker in self._jobs.items()):
+            self.toast.show_message("正在扫描谱面，请等当前扫描完成", "info")
+            return True
+        return False
+
+    def _retry_scan(self, report: dict[str, Any], paths: list[str]) -> None:
+        if self._closing or not allowed(self, "local") or self._scan_busy():
+            return
+        if report is not self._scan_report:
+            self.toast.show_message("导入报告已更新，请重新打开后选择", "warn")
+            return
+        allowed_paths = {row["path"] for row in report["issues"] if row["retryable"]}
+        selected = list(dict.fromkeys(paths))
+        if not selected or not set(selected) <= allowed_paths:
+            self.toast.show_message("请只选择可重新扫描的失败项", "warn")
+            return
+        worker = LevelScanWorker(
+            str(self.library_db.path), report["directory"], retry_paths=selected,
+            extract_archives=bool(report.get("extract_archives")),
+        )
+        self.status_line.show_message(f"正在重新扫描 {len(selected)} 个失败项…")
+        self._start_worker(
+            worker,
+            on_finished=lambda payload: self._finish_scan_retry(report, selected, payload),
+            on_failed=lambda message: self.toast.show_message(message, "bad", 6000),
+            on_cancelled=self._on_scan_cancelled,
+        )
+
+    def _finish_scan_retry(
+        self, report: dict[str, Any], selected: list[str], payload: dict[str, Any],
+    ) -> None:
+        # 未勾选的问题继续保留。重试只统计本次入库，避免把同一文件重复计为新增。
+        retried = set(selected)
+        remaining = [row for row in report["issues"] if row["path"] not in retried]
+        updated = dict(payload)
+        updated["issues"] = remaining + list(payload.get("issues", []))
+        updated["retained_count"] = len(remaining)
+        updated["retry_count"] = len(retried)
+        self._on_scan_finished(updated)
+
+    def _import_level_dir(self, *, force_rescan: bool = False) -> None:
         if not allowed(self, "local"):
+            return
+        if self._scan_busy():
             return
         directory = QFileDialog.getExistingDirectory(
             self,
-            "选择包含谱面文件或压缩包的目录",
+            "强制重新扫描目录（忽略谱面缓存）" if force_rescan else "选择包含谱面文件或压缩包的目录",
             str(self._level_root()),
         )
         if not directory:
@@ -3359,6 +3513,7 @@ class MainWindow(ModuleControl, QMainWindow):
         worker = LevelScanWorker(
             str(self.library_db.path), directory,
             extract_archives=bool(self.settings.get("auto_extract_levels", True)),
+            force_rescan=force_rescan,
         )
         self._start_worker(
             worker,
@@ -3383,44 +3538,34 @@ class MainWindow(ModuleControl, QMainWindow):
         scan_errors = payload.get("scan_errors") or []
         extracted = int(payload.get("extracted") or 0)
         extract_errors = payload.get("extract_errors") or []
-        detail = f"新增 {created}，更新 {updated}" if updated else f"新增 {created}"
-        detail += f"，自动解压 {extracted}，解压失败 {len(extract_errors)}"
-        if failed:
-            detail += f"，{failed} 个解析失败"
-        if skipped:
-            detail += f"，跳过 {skipped} 个无谱面包"
-        location_errors = [error for error in scan_errors if error not in extract_errors]
-        if location_errors:
-            detail += f"，{len(location_errors)} 个位置未能扫描"
-        self.status_line.show_message(f"扫描完成：{count} 个谱面（{detail}）")
-        if scan_errors:
-            for error in scan_errors[:20]:
-                logging.getLogger("adofai").warning("%s", redact_secrets(str(error)))
-            self.toast.show_message(
-                f"已导入 {created} 个谱面，更新 {updated} 个；"
-                f"自动解压 {extracted} 个，解压失败 {len(extract_errors)} 个；"
-                f"{len(location_errors)} 个位置未能扫描，详情见运行日志。", "warn", 9000,
-            )
-        elif skipped:
-            self.toast.show_message(
-                f"扫描完成，自动解压 {extracted} 个，解压失败 {len(extract_errors)} 个；"
-                f"跳过 {skipped} 个无谱面包（安装包/发布包等不含 .adofai 的文件）",
-                "warn",
-                7000,
-            )
-        elif failed:
-            self.toast.show_message(
-                f"已导入 {created} 个谱面，更新 {updated} 个；"
-                f"自动解压 {extracted} 个，解压失败 {len(extract_errors)} 个；"
-                f"{failed} 个谱面解析失败，卡片上有警告提示",
-                "warn",
-                7000,
-            )
-        else:
-            self.toast.show_message(
-                f"已导入 {created} 个谱面，更新 {updated} 个；"
-                f"自动解压 {extracted} 个，解压失败 {len(extract_errors)} 个", "ok",
-            )
+        self._scan_report = dict(payload)
+        # 扫描器的旧统计将解压错误单独列出。报告按本轮来源路径计数，
+        # 同一个包既解析失败又迁移失败也只算一项。
+        latest = payload.get("issues", [])[int(payload.get("retained_count", 0)):]
+        if latest:
+            failed_paths = {row["path"] for row in latest if "跳过" not in row["kind"]}
+            skipped_paths = {row["path"] for row in latest if "跳过" in row["kind"]}
+            failed = len(failed_paths)
+            skipped = len(skipped_paths - failed_paths)
+            self._scan_report.update(failed=failed, skipped=skipped)
+        if self._library_page is not None:
+            self._library_page.report_action.setEnabled(True)
+        for error in scan_errors[:20]:
+            logging.getLogger("adofai").warning("%s", redact_secrets(str(error)))
+        title = "重扫完成" if payload.get("retry_count") or payload.get("force_rescan") else "扫描完成"
+        cached = int(payload.get("cached") or 0)
+        cache_note = f"，复用缓存 {cached}" if cached else ""
+        detail = (
+            f"新增 {created}，更新 {updated}，自动解压 {extracted}，解压失败 {len(extract_errors)}"
+            f"，共失败 {failed}，跳过 {skipped}{cache_note}"
+        )
+        self.status_line.show_message(f"{title}：{count} 个谱面（{detail}）")
+        problems = bool(payload.get("issues") or scan_errors or failed or skipped)
+        self.toast.show_message(
+            f"{title}：新增 {created}，更新 {updated}，失败 {failed}，跳过 {skipped}{cache_note}。",
+            "warn" if problems else "ok", 8000 if problems else 5000,
+            action_text="查看报告", action=self._show_scan_report,
+        )
 
     def _prune_library(self) -> None:
         removed = self.library_db.prune_missing()
@@ -4696,6 +4841,7 @@ class MainWindow(ModuleControl, QMainWindow):
         self.settings_page.set_update_busy(False)
         self.settings_page.show_update_result(result)
         self._update_result = dict(result)
+        self.home_controls.update_notice(result)
         if result.get("has_update"):
             # 整卡点击只切到设置页的「软件更新」卡片，不依赖 html_url：
             # 离线演示的 release JSON 没有发布页地址，同样要能点。

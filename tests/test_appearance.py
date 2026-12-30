@@ -38,6 +38,7 @@ def test_old_defaults_and_new_appearance_roundtrip(tmp_path):
     path.write_text(json.dumps({"theme": "dark"}), encoding="utf-8")
     settings = Settings(path)
     assert appearance.normalize_appearance(settings) == {
+        "accent_color": "", "background_motion": "off", "background_mask": 0, "background_blur": 0,
         "theme": "dark", "text_scale": 100, "reduce_motion": False,
         "background_path": "", "background_fit": "cover", "background_strength": 20,
     }
@@ -53,7 +54,8 @@ def test_invalid_appearance_values_are_normalized_without_reading_files(tmp_path
         "reduce_motion": "false", "background_path": [], "background_fit": "stretch",
         "background_strength": 500})
     assert values == {"theme": "dark", "text_scale": 100, "reduce_motion": False,
-                      "background_path": "", "background_fit": "cover", "background_strength": 100}
+                      "background_path": "", "background_fit": "cover", "background_strength": 100,
+                      "accent_color": "", "background_motion": "off", "background_mask": 0, "background_blur": 0}
 
 
 @pytest.mark.parametrize("suffix", [".png", ".jpg", ".jpeg", ".webp"])

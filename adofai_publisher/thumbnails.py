@@ -3,7 +3,7 @@
 接口 ``GET /v2/media/thumbnail/level/{id}`` 是公开的：有图返回 200 + 图片，
 无图返回 204。缩略图只用于在线列表与选谱弹窗展示，不写入本地谱面库。
 
-加载全部在后台线程完成，同一个编号在内存里只请求一次；失败与 204 都做负缓存，
+加载全部在后台线程完成，缓存期间同一个编号只请求一次；失败与 204 都做负缓存，
 避免滚动时反复打接口。QPixmap 只能在主线程创建，所以工作线程只回传图片字节，
 由主线程解码并发出 :attr:`ThumbnailLoader.thumbnailReady` 让视图重绘对应行。
 """
@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import os
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable
 
@@ -23,6 +24,8 @@ THUMBNAIL_TIMEOUT = (4.0, 6.0)
 MAX_THUMBNAIL_BYTES = 8 * 1024 * 1024
 # 接口返回 800×420 的整张卡片；内存里留 160px 足够 60px 缩略图与 2x 屏使用。
 MAX_CACHED_SIDE = 160
+# 256 张 160×160 RGBA 曲绘最多占约 25 MiB，未命中记录也计入条数。
+MAX_MEMORY_ITEMS = 256
 
 FetchFunc = Callable[[int], "bytes | None"]
 
@@ -118,7 +121,7 @@ class ThumbnailLoader(QObject):
     """按 TUF 编号异步加载曲绘，主线程内缓存 QPixmap。
 
     ``pixmap()`` 返回 ``None`` 有两种含义：还没加载完，或确认无图；用
-    ``is_loaded()`` 区分。负缓存后不会再次请求。
+    ``is_loaded()`` 区分。负缓存被淘汰后可再次请求。
     """
 
     thumbnailReady = Signal(int)
@@ -133,7 +136,7 @@ class ThumbnailLoader(QObject):
     ) -> None:
         super().__init__(parent)
         self._fetch: FetchFunc = fetch or fetch_thumbnail_bytes
-        self._cache: dict[int, QPixmap | None] = {}
+        self._cache: OrderedDict[int, QPixmap | None] = OrderedDict()
         self._pending: set[int] = set()
         self._cache_dir = Path(cache_dir) if cache_dir is not None else None
         self._pool = pool or QThreadPool.globalInstance()
@@ -146,7 +149,10 @@ class ThumbnailLoader(QObject):
         return int(tuf_id) in self._cache
 
     def pixmap(self, tuf_id: int) -> QPixmap | None:
-        return self._cache.get(int(tuf_id))
+        key = int(tuf_id)
+        if key in self._cache:
+            self._cache.move_to_end(key)
+        return self._cache.get(key)
 
     # -- 请求 ---------------------------------------------------------------
 
@@ -181,6 +187,9 @@ class ThumbnailLoader(QObject):
             except OSError:
                 pass
         self._cache[key] = pixmap
+        self._cache.move_to_end(key)
+        while len(self._cache) > MAX_MEMORY_ITEMS:
+            self._cache.popitem(last=False)
         self.thumbnailReady.emit(key)
 
 

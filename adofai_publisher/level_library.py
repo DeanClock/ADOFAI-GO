@@ -3,11 +3,13 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import stat
 import uuid
 import threading
+import time
 import zipfile
 from copy import deepcopy
 from collections import Counter
@@ -23,6 +25,7 @@ from .ard_parser import (
     parse_chart_member,
 )
 from .config import base_dir
+from .scan_cache import ScanMetadataCache, scan_cache_path
 from .archive_extract import (
     ARCHIVE_SUFFIXES, MAX_TOTAL_BYTES, ArchiveExtractionCancelled, ArchiveExtractionError,
     is_archive_candidate, is_package_file, open_chart_package,
@@ -81,6 +84,7 @@ _LOCATION_FIELDS = (
     "size",
     "added_at",
     "variant",
+    "speed_bpms",
 )
 
 _TUF_ONLY_DEFAULTS: dict[str, Any] = {
@@ -321,6 +325,8 @@ def local_fields_from_profile(profile: ARDProfile) -> dict[str, Any]:
     bpm = _float_or_none(profile.bpm)
     if bpm:
         fields["bpm"] = bpm
+    if profile.speed_bpms:
+        fields["speed_bpms"] = list(profile.speed_bpms)
     duration = _float_or_none(profile.song_duration_ms)
     if duration:
         fields["duration_ms"] = duration
@@ -403,6 +409,22 @@ class LibraryConflictError(ValueError):
     """快照中的同一条目已被其他提交更新/删除，整次提交拒绝。"""
 
 
+_PERSONAL = ("starred", "favorite_folders", "personal_note", "last_opened_ns")
+
+
+def _merge_personal(target, other):
+    if other.get("starred"):
+        target["starred"] = True
+    if other.get("favorite_folders"):
+        target["favorite_folders"] = sorted(set(target.get("favorite_folders", []))
+                                            | set(other["favorite_folders"]))
+    if other.get("last_opened_ns"):
+        target["last_opened_ns"] = max(target.get("last_opened_ns", 0), other["last_opened_ns"])
+    notes = (target.get("personal_note"), other.get("personal_note"))
+    if notes[1]:
+        target["personal_note"] = "\n\n".join(dict.fromkeys(filter(None, notes)))
+
+
 def _validate_library_payload(raw: Any) -> None:
     if not isinstance(raw, dict) or not isinstance(raw.get("entries"), dict):
         raise ValueError("谱面库格式不正确，已保护原文件")
@@ -411,6 +433,13 @@ def _validate_library_payload(raw: Any) -> None:
     names = raw.get("collections", [])
     if not isinstance(names, list) or any(not isinstance(name, str) for name in names):
         raise ValueError("谱面库合集格式不正确，已保护原文件")
+    for obj in (raw, *raw["entries"].values()):
+        folders = obj.get("favorite_folders", [])
+        if not isinstance(folders, list) or any(not isinstance(n, str) or not n.strip() for n in folders):
+            raise ValueError("收藏夹格式不正确，已保护原文件")
+        if (type(obj.get("last_opened_ns", 0)) is not int or type(obj.get("starred", False)) is not bool
+                or not isinstance(obj.get("personal_note", ""), str)):
+            raise ValueError("个人谱面记录格式不正确，已保护原文件")
 
 
 class LevelLibraryDB:
@@ -444,6 +473,7 @@ class LevelLibraryDB:
     ) -> dict[str, dict[str, Any]]:
         _check_scan_cancelled(cancel_event)
         self._entries = {}
+        self._personal_folders: set[str] = set()
         self._collection_names = set()
         self._baseline_entries = {}
         self._baseline_collections = set()
@@ -461,6 +491,7 @@ class LevelLibraryDB:
             return self._entries
         _check_scan_cancelled(cancel_event)
         schema_version = _schema_version(raw)
+        self._personal_folders.update(raw.get("favorite_folders", []))
         names = raw.get("collections")
         if isinstance(names, list):
             self._collection_names = {
@@ -475,6 +506,7 @@ class LevelLibraryDB:
                 if isinstance(entry, dict):
                     normalized = self._normalize(entry, fallback_key=str(key))
                     self._entries[key] = normalized
+                    self._personal_folders.update(normalized.get("favorite_folders", []))
                     collection = str(normalized.get("collection") or "").strip()
                     if collection:
                         self._collection_names.add(collection)
@@ -596,7 +628,7 @@ class LevelLibraryDB:
         item["parse_error"] = error.strip() if isinstance(error, str) else ""
         return item
 
-    def save(self) -> None:
+    def save(self, *, personal_folders: set[str] | None = None) -> None:
         """提交相对于 load/上次 save 的差异，不把旧快照当成整库覆盖。
 
         不相交的条目修改合并；同一条目的更新/删除冲突（含改 key）整批拒绝。
@@ -616,6 +648,7 @@ class LevelLibraryDB:
         with self._commit_lock:
             current: dict[str, dict[str, Any]] = {}
             names: set[str] = set()
+            folders: set[str] = set()
             if self.path.exists():
                 # 读取失败不能按空库提交；保持磁盘原状并明确报错。
                 raw = json.loads(self.path.read_text(encoding="utf-8"))
@@ -628,6 +661,13 @@ class LevelLibraryDB:
                 names = set(raw.get("collections") or [])
                 names.update(str(entry.get("collection") or "") for entry in current.values())
                 names.discard("")
+                folders.update(raw.get("favorite_folders", []))
+                for entry in current.values():
+                    folders.update(entry.get("favorite_folders", []))
+            if personal_folders is not None:
+                if folders != self._personal_folders:
+                    raise LibraryConflictError("收藏夹已变化，请刷新后重试")
+                folders = personal_folders
             conflicts = [
                 key for key in changed
                 if current.get(key) != baseline.get(key)
@@ -648,6 +688,10 @@ class LevelLibraryDB:
                 "collections": sorted(names),
                 "entries": current,
             }
+            if any(not folders.issuperset(e.get("favorite_folders", [])) for e in current.values()):
+                raise LibraryConflictError("收藏夹成员已变化，请刷新后重试")
+            if folders:
+                payload["favorite_folders"] = sorted(folders)
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_name(self.path.name + "." + uuid.uuid4().hex + ".tmp")
             try:
@@ -659,6 +703,7 @@ class LevelLibraryDB:
                 except OSError:
                     logger.warning("谱面库临时文件清理失败，保留待检查：%s", tmp, exc_info=True)
             self._entries = current
+            self._personal_folders = folders
             self._collection_names = names
             self._baseline_entries = deepcopy(current)
             self._baseline_collections = set(names)
@@ -674,6 +719,73 @@ class LevelLibraryDB:
 
     def get(self, key: str) -> dict[str, Any] | None:
         return self._entries.get(key)
+
+    def personal_folders(self) -> list[str]:
+        return sorted(self._personal_folders, key=str.casefold)
+
+    def edit_personal(self, keys: list[str], action: str, value: str = "") -> None:
+        """只改本地索引，整批提交。个人操作不改变最近入库时间。"""
+        folders = self._personal_folders.copy()
+        old = ""
+        if action in {"create", "add", "remove", "rename", "delete"}:
+            value = value.strip()
+            if not value or not value.isprintable() or len(value) > 64:
+                raise ValueError("收藏夹名称需为 1 至 64 个可见字符")
+            if action in {"create", "rename"} and value in folders:
+                raise ValueError("该收藏夹已存在")
+            if action in {"remove", "delete"} and value not in folders:
+                raise ValueError("找不到收藏夹")
+            if action == "rename":
+                if len(keys) != 1 or keys[0] not in folders:
+                    raise ValueError("找不到原收藏夹")
+                old = keys[0]
+            elif action == "delete":
+                old = value
+            if old:
+                folders.remove(old)
+                keys = [k for k, e in self._entries.items() if old in e.get("favorite_folders", [])]
+            elif action == "create":
+                keys = []
+            if action in {"create", "rename", "add"}:
+                folders.add(value)
+        elif action not in {"star", "unstar", "note", "opened"}:
+            raise ValueError("未知的个人谱面操作")
+        if action in {"note", "opened"} and len(keys) != 1:
+            raise ValueError("请只选择一张谱面")
+        if action not in {"create", "delete", "rename"} and not keys:
+            raise ValueError("请先选择谱面")
+        if any(k not in self._entries for k in keys):
+            raise ValueError("谱面已变化，请刷新后重试")
+
+        previous = self._entries
+        self._entries = previous.copy()
+        try:
+            for key in keys:
+                entry = self._entries[key] = previous[key].copy()
+                if action == "star":
+                    entry["starred"] = True
+                elif action == "unstar":
+                    entry.pop("starred", None)
+                elif action == "opened":
+                    entry["last_opened_ns"] = time.time_ns()
+                elif action == "note":
+                    if value.strip():
+                        entry["personal_note"] = value
+                    else:
+                        entry.pop("personal_note", None)
+                else:
+                    members = set(entry.get("favorite_folders", []))
+                    members.discard(old or value)
+                    if action in {"add", "rename"}:
+                        members.add(value)
+                    if members:
+                        entry["favorite_folders"] = sorted(members)
+                    else:
+                        entry.pop("favorite_folders", None)
+            self.save(personal_folders=folders)
+        except Exception:
+            self._entries = previous
+            raise
 
     def _collection_lookup(self) -> dict[str, str]:
         lookup: dict[str, str] = {}
@@ -1025,9 +1137,10 @@ class LevelLibraryDB:
         keep = self._entries[keep_key]
         drop = self._entries[drop_key]
         old_keep = dict(keep)
+        _merge_personal(keep, drop)
         for field, value in drop.items():
-            # parse_error 描述的是「本地文件能否解析」，不能从另一条记录借过来。
-            if field in ("key", "added_at", "updated_at", "tags", "tuf_id", "parse_error"):
+            # 解析状态与变速记录只属于保留的本地文件。
+            if field in ("key", "added_at", "updated_at", "tags", "tuf_id", "parse_error", "speed_bpms"):
                 continue
             current = keep.get(field)
             if current is None or current == "" or current == 0 or current == [] or current == {}:
@@ -1228,6 +1341,8 @@ class LevelLibraryDB:
         if parse_error is None:
             parse_error = existing.get("parse_error", "")
         entry["parse_error"] = str(parse_error or "")
+        if "speed_bpms" in extra:
+            entry["speed_bpms"] = list(extra["speed_bpms"])
         game_difficulty = extra.get("game_difficulty")
         if game_difficulty is not None:
             entry["game_difficulty"] = str(game_difficulty or "")
@@ -1364,6 +1479,7 @@ class LevelLibraryDB:
             and k not in ("folder", "category", "band", "collection", "game_difficulty")
         }
         entry.update(merged)
+        entry.update({k: existing[k] for k in _PERSONAL if k in existing})
         if scan_duplicate:
             entry["tuf_bound"] = False
         elif "tuf_bound" in existing:
@@ -1514,6 +1630,7 @@ class LevelLibraryDB:
     @staticmethod
     def _merged_entry(keep: dict[str, Any], drop: dict[str, Any]) -> dict[str, Any]:
         merged = dict(keep)
+        _merge_personal(merged, drop)
         for field, value in drop.items():
             if field in _LOCATION_FIELDS or field in ("updated_at", "tags", "parse_error"):
                 continue
@@ -1590,6 +1707,8 @@ class LevelLibraryDB:
         *,
         cancel_event: threading.Event | None = None,
         archive_prepare: Any = None,
+        retry_paths: list[str] | None = None,
+        force_rescan: bool = False,
     ) -> ScanResult:
         _check_scan_cancelled(cancel_event)
         # 普通扫描保持旧行为；可取消扫描失败后不能留下可被误保存的半库。
@@ -1600,7 +1719,11 @@ class LevelLibraryDB:
         self._scan_cancel_event = cancel_event
         try:
             result = self._scan(
-                directory, cancel_event=cancel_event, archive_prepare=archive_prepare,
+                directory,
+                cancel_event=cancel_event,
+                archive_prepare=archive_prepare,
+                retry_paths=retry_paths,
+                force_rescan=force_rescan,
             )
             _check_scan_cancelled(cancel_event)
             return result
@@ -1614,7 +1737,8 @@ class LevelLibraryDB:
 
     def _scan(
         self, directory: Path | str, *, cancel_event: threading.Event | None = None,
-        archive_prepare: Any = None,
+        archive_prepare: Any = None, retry_paths: list[str] | None = None,
+        force_rescan: bool = False,
     ) -> ScanResult:
         # 不先 resolve：联接根或祖先必须在跟随目标前被拒绝。
         _check_scan_cancelled(cancel_event)
@@ -1625,37 +1749,74 @@ class LevelLibraryDB:
             _copy_snapshot(root, directory=True)
         except (OSError, ValueError) as exc:
             result.scan_errors.append(f"扫描根目录不可用：{exc}")
+            result.failed_count += 1
+            result.add_issue(
+                root, "根目录扫描失败",
+                f"根目录不可用，目录不能按勾选源文件重试：{exc}", retryable=False,
+            )
             return result
         _check_scan_cancelled(cancel_event)
         self.dedupe_locations()
         self._ensure_location_index()
+        scan_cache: ScanMetadataCache | None = None
+        try:
+            scan_cache = ScanMetadataCache(
+                scan_cache_path(self.path), schema_version=LIBRARY_SCHEMA_VERSION
+            )
+        except (OSError, ValueError) as exc:
+            logger.warning("谱面扫描缓存读取失败，已忽略：%s", exc)
+        reuse_cache = bool(
+            scan_cache is not None and not force_rescan and retry_paths is None
+        )
         files: list[Path] = []
-        pending = [root]
-        while pending:
-            _check_scan_cancelled(cancel_event)
-            folder = pending.pop()
-            try:
-                _copy_check_ancestors(folder)
-                _copy_snapshot(folder, directory=True)
-                with os.scandir(folder) as entries:
-                    for child in entries:
-                        _check_scan_cancelled(cancel_event)
-                        try:
-                            info = child.stat(follow_symlinks=False)
-                            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-                                result.skipped_count += 1
-                                continue
-                            path = Path(child.path)
-                            if stat.S_ISDIR(info.st_mode):
-                                pending.append(path)
-                            elif stat.S_ISREG(info.st_mode) and path.suffix.lower() in CHART_SUFFIXES:
-                                files.append(path)
-                        except OSError as exc:
-                            result.scan_errors.append(f"扫描条目失败：{child.path}：{exc}")
-                            result.failed_count += 1
-            except (OSError, ValueError) as exc:
-                result.scan_errors.append(f"扫描目录失败：{folder}：{exc}")
-                result.failed_count += 1
+        retry_mode = retry_paths is not None
+        if retry_mode:
+            files = self._collect_retry_files(root, retry_paths, result, cancel_event)
+        else:
+            pending = [root]
+            while pending:
+                _check_scan_cancelled(cancel_event)
+                folder = pending.pop()
+                try:
+                    _copy_check_ancestors(folder)
+                    _copy_snapshot(folder, directory=True)
+                    with os.scandir(folder) as entries:
+                        for child in entries:
+                            _check_scan_cancelled(cancel_event)
+                            child_path = Path(child.path)
+                            try:
+                                info = child.stat(follow_symlinks=False)
+                                if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                                    result.skipped_count += 1
+                                    result.add_issue(
+                                        child_path, "联接跳过",
+                                        "符号链接或重解析点不会跟随扫描", retryable=False,
+                                    )
+                                    continue
+                                if stat.S_ISDIR(info.st_mode):
+                                    pending.append(child_path)
+                                elif stat.S_ISREG(info.st_mode) and child_path.suffix.lower() in CHART_SUFFIXES:
+                                    files.append(child_path)
+                            except OSError as exc:
+                                result.scan_errors.append(f"扫描条目失败：{child.path}：{exc}")
+                                result.failed_count += 1
+                                retryable = child_path.suffix.lower() in CHART_SUFFIXES
+                                explanation = (
+                                    f"无法读取条目信息：{exc}"
+                                    if retryable
+                                    else f"无法读取条目信息且不是可重试的谱面源文件：{exc}"
+                                )
+                                result.add_issue(
+                                    child_path, "条目扫描失败", explanation, retryable=retryable,
+                                )
+                except (OSError, ValueError) as exc:
+                    result.scan_errors.append(f"扫描目录失败：{folder}：{exc}")
+                    result.failed_count += 1
+                    result.add_issue(
+                        folder, "目录扫描失败",
+                        f"目录无法读取或无法安全检查，不能按勾选源文件重试：{exc}",
+                        retryable=False,
+                    )
         charts_by_folder: dict[Path, list[Path]] = {}
         for path in files:
             _check_scan_cancelled(cancel_event)
@@ -1667,17 +1828,48 @@ class LevelLibraryDB:
             charts = charts_by_folder[folder]
             if not charts:
                 continue
+            path = folder
             try:
                 path = _pick_main_chart(charts)
+                if retry_mode and not is_archive_source(path):
+                    existing = self._entry_at_path(path) or self._entry_at_folder(folder)
+                    saved_variant = str((existing or {}).get("variant") or "").strip()
+                    if existing is not None and saved_variant:
+                        saved_folder = Path(str(existing.get("folder") or folder))
+                        saved_path = saved_folder / saved_variant
+                        primary_path = Path(str(existing.get("path") or path))
+                        if (
+                            ".." in Path(saved_variant).parts
+                            or saved_path != path
+                            or primary_path != saved_path
+                        ):
+                            reason = (
+                                f"已保存的变体「{saved_variant}」与目录主谱面不同，"
+                                "无法单独重试；请重新导入整个目录"
+                            )
+                            result.scan_errors.append(f"扫描谱面失败：{folder}：{reason}")
+                            result.failed_count += 1
+                            result.add_issue(
+                                path, "谱面变体需重新导入", reason, retryable=False,
+                            )
+                            continue
                 _copy_check_ancestors(path)
                 _copy_snapshot(path)
                 self._scan_chart(
                     path=path, folder=folder, root=root, result=result,
                     **({"cancel_event": cancel_event} if cancel_event is not None else {}),
+                    scan_cache=scan_cache, use_scan_cache=reuse_cache,
                 )
             except (OSError, ValueError) as exc:
                 result.scan_errors.append(f"扫描谱面失败：{folder}：{exc}")
                 result.failed_count += 1
+                retryable = isinstance(exc, OSError)
+                explanation = (
+                    f"谱面无法读取或检查：{exc}"
+                    if retryable
+                    else f"谱面路径或变体未通过安全校验：{exc}"
+                )
+                result.add_issue(path, "谱面扫描失败", explanation, retryable=retryable)
         copy_budget = _CopyReadBudget(_COPY_SCAN_BYTES)
         for archive in sorted(
             path for path in files if is_archive_source(path)
@@ -1688,6 +1880,8 @@ class LevelLibraryDB:
                 _copy_snapshot(archive)
                 prepared = None
                 if archive_prepare is not None:
+                    if scan_cache is not None:
+                        scan_cache.invalidate(_normalize_location(archive))
                     try:
                         prepared = archive_prepare(archive)
                     except ArchiveExtractionCancelled:
@@ -1696,6 +1890,21 @@ class LevelLibraryDB:
                         message = f"自动解压失败：{archive}：{exc}"
                         result.extract_errors.append(message)
                         result.scan_errors.append(message)
+                        no_chart = "没有找到 .adofai" in str(exc)
+                        unsafe = any(
+                            marker in str(exc)
+                            for marker in (
+                                "符号链接", "重解析", "不安全", "特殊文件",
+                                "重名", "文件与目录冲突", "DOS 目录属性",
+                            )
+                        )
+                        result.add_issue(
+                            archive,
+                            "无谱面跳过" if no_chart else "压缩包解压失败",
+                            f"自动解压失败：{exc}"
+                            + ("；压缩包内容未通过安全校验，不能自动重试" if unsafe else ""),
+                            retryable=not (no_chart or unsafe),
+                        )
                         continue
                     if (
                         _archive_has_extracted_copy(
@@ -1712,13 +1921,119 @@ class LevelLibraryDB:
                     path=archive, folder=archive.parent, root=root, result=result,
                     **({"cancel_event": cancel_event} if cancel_event is not None else {}),
                     **({"prepared_archive": prepared} if prepared is not None else {}),
+                    scan_cache=scan_cache if archive_prepare is None else None,
+                    use_scan_cache=reuse_cache and archive_prepare is None,
                 )
             except (OSError, ValueError) as exc:
                 result.scan_errors.append(f"扫描压缩包失败：{archive}：{exc}")
                 result.failed_count += 1
+                retryable = isinstance(exc, OSError)
+                explanation = (
+                    f"压缩包无法读取或检查：{exc}"
+                    if retryable
+                    else f"压缩包路径或状态未通过安全校验：{exc}"
+                )
+                result.add_issue(archive, "压缩包扫描失败", explanation, retryable=retryable)
         _check_scan_cancelled(cancel_event)
         self._ensure_location_index()
+        if scan_cache is not None:
+            scan_cache.save()
         return result
+
+    def _collect_retry_files(
+        self,
+        root: Path,
+        retry_paths: list[str],
+        result: "ScanResult",
+        cancel_event: threading.Event | None,
+    ) -> list[Path]:
+        files: list[Path] = []
+        seen: set[str] = set()
+        root_key = os.path.normcase(str(root))
+
+        def reject(
+            path: Path,
+            kind: str,
+            reason: str,
+            *,
+            retryable: bool = False,
+            skipped: bool = False,
+        ) -> None:
+            result.add_issue(path, kind, reason, retryable=retryable)
+            if skipped:
+                result.skipped_count += 1
+                return
+            result.failed_count += 1
+            result.scan_errors.append(f"{kind}：{path}：{reason}")
+
+        for raw in retry_paths:
+            _check_scan_cancelled(cancel_event)
+            try:
+                text = os.fsdecode(os.fspath(raw))
+            except TypeError:
+                text = str(raw)
+            candidate = Path(os.path.abspath(text))
+            if not os.path.isabs(text):
+                reject(
+                    candidate, "重试路径无效",
+                    "重试路径必须是绝对路径，未扫描该目标", retryable=False,
+                )
+                continue
+            key = os.path.normcase(os.path.normpath(str(candidate)))
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                inside = os.path.commonpath([root_key, key]) == root_key and key != root_key
+            except ValueError:
+                inside = False
+            if not inside:
+                reject(
+                    candidate, "重试路径无效",
+                    "路径不在本次扫描根目录内，未遍历父目录或其他文件", retryable=False,
+                )
+                continue
+            try:
+                _copy_check_ancestors(candidate)
+            except (OSError, ValueError) as exc:
+                reject(
+                    candidate, "重试路径无效",
+                    f"父目录无法读取或无法安全检查，不能安全重试：{exc}",
+                    retryable=False,
+                )
+                continue
+            try:
+                info = candidate.lstat()
+            except OSError as exc:
+                reject(
+                    candidate, "重试路径失效",
+                    f"源文件不存在或无法访问，未遍历父目录：{exc}", retryable=False,
+                )
+                continue
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                reject(
+                    candidate, "联接跳过",
+                    "重试目标是符号链接或重解析点，未跟随扫描",
+                    retryable=False, skipped=True,
+                )
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                reject(
+                    candidate, "重试路径无效",
+                    "重试目标为目录，仅扫描勾选源文件，不遍历目录", retryable=False,
+                )
+                continue
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or candidate.suffix.lower() not in CHART_SUFFIXES
+            ):
+                reject(
+                    candidate, "重试路径无效",
+                    "重试目标不是受支持的普通谱面或压缩包源文件", retryable=False,
+                )
+                continue
+            files.append(candidate)
+        return files
 
     def _entry_at_path(self, path: Path) -> dict[str, Any] | None:
         """按规范化路径找已有条目，用于读取用户保存的变体选择。"""
@@ -1814,6 +2129,8 @@ class LevelLibraryDB:
         result: "ScanResult",
         cancel_event: threading.Event | None = None,
         prepared_archive: Any = None,
+        scan_cache: ScanMetadataCache | None = None,
+        use_scan_cache: bool = False,
     ) -> None:
         _check_scan_cancelled(cancel_event)
         archive_source = is_archive_source(path)
@@ -1822,41 +2139,115 @@ class LevelLibraryDB:
             # 同一个文件夹换主谱面（文件大小变化）时仍能认出旧条目。
             existing = self._entry_at_folder(folder)
         variant = str((existing or {}).get("variant") or "").strip()
+        # 旧库在坏包无法列出成员时用包名占位。修复后应重新识别主谱面。
+        if archive_source and variant == path.name and existing and existing.get("parse_error"):
+            variant = ""
+        variant_differs = False
         if existing is not None and variant and not archive_source:
             saved_folder = Path(str(existing.get("folder") or folder))
             if ".." not in Path(variant).parts and saved_folder / variant == path:
                 folder = saved_folder
+            else:
+                variant_differs = True
         container = path if archive_source else folder
+        parse_issue_retryable = True
+        parse_issue_reason = ""
+        cache_key = ""
+        cache_identity: tuple[int, ...] | None = None
+        cache_member = ""
+        cache_default = False
+        cache_hit = False
         try:
             if prepared_archive is not None:
+                cache_key = _normalize_location(path)
+                if scan_cache is not None:
+                    scan_cache.invalidate(cache_key)
                 profile = parse_ard(str(prepared_archive.main_path))
                 variant = prepared_archive.member
             elif archive_source:
-                if not is_package_file(path):
-                    profile = ARDProfile(path=str(path), error="压缩包损坏或无法验证")
-                else:
-                    # 默认成员名和谱面信息取自同一次解码，失败时不重开容器。
-                    profile = parse_chart_member(path, variant, cancel_event=cancel_event)
-                    if not variant and profile.path != str(path):
-                        variant = profile.path
+                cache_identity = _copy_snapshot(path)
+                cache_key = _normalize_location(path)
+                requested_variant = variant
+                cache_member = variant
+                if scan_cache is not None and use_scan_cache:
+                    hit = scan_cache.lookup(
+                        cache_key,
+                        cache_identity,
+                        variant,
+                        allow_default=not variant,
+                    )
+                    if hit is not None:
+                        cache_member, metadata = hit
+                        profile = _profile_from_scan_cache(metadata, cache_member)
+                        variant = cache_member
+                        cache_hit = True
+                if not cache_hit:
+                    if not is_package_file(path):
+                        profile = ARDProfile(path=str(path), error="压缩包损坏或无法验证")
+                    else:
+                        # 默认成员名和谱面信息取自同一次解码，失败时不重开容器。
+                        profile = parse_chart_member(
+                            path, variant, cancel_event=cancel_event
+                        )
+                        if not variant and profile.path != str(path):
+                            variant = profile.path
+                    cache_member = variant or (
+                        profile.path if profile.path != str(path) else ""
+                    )
+                    cache_default = not requested_variant
             elif variant:
                 member = folder / variant
                 if not member.is_relative_to(folder) or ".." in Path(variant).parts:
                     raise ValueError("已保存变体超出谱面目录")
                 _copy_check_ancestors(member)
-                _copy_snapshot(member)
-                profile = parse_chart_member(container, variant)
+                cache_identity = _copy_snapshot(member)
+                cache_key = _normalize_location(member)
+                cache_member = variant
+                if scan_cache is not None and use_scan_cache:
+                    hit = scan_cache.lookup(cache_key, cache_identity, cache_member)
+                    if hit is not None:
+                        _cached_member, metadata = hit
+                        profile = _profile_from_scan_cache(metadata, str(member))
+                        cache_hit = True
+                if not cache_hit:
+                    profile = parse_chart_member(container, variant)
             else:
-                profile = parse_ard(str(path))
+                cache_identity = _copy_snapshot(path)
+                cache_key = _normalize_location(path)
+                cache_member = _default_variant_name(container, path)
+                if scan_cache is not None and use_scan_cache:
+                    hit = scan_cache.lookup(cache_key, cache_identity, cache_member)
+                    if hit is not None:
+                        _cached_member, metadata = hit
+                        profile = _profile_from_scan_cache(metadata, str(path))
+                        variant = cache_member
+                        cache_hit = True
+                if not cache_hit:
+                    profile = parse_ard(str(path))
             _check_scan_cancelled(cancel_event)
             parse_error = profile.error
         except ScanCancelled:
             raise
         except Exception as exc:  # 解析器自身出错也要留下痕迹，不能静默
             _check_scan_cancelled(cancel_event)
+            if scan_cache is not None and cache_key:
+                scan_cache.invalidate(cache_key)
             profile = ARDProfile(path=str(path))
             parse_error = f"解析谱面时发生异常：{exc.__class__.__name__}"
             profile.error = parse_error
+            parse_issue_retryable = not isinstance(exc, ValueError)
+            parse_issue_reason = (
+                f"解析谱面时发生异常：{exc}"
+                if parse_issue_retryable
+                else f"谱面路径或变体未通过安全校验：{exc}"
+            )
+        if (
+            scan_cache is not None
+            and cache_key
+            and not cache_hit
+            and parse_error
+        ):
+            scan_cache.invalidate(cache_key)
         if parse_error == NO_CHART_CONTENT_ERROR:
             # 误导入的安装包/发布包：不入库，并清掉同一路径上以前生成的垃圾条目。
             if existing is not None:
@@ -1867,9 +2258,42 @@ class LevelLibraryDB:
                         self._finish_location_index_update()
                         break
             result.skipped_count += 1
+            result.add_issue(
+                path, "无谱面跳过", parse_error or "没有找到可扫描的谱面内容",
+                retryable=False,
+            )
             return
-        if not variant:
-            variant = path.name if archive_source else _default_variant_name(container, path)
+        if parse_error and any(
+            marker in parse_error
+            for marker in ("符号链接", "重解析", "不安全", "变体", "越界", "特殊文件", "重名")
+        ):
+            parse_issue_retryable = False
+        if variant_differs and parse_error:
+            parse_issue_retryable = False
+            parse_issue_reason = (
+                f"已保存的变体「{variant}」与目录主谱面不同，无法单独重试；"
+                f"请重新导入整个目录：{parse_issue_reason or parse_error}"
+            )
+        if not variant and not archive_source:
+            variant = _default_variant_name(container, path)
+        if (
+            scan_cache is not None
+            and cache_key
+            and cache_identity is not None
+            and not parse_error
+            and not cache_hit
+        ):
+            metadata = _scan_cache_metadata(profile)
+            if metadata is None or not cache_member:
+                scan_cache.invalidate(cache_key)
+            else:
+                scan_cache.store(
+                    cache_key,
+                    cache_identity,
+                    cache_member,
+                    metadata,
+                    default=cache_default,
+                )
         _check_scan_cancelled(cancel_event)
         try:
             relative = folder.relative_to(root).parts
@@ -1898,6 +2322,7 @@ class LevelLibraryDB:
             "folder": str(folder),
             "game_difficulty": getattr(profile, "difficulty", "") or "",
             "parse_error": parse_error or "",
+            "speed_bpms": [] if parse_error else list(profile.speed_bpms),
             "variant": variant,
             "meta_missing": missing,
         }
@@ -1909,7 +2334,15 @@ class LevelLibraryDB:
         _check_scan_cancelled(cancel_event)
         if parse_error:
             result.failed_count += 1
+            result.add_issue(
+                path,
+                "谱面解析失败",
+                parse_issue_reason or parse_error,
+                retryable=parse_issue_retryable,
+            )
         result[entry["key"]] = entry
+        if cache_hit:
+            result.cached_count += 1
         if len(self._entries) == previous_count:
             result.updated_count += 1
         else:
@@ -1940,11 +2373,30 @@ class ScanResult(dict):
         self.created_count = 0
         self.updated_count = 0
         self.failed_count = 0
+        self.cached_count = 0
         # 没有 .adofai 内容的压缩包/目录，扫描时跳过（并清理旧条目）。
         self.skipped_count = 0
         self.scan_errors: list[str] = []
         self.extracted_count = 0
         self.extract_errors: list[str] = []
+        self.issues: list[dict[str, Any]] = []
+
+    def add_issue(
+        self,
+        path: Path | str,
+        kind: str,
+        reason: Any,
+        *,
+        retryable: bool = False,
+    ) -> None:
+        self.issues.append(
+            {
+                "path": os.path.abspath(os.fsdecode(os.fspath(path))),
+                "kind": str(kind),
+                "reason": str(reason),
+                "retryable": bool(retryable),
+            }
+        )
 
 
 def _pick_main_chart(files: list[Path]) -> Path:
@@ -2235,9 +2687,65 @@ def _safe_size(path: Path) -> int:
 def _float_or_none(value: Any) -> float | None:
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    return number if number > 0 else None
+    return number if math.isfinite(number) and number > 0 else None
+
+
+def _scan_cache_metadata(profile: ARDProfile) -> dict[str, Any] | None:
+    if profile.error:
+        return None
+    difficulty = profile.difficulty
+    if isinstance(difficulty, float):
+        if not math.isfinite(difficulty):
+            return None
+    elif isinstance(difficulty, int) and not isinstance(difficulty, bool):
+        try:
+            if not math.isfinite(float(difficulty)):
+                return None
+        except (OverflowError, ValueError):
+            return None
+    elif difficulty is not None and not isinstance(difficulty, (str, bool)):
+        return None
+    speeds: list[float] = []
+    for value in profile.speed_bpms:
+        if isinstance(value, bool):
+            return None
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(number):
+            return None
+        speeds.append(number)
+    return {
+        "song": str(profile.song or ""),
+        "artist": str(profile.artist or ""),
+        "author": str(profile.author or ""),
+        "difficulty": difficulty,
+        "bpm": _float_or_none(profile.bpm),
+        "duration_ms": _float_or_none(profile.song_duration_ms),
+        "tile_count": max(int(profile.tile_count or 0), 0),
+        "midspin_count": max(int(profile.midspin_count or 0), 0),
+        "auto_tile_count": max(int(profile.auto_tile_count or 0), 0),
+        "speed_bpms": speeds,
+    }
+
+
+def _profile_from_scan_cache(metadata: dict[str, Any], profile_path: str) -> ARDProfile:
+    profile = ARDProfile(path=profile_path)
+    profile.song = metadata["song"]
+    profile.artist = metadata["artist"]
+    profile.author = metadata["author"]
+    profile.difficulty = metadata["difficulty"]
+    profile.bpm = metadata["bpm"]
+    profile.song_duration_ms = metadata["duration_ms"]
+    profile.tile_count = int(metadata["tile_count"])
+    profile.midspin_count = int(metadata["midspin_count"])
+    profile.auto_tile_count = int(metadata["auto_tile_count"])
+    profile.speed_bpms = [float(value) for value in metadata["speed_bpms"]]
+    profile.error = ""
+    return profile
 
 
 def _schema_version(raw: dict[str, Any]) -> int:
@@ -2269,6 +2777,7 @@ def _needs_parse_repair(entry: dict[str, Any]) -> bool:
 def _apply_profile(entry: dict[str, Any], profile: ARDProfile) -> None:
     """用重解析结果刷新条目的中旋、物量和基础元数据；解析不出的字段保持原值。"""
     entry["parse_error"] = profile.error or ""
+    entry["speed_bpms"] = list(profile.speed_bpms)
     entry["midspin_count"] = int(profile.midspin_count or 0)
     entry["auto_tile_count"] = int(profile.auto_tile_count or 0)
     entry["playable_hits"] = int(profile.playable_hits)

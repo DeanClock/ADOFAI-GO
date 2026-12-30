@@ -142,6 +142,67 @@ def test_all_dialog_endings_wait_for_worker_cleanup(ending, monkeypatch):
         app.processEvents()
 
 
+def test_batch_retry_real_worker_routes_errors_and_preserves_manual_speed_hit(monkeypatch):
+    """通过实际 Qt 线程和主窗口回调验证两轮搜索，替换最底层响应。"""
+    import requests
+    from types import SimpleNamespace
+
+    app = QApplication.instance() or QApplication([])
+    controller = _Controller()
+    entries = [dict(_entry(str(i)), bpm=100+i) for i in range(6)]
+    entries[0]["speed_bpms"] = [200]
+    dialog = BatchBindDialog(entries, parent=controller)
+    dialog.searchRequested.connect(lambda targets: controller._start_batch_search(dialog, targets))
+    dialog.cancelSearchRequested.connect(controller._stop_batch_search)
+    retry = False
+    calls = []
+
+    def respond(self, url, params=None, cancel_event=None):
+        query = params["query"]
+        calls.append(query)
+        bpm = query.split(",")[0]
+        if not retry:
+            if bpm == "bpm=101":
+                raise requests.ConnectionError("offline")
+            if bpm == "bpm=102":
+                return SimpleNamespace(status_code=503)
+            if bpm == "bpm=103":
+                return SimpleNamespace(status_code=200, json=lambda: {"results": None})
+        hits = []
+        if bpm in {"bpm=200", "bpm=105"} or retry:
+            value = int(bpm[4:])
+            hits.append(dict(id=value, bpm=value, song="Synthetic", tilecount=100,
+                             midspinCount=0, autoTileCount=0))
+        return SimpleNamespace(status_code=200, json=lambda: {"results": hits})
+
+    monkeypatch.setattr(workers.LevelLookup, "_search_response", respond)
+    dialog.show()
+    try:
+        dialog.search_button.click()
+        _until(lambda: controller._batch_worker is None, app)
+        for i, expected in enumerate(("网络异常", "服务器异常", "响应解析异常", "无候选"), 1):
+            assert expected in dialog.table.item(i, 4).text()
+        assert "变速 BPM 200" in dialog.table.item(0, 3).toolTip()
+        assert [k for k, _ in dialog.selected_bindings()] == ["5"]
+        dialog._select_candidate(0, dialog._matches["0"].candidates[0].level)
+        dialog.table.item(5, 0).setCheckState(Qt.CheckState.Unchecked)
+        retry = True
+        calls.clear()
+        dialog.retry_button.click()
+        _until(lambda: controller._batch_worker is None, app)
+        assert calls == [f"bpm={bpm}, tilecount=100" for bpm in (101, 102, 103)]
+        assert {k: v.tuf_id for k, v in dialog.selected_bindings()} == {
+            "0": 200, "1": 101, "2": 102, "3": 103,
+        }
+        assert not dialog.retry_button.isEnabled()
+    finally:
+        controller._stop_batch_search()
+        _until(lambda: controller._batch_worker is None, app)
+        dialog.close()
+        controller.deleteLater()
+        app.processEvents()
+
+
 def test_stop_keeps_completed_results_without_binding(monkeypatch):
     app, lookup, controller, dialog = _setup(monkeypatch)
     bindings = []

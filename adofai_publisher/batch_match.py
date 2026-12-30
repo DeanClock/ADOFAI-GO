@@ -61,7 +61,7 @@ def _number(value: Any) -> float | None:
         return None
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(number):
         return None
@@ -202,9 +202,11 @@ def check_numeric(level: LevelInfo | None, local: LocalNumbers | None) -> Numeri
             missing=tuple(missing),
         )
     mismatch: list[str] = []
-    candidate_bpm = int(round(values["bpm"] * 1000))
-    local_bpm = int(round(local.bpm * 1000))
-    if candidate_bpm != local_bpm:
+    candidate_bpm = values["bpm"] * 1000
+    local_bpm = local.bpm * 1000
+    if not math.isfinite(candidate_bpm) or not math.isfinite(local_bpm):
+        return NumericCheck(complete=False, equal=False, missing=("BPM",))
+    if round(candidate_bpm) != round(local_bpm):
         mismatch.append(f"BPM {format_bpm(values['bpm'])}≠{format_bpm(local.bpm)}")
     for key, label, expected in (
         ("tilecount", "物量", local.tilecount),
@@ -263,6 +265,25 @@ def numeric_queries(local: LocalNumbers | None) -> list[str]:
     ]
 
 
+def speed_queries(local: LocalNumbers, values: Any) -> list[str]:
+    """一次最多追加三次精确查询，优先首个变化、最高和最低 BPM。"""
+    if not isinstance(values, (list, tuple)):
+        return []
+    base = format_bpm(local.bpm)
+    bpms: dict[str, float] = {}
+    for value in values:
+        number = _number(value)
+        if number is None or number <= 0:
+            continue
+        bpm = format_bpm(number)
+        if bpm not in ("0", base):
+            bpms[bpm] = number
+    if not bpms:
+        return []
+    ordered = [next(iter(bpms)), max(bpms, key=bpms.get), min(bpms, key=bpms.get), *bpms]
+    return list(dict.fromkeys(ordered))[:3]
+
+
 @dataclass
 class Candidate:
     """一个去重后的 TUF 候选，附带名称相似度与数值判定。"""
@@ -290,6 +311,7 @@ class RowMatch:
     equal_count: int = 0
     incomplete_count: int = 0
     rating_ambiguous: bool = False
+    speed_hit: bool = False
 
     @property
     def incomplete_only(self) -> bool:
@@ -353,9 +375,18 @@ def classify_candidates(
         (item for item in scored if item.equal),
         key=lambda item: (-item.score, _id_key(item.level)),
     )
+    speeds = set(speed_queries(local, entry.get("speed_bpms"))) if local and entry else set()
+
+    def is_speed_hit(item: Candidate) -> bool:
+        # 变速仅影响人工候选的顺序，绝不参与四元组预选。
+        return (
+            item.check.complete and len(item.check.mismatch) == 1
+            and format_bpm(item.level.raw.get("bpm")) in speeds
+        )
+
     others = sorted(
         (item for item in scored if not item.equal),
-        key=lambda item: (-item.score, _id_key(item.level)),
+        key=lambda item: (not is_speed_hit(item), -item.score, _id_key(item.level)),
     )
 
     if equal:
@@ -386,4 +417,5 @@ def classify_candidates(
         equal_count=len(equal),
         incomplete_count=sum(1 for item in ordered if not item.check.complete),
         rating_ambiguous=len({item.level.difficulty for item in equal}) > 1,
+        speed_hit=bool(not equal and ordered and is_speed_hit(ordered[0])),
     )

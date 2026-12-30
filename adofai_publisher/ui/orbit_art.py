@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 
 from .design_tokens import Metrics
 from .interactions import animations_enabled
+from .motion import HOVER_MS, PRESS_MS
 
 
 _METRICS = Metrics()
@@ -303,7 +304,7 @@ class _FeedbackOverlay(QWidget):
         if not self._widget.isEnabled():
             target = 0.0
         elif isinstance(self._widget, QPushButton):
-            target = 1.0 if self._pressed else (0.6 if self._hovered else 0.0)
+            target = 1.0 if self._pressed else (0.8 if self._focused else 0.6 if self._hovered else 0.0)
         else:
             target = 1.0 if self._focused else 0.0
         if target == self._target and animate and animations_enabled():
@@ -311,7 +312,7 @@ class _FeedbackOverlay(QWidget):
         self._target = target
         self._animation.stop()
         if animate and animations_enabled() and self.isVisible():
-            self._animation.setDuration(_METRICS.motion_fast if self._pressed else _METRICS.motion_base)
+            self._animation.setDuration(PRESS_MS if self._pressed else HOVER_MS)
             self._animation.setStartValue(self._amount)
             self._animation.setEndValue(target)
             self._animation.start()

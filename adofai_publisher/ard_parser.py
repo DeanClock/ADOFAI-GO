@@ -12,6 +12,7 @@ from .archive_extract import (
     MAX_ARCHIVE_MEMBERS, MAX_MAIN_BYTES, ArchiveExtractionError, open_chart_package,
     is_package_file, read_chart_file, read_chart_member,
 )
+from .chart_speed import SpeedAnalysis, analyze_speed_events
 from .text_utils import strip_rich_text
 
 BACKUP_RE = re.compile(r"^backup\d*$", re.IGNORECASE)
@@ -59,6 +60,10 @@ class ARDProfile:
     song_duration_ms: Any = None
     notes: list[str] = field(default_factory=list)
     error: str = ""
+    speed_bpms: list[float] = field(default_factory=list)
+    _speed_analysis: SpeedAnalysis | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     @property
     def playable_hits(self) -> int:
@@ -541,6 +546,11 @@ def _fill_profile(profile: ARDProfile, data: dict[str, Any]) -> None:
         profile.event_summary = summary
         profile.auto_tile_count = _count_auto_tiles(actions, profile.tile_count)
 
+    profile._speed_analysis = analyze_speed_events(
+        actions, profile.bpm, profile.tile_count
+    )
+    profile.speed_bpms = list(profile._speed_analysis.speed_bpms)
+
     if not profile.tile_count:
         profile.notes.append("没有读到 angleData / pathData，无法判断物量")
     if settings.get("songFilename"):
@@ -551,13 +561,13 @@ def _event_floor(action: dict[str, Any]) -> int | None:
     floor = action.get("floor")
     if isinstance(floor, bool):
         return None
-    if isinstance(floor, (int, float)):
-        return int(floor)
-    if isinstance(floor, str):
-        try:
+    try:
+        if isinstance(floor, (int, float)):
+            return int(floor)
+        if isinstance(floor, str):
             return int(float(floor))
-        except ValueError:
-            return None
+    except (ValueError, OverflowError):
+        return None
     return None
 
 

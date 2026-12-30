@@ -178,9 +178,11 @@ def main() -> int:
             else:
                 self._preview_notice()
 
-        def _import_level_dir(self):
+        def _import_level_dir(self, *, force_rescan=False):
             feedback = getattr(self, "_feedback", None)
-            if feedback is not None:
+            if force_rescan:
+                self._preview_notice()
+            elif feedback is not None:
                 feedback.import_directory()
             else:
                 self._preview_notice()
@@ -297,6 +299,7 @@ def main() -> int:
         if args.scenario == "continuation"
         else ("draft", "bili_only", "failed")
     )
+    samples_to_add = []
     for index, status in enumerate(initial_records):
         record = {
             "song": f"示例投稿 {index + 1} · Warm Orbit",
@@ -320,7 +323,10 @@ def main() -> int:
             elif status == "submitted":
                 record["tuf_record_id"] = f"synthetic-{index + 1:02d}"
                 record["review_status"] = "approved" if index == 5 else "pending"
-        window.db.add(record)
+        samples_to_add.append(window.db._normalize(record))
+    if samples_to_add:
+        # 只为隔离预览批量初始化，避免连续多次替换同一个历史文件。
+        window.db._commit([*window.db.all(), *samples_to_add])
     if args.scenario == "continuation":
         from adofai_publisher.download_tasks import (
             STATUS_CANCELLED,
@@ -394,18 +400,20 @@ def main() -> int:
         fixture = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tests/test_download_formats.py"))
         samples = profile / "format-samples"
         for index, (label, payload) in enumerate((
-            ("7z", fixture["_SEVEN_Z_ARCHIVE"]),
-            ("RAR4", fixture["_RAR4_ARCHIVE"]),
-            ("RAR5", fixture["_build_rar5_stored"](fixture["_SYNTHETIC_FILES"])),
+            ("7z", fixture["_DIRECTORY_7Z"]),
+            ("RAR4", fixture["_build_rar4_stored"](fixture["_DIRECTORY_ENTRIES"])),
+            ("RAR5", fixture["_build_rar5_stored"](fixture["_DIRECTORY_ENTRIES"])),
         )):
             lookup = LevelLookup()
             lookup.session = fixture["_ChunkedArchiveSession"](payload)
             level = LevelInfo(tuf_id=900001 + index, song=label, dl_link=fixture["_DISGUISED_URL"])
-            lookup.download_level(level.tuf_id, samples, "{song}", level=level, organize=False, extract=True)
+            chart = lookup.download_level(level.tuf_id, samples, "{song}", level=level, organize=False, extract=True)
+            if not (chart.parent / "Empty").is_dir() or chart.read_bytes() != fixture["_CHART_BYTES"]:
+                raise RuntimeError(f"{label} 合成目录验收失败")
         result = window.library_db.scan(samples)
         if len(window.library_db.all()) != 3 or result.failed_count:
             raise RuntimeError("合成格式验收失败")
-        window.setWindowTitle("ADOFAI GO · 7z / RAR4 / RAR5 离线下载验收")
+        window.setWindowTitle("ADOFAI GO · 7z / RAR4 / RAR5 含文件夹离线验收")
     elif not args.scenario:
         for index in range(8):
             item = LevelInfo(tuf_id=900001 + index, song=f"示例谱面 {index + 1} · Warm Orbit",

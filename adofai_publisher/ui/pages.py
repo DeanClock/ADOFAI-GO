@@ -571,6 +571,12 @@ class WorkspacePage(QWidget):
         cover_card.body.addWidget(self.cover_picker)
         # 两个操作按钮用 FlowLayout：窄窗口下换行，不把封面卡片的最小宽度顶宽。
         cover_actions = FlowLayout(h_spacing=8, v_spacing=6)
+        self.cover_studio = QPushButton("智能封面")
+        self.cover_studio.setObjectName("GhostButton")
+        self.cover_studio.setToolTip("选择本地视频后，从候选画面或时间轴制作双封面")
+        self.cover_studio.setEnabled(False)
+        self.cover_studio.clicked.connect(self._make_covers)
+        cover_actions.addWidget(self.cover_studio)
         self.cover_sync = QPushButton("用这张同步 4:3")
         self.cover_sync.setObjectName("GhostButton")
         self.cover_sync.setToolTip("用当前 16:9 主图居中裁剪，生成一张 4:3 副图")
@@ -1238,8 +1244,34 @@ class WorkspacePage(QWidget):
 
     def _on_video_selected(self, path: str) -> None:
         self.draft.video_path = path
+        self.cover_studio.setEnabled(bool(path))
         self._refresh_check()
         self.changed.emit()
+
+    def _make_covers(self):
+        from .cover_studio import CoverStudio
+        source = self.draft.video_path
+        dialog = CoverStudio(source, self)
+        try:
+            if not dialog.exec() or not dialog.paths or source != self.draft.video_path:
+                return
+            main, alternate = dialog.paths
+            if QImage(main).isNull() or QImage(alternate).isNull():
+                self.cover_status.setText("生成的封面无法读取，原封面未更改。")
+                return
+            from PySide6.QtCore import QSignalBlocker
+            with QSignalBlocker(self.cover_picker):
+                self.cover_picker.set_active_slot(CoverPicker.SLOT_ALTERNATE)
+                self.cover_picker.set_file(alternate)
+                self.cover_picker.set_active_slot(CoverPicker.SLOT_PRIMARY)
+                self.cover_picker.set_file(main)
+            self.draft.cover_path, self.draft.cover_path_43 = main, alternate
+            self.cover_status.setText("已应用 16:9 主图和 4:3 副图。")
+            self._refresh_cover_actions()
+            self._refresh_check()
+            self.changed.emit()
+        finally:
+            dialog.deleteLater()
 
     def _on_cover_selected(self, path: str) -> None:
         """按当前槽位写回草稿：主槽 → cover_path，副槽 → cover_path_43。"""
@@ -1267,6 +1299,7 @@ class WorkspacePage(QWidget):
         )
         self.cover_clear.setText("清除 4:3 副图" if alternate else "清除 16:9 主图")
         self.cover_clear.setEnabled(bool(current))
+        self.cover_studio.setEnabled(bool(self.draft.video_path))
         self.cover_sync.setEnabled(bool(self.draft.cover_path))
 
     def _sync_cover_ratio(self) -> None:
@@ -2451,6 +2484,14 @@ class SettingsPage(QWidget):
         self.theme_combo.addItem("浅色", "light")
         self.theme_combo.addItem("跟随系统", "system")
         form.addRow(_label("主题", "Muted"), self.theme_combo)
+        accent_row = QHBoxLayout()
+        self.accent_button = QPushButton("选择颜色")
+        self.accent_button.clicked.connect(self._choose_accent)
+        accent_row.addWidget(self.accent_button, 1)
+        self.accent_reset = QPushButton("主题默认")
+        self.accent_reset.clicked.connect(lambda: self._set_accent(""))
+        accent_row.addWidget(self.accent_reset)
+        form.addRow(_label("操作强调色", "Muted"), accent_row)
         self.text_scale_combo = ChoiceCombo()
         for value in (100, 125, 150, 200):
             self.text_scale_combo.addItem(f"{value}%", value)
@@ -2485,7 +2526,20 @@ class SettingsPage(QWidget):
         self.background_strength_spin.setRange(0, 100)
         self.background_strength_spin.setSuffix("%")
         form.addRow(_label("背景强度", "Muted"), self.background_strength_spin)
+        self.blur_spin = QSpinBox()
+        self.mask_spin = QSpinBox()
+        for label, spin in (("背景模糊", self.blur_spin), ("背景遮罩", self.mask_spin)):
+            spin.setRange(0, 100)
+            spin.setSuffix("%")
+            form.addRow(_label(label, "Muted"), spin)
+        self.motion_combo = ChoiceCombo()
+        for label, key in (("关闭", "off"), ("星空", "stars"), ("流星", "meteor"), ("轨道", "orbit")):
+            self.motion_combo.addItem(label, key)
+        form.addRow(_label("动态背景", "Muted"), self.motion_combo)
+        self.motion_combo.setToolTip("开启减少动态效果后暂停，保留当前选择")
+        self.reduce_motion_check.toggled.connect(self.motion_combo.setDisabled)
         preview_button = QPushButton("预览外观")
+        self.preview_button = preview_button
         preview_button.clicked.connect(self.preview_appearance)
         form.addRow("", preview_button)
         self.appearance_status = _label("", "StatusText")
@@ -2643,6 +2697,7 @@ class SettingsPage(QWidget):
         clear_hint = _label("只删除工具专用浏览器配置，不影响日常 Edge / Chrome。", "Faint")
         clear_hint.setWordWrap(True)
         clear_button = QPushButton("清除登录数据")
+        self.clear_login_button = clear_button
         clear_button.setObjectName("DangerButton")
         clear_button.setToolTip("删除工具专用浏览器配置里的 Cookie，下次需要重新登录")
         clear_button.clicked.connect(lambda: self.clearLoginRequested.emit())
@@ -2977,9 +3032,31 @@ class SettingsPage(QWidget):
         )
         theme_bus().changed.connect(self._adapt_settings_layout)
         self._wire_dirty_tracking()
+        from .settings_search import SettingsSearch
+        self._online_settings = True
+        self.search_input = SettingsSearch(self)
+        search_row = QHBoxLayout()
+        search_row.setContentsMargins(28, 6, 28, 0)
+        search_row.addWidget(self.search_input)
+        root.insertLayout(0, search_row)
+        self._live_timer = QTimer(self)
+        self._live_timer.setSingleShot(True)
+        self._live_timer.setInterval(160)
+        self._live_timer.timeout.connect(self._live_appearance)
+        for combo in (self.theme_combo, self.text_scale_combo, self.background_fit_combo, self.motion_combo):
+            combo.currentIndexChanged.connect(self._queue_preview)
+        for spin in (self.blur_spin, self.mask_spin, self.background_strength_spin):
+            spin.valueChanged.connect(self._queue_preview)
+        self.reduce_motion_check.toggled.connect(self._queue_preview)
+        self.background_path_input.textChanged.connect(self._queue_preview)
         self.load()
         self.show_tab("appearance")
         self._adapt_settings_layout()
+
+    def focus_search(self) -> None:
+        self.search_input.setFocus(Qt.ShortcutFocusReason)
+        self.search_input.selectAll()
+        self.search_input.refresh()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -3025,12 +3102,17 @@ class SettingsPage(QWidget):
     def load(self) -> None:
         from .appearance import normalize_appearance
         appearance = normalize_appearance(self.settings)
+        self._set_accent(appearance["accent_color"])
+        self.blur_spin.setValue(appearance["background_blur"])
+        self.mask_spin.setValue(appearance["background_mask"])
+        self.motion_combo.setCurrentIndex(self.motion_combo.findData(appearance["background_motion"]))
         self.theme_combo.setCurrentIndex(max(0, self.theme_combo.findData(appearance["theme"])))
         self.text_scale_combo.setCurrentIndex(max(0, self.text_scale_combo.findData(appearance["text_scale"])))
         self.reduce_motion_check.setChecked(appearance["reduce_motion"])
         self.background_path_input.setText(appearance["background_path"])
         self.background_fit_combo.setCurrentIndex(max(0, self.background_fit_combo.findData(appearance["background_fit"])))
         self.background_strength_spin.setValue(appearance["background_strength"])
+        self._live_timer.stop()
         self.appearance_status.clear()
         index = self.channel_combo.findData(self.settings.get("browser_channel") or "chrome")
         self.channel_combo.setCurrentIndex(max(0, index))
@@ -3090,6 +3172,10 @@ class SettingsPage(QWidget):
             "background_path": self.background_path_input.text().strip(),
             "background_fit": self.background_fit_combo.currentData() or "cover",
             "background_strength": self.background_strength_spin.value(),
+            "accent_color": self._accent_color,
+            "background_blur": self.blur_spin.value(),
+            "background_mask": self.mask_spin.value(),
+            "background_motion": self.motion_combo.currentData(),
             "browser_channel": self.channel_combo.currentData() or "chrome",
             "browser_profile_dir": self.profile_input.text().strip(),
             "level_dir": self.level_dir_input.text().strip(),
@@ -3136,6 +3222,8 @@ class SettingsPage(QWidget):
         )
         self._game_title.setText("谱面下载" if "online" in enabled else "本地谱面")
         self._game_hint.setVisible("online" in enabled)
+        self._online_settings = "online" in enabled
+        self.search_input.refresh()
         for field in (self.level_filename_input, self.organize_levels):
             self._download_form.setRowVisible(field, "online" in enabled)
         if not self._settings_buttons[self.current_tab].isEnabled():
@@ -3399,7 +3487,31 @@ class SettingsPage(QWidget):
         self.show_tab("appearance")
         self.background_choose_button.setFocus()
 
+    def _choose_accent(self):
+        from PySide6.QtWidgets import QColorDialog
+        from PySide6.QtGui import QColor
+        color = QColorDialog.getColor(QColor(self._accent_color or palette(active_theme())["accent"]),
+                                      self, "选择主要操作的强调色")
+        if color.isValid():
+            self._set_accent(color.name())
+
+    def _set_accent(self, color):
+        self._accent_color = color
+        self.accent_button.setText(f"选择颜色  {color.upper()}" if color else "选择颜色")
+        self.accent_reset.setEnabled(bool(color))
+        self._schedule_dirty_hint()
+        self._queue_preview()
+
+    def _queue_preview(self, *_):
+        if self.isVisible():
+            self._live_timer.start()
+
+    def _live_appearance(self):
+        if self.isVisible():
+            self.preview_appearance()
+
     def preview_appearance(self) -> bool:
+        self._live_timer.stop()
         from .appearance import BackgroundError, normalize_appearance
         values = normalize_appearance(self.collect())
         try:
@@ -3416,6 +3528,7 @@ class SettingsPage(QWidget):
     def save(self) -> bool:
         """先完成背景校验和托管，失败时保留整个未保存表单。"""
         from .appearance import BackgroundError, commit_background
+        self._live_timer.stop()
         values = self.collect()
         for key, label, control in (
             ("title_template", "标题模板", self.title_template),

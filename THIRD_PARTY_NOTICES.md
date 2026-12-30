@@ -12,6 +12,7 @@ v0.17.34 沿用 v0.17.25（2026-11-28）实测锁定的组件版本，与 [requi
 | [PySide6](https://pypi.org/project/PySide6/) | 6.12.0 | LGPL-3.0-only（本项目按 **LGPLv3** 使用） | Qt 界面绑定 |
 | [shiboken6](https://pypi.org/project/shiboken6/) | 6.12.0 | LGPL-3.0-only | PySide6 的绑定运行时 |
 | Qt 6.12（随 PySide6 分发） | 6.12 | LGPL-3.0-only / GPL / 商业 | GUI、网络、WebEngine 等运行库 |
+| [FFmpeg](https://ffmpeg.org/)（随 Qt Multimedia 分发） | 9.0.1 | LGPL-2.1-or-later（本项目按 LGPLv3 使用） | 本地试听和视频取帧 |
 | [Playwright](https://pypi.org/project/playwright/) | 1.65.2 | Apache-2.0 | 驱动本机浏览器完成 B 站 / TUF 操作 |
 | Node.js（Playwright driver 内置） | 26.13.1 | MIT（附其内置组件声明） | Playwright 驱动运行时 |
 | [greenlet](https://pypi.org/project/greenlet/) | 3.5.6 | MIT | Playwright 同步运行时 |
@@ -72,6 +73,15 @@ EXE 中的项目自有内容适用 MITNC-1.0，第三方组件仍适用各自的
 > 说明：libffi 与 Mesa（`opengl32sw.dll`）以 MIT 发布，随 Python 3.11 / Qt 6.12 分发、未做修改，
 > 完整文本见上游仓库（<https://github.com/libffi/libffi>、<https://www.mesa3d.org/>）。
 > Playwright 内置 npm 组件的逐文件许可清单位于其 driver 包的 `lib/*.js.LICENSE` sidecar 文件，随 exe 一并分发。
+
+## FFmpeg 多媒体运行库
+
+本应用使用 FFmpeg 项目的代码，版权归 FFmpeg 开发者所有。Windows 发行包使用 Qt Multimedia 提供的动态库
+avcodec-63、avformat-63、avutil-61、swresample-7、swscale-10。本项目未修改这些库。
+许可全文见 [LGPLv3](licenses/LGPL-3.0.txt) 和 [GPLv3](licenses/GPL-3.0.txt)。
+对应版本源码可从 [FFmpeg 9.0.1](https://ffmpeg.org/releases/ffmpeg-9.0.1.tar.xz) 获取。
+可调用 avcodec_configuration() 查看随附库的构建参数。可在源码环境中使用 ABI 兼容的自行编译版本替换
+PySide6 目录中的相应动态库，按下方说明运行或重新打包。允许为调试这些修改进行反向工程。
 
 ## PySide6 / Qt 的 LGPLv3 说明
 

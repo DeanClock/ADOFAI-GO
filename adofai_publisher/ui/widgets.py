@@ -82,7 +82,8 @@ from .chart_library import (
 )
 from ..thumbnails import ThumbnailLoader, shared_thumbnail_loader
 from .interactions import animations_enabled, paint_check_mark, repolish, set_tone
-from .theme import active_palette, active_theme, palette, role_font
+from .theme import active_palette, active_theme, palette, role_font, theme_bus
+from .motion import HOVER_MS, SELECT_MS
 from .dialog_layout import DialogLayoutController, scrollable_dialog_body
 
 
@@ -1384,8 +1385,8 @@ class Toast(QLabel):
     """右下角轻提示：级别归一化、排队、淡入淡出、跟随窗口尺寸。"""
 
     MAX_QUEUE = 4
-    FADE_IN_MS = 120
-    FADE_OUT_MS = 140
+    FADE_IN_MS = SELECT_MS
+    FADE_OUT_MS = HOVER_MS
     MARGIN_RIGHT = 28
     MARGIN_BOTTOM = 24
 
@@ -1413,6 +1414,7 @@ class Toast(QLabel):
         self.timer = _timer_factory(self)
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self._fade_out)
+        theme_bus().changed.connect(self._motion_changed)
         if parent is not None:
             parent.installEventFilter(self)
 
@@ -1444,8 +1446,11 @@ class Toast(QLabel):
             self.timer.stop()
             self._stop_animation()
         if self._current is not None:
-            if entry["text"] == self._current["text"]:
+            if (entry["text"], entry["level"]) == (self._current["text"], self._current["level"]):
                 # 同一条消息重复出现时只重置倒计时，不重复排队。
+                if self.animation is not None and self.animation.endValue() == 0.0:
+                    self._stop_animation()
+                    self._effect.setOpacity(1.0)
                 if card_action is not None:
                     self._current["card_action"] = card_action
                     self._card_action = card_action
@@ -1516,6 +1521,8 @@ class Toast(QLabel):
         animated = animations_enabled()
         if animated:
             self._ensure_effect().setOpacity(0.0)
+        elif self._effect is not None:
+            self._effect.setOpacity(1.0)
         self.show()
         self.raise_()
         if entry["action"] is not None:
@@ -1605,6 +1612,15 @@ class Toast(QLabel):
         if animation is not None:
             animation.stop()
             animation.deleteLater()
+
+    def _motion_changed(self, _theme: str) -> None:
+        if self.animation is None or animations_enabled():
+            return
+        exiting = self.animation.endValue() == 0.0
+        self._stop_animation()
+        self._effect.setOpacity(1.0)
+        if exiting:
+            self._hide_and_advance()
 
     def _fade_out(self) -> None:
         if self._current is None:

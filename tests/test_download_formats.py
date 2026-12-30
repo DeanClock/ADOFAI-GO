@@ -42,6 +42,9 @@ def _build_rar4_stored(entries):
     archive = bytearray(b"Rar!\x1a\x07\x00")
     archive.extend(_rar_block(0x73, 0, b"\x00" * 6))
     for name, payload in entries:
+        directory = payload is None
+        if directory:
+            payload = b""
         encoded_name = name.encode("ascii")
         body = struct.pack(
             "<IIBIIBBHI",
@@ -53,9 +56,9 @@ def _build_rar4_stored(entries):
             20,
             0x30,
             len(encoded_name),
-            0x20,
+            0x10 if directory else 0x20,
         )
-        archive.extend(_rar_block(0x74, 0x8000, body + encoded_name))
+        archive.extend(_rar_block(0x74, 0x80E0 if directory else 0x8000, body + encoded_name))
         archive.extend(payload)
     archive.extend(_rar_block(0x7B, 0x4000, b""))
     return bytes(archive)
@@ -77,6 +80,9 @@ def _build_rar5_stored(entries):
     archive.extend(_rar5_block(b"\x01\x00\x00"))
     for name, data in entries:
         raw = name.encode("utf-8")
+        if data is None:
+            archive.extend(_rar5_block(b"\x02\x00\x01\x00\x10\x00\x00" + _vint(len(raw)) + raw))
+            continue
         length = _vint(len(data))
         header = (b"\x02\x02" + length + b"\x04" + length + b"\x20"
                   + struct.pack("<I", zlib.crc32(data)) + b"\x00\x00" + _vint(len(raw)) + raw)
@@ -84,6 +90,36 @@ def _build_rar5_stored(entries):
         archive.extend(data)
     archive.extend(_rar5_block(b"\x05\x00\x00"))
     return bytes(archive)
+
+
+# tar.exe --format 7zip -cf test.7z Pack，含 Pack/level.adofai 和空目录 Pack/Empty。
+_DIRECTORY_7Z = base64.b64decode(
+    "N3q8ryccAAOmKpnb6AAAAAAAAAAiAAAAAAAAAA1og/oAPYiIJyPIIXGs+ta3lGhwsNlVGV+vW5wRMVmBWrA0mz5h"
+    "mjI4250T943BmXggp3211Xdr+I/7F5cYsdaiSmpTkhCzoW067VLFcUDi5aZ9DmIt4b+Vqn1LuUQaav//tT8AAAAA"
+    "gTMHrg/TqbJ9QMCQ00PE4fnoUdV3+A1iVyGIEhKzRw1xOIonSaHkNv8T8nHQHDWPIKJ/4l3tDKdAEKkDstN4VDZL"
+    "EC3hwoO1B+Jx4xHgxt7weYOpYQEZsmxbAvakJYly188GsLvuNcMu6s4IUAcGG+Kxiu0vSPdAmyy8s51N8//+RFaA"
+    "FwZiAQmAhgAHCwEAASMDAQEFXQAAgAAMgNUKAUviHjQAAA==", validate=True,
+)
+_DIRECTORY_ENTRIES = (("Pack", None), ("Pack/level.adofai", _CHART_BYTES), ("Pack/Empty", None))
+_DIRECTORY_CASES = (
+    pytest.param(".7z", _DIRECTORY_7Z, id="7z"),
+    pytest.param(".rar", _build_rar4_stored(_DIRECTORY_ENTRIES), id="rar4"),
+    pytest.param(".rar", _build_rar5_stored(_DIRECTORY_ENTRIES), id="rar5"),
+)
+
+
+@pytest.mark.parametrize("suffix, payload", _DIRECTORY_CASES)
+def test_explicit_directories(tmp_path, suffix, payload):
+    lookup = LevelLookup()
+    lookup.session = _ChunkedArchiveSession(payload)
+    level = _synthetic_level()
+    target = lookup.download_level(level.tuf_id, tmp_path, level=level, organize=False, extract=True)
+    assert target == tmp_path / level.song / "level.adofai"
+    assert target.read_bytes() == _CHART_BYTES
+    assert (target.parent / "Empty").is_dir()
+    saved, = tmp_path.glob("*" + suffix)
+    assert saved.read_bytes() == payload
+    assert parse_ard(str(saved)).song == "Archive Format"
 
 
 _RAR4_ARCHIVE = _build_rar4_stored(_SYNTHETIC_FILES)
@@ -126,7 +162,9 @@ def _synthetic_level():
 
 
 @pytest.mark.parametrize("suffix, archive_bytes", _ARCHIVE_CASES)
-def test_scan_one_conversion_and_cancel_refresh(tmp_path, monkeypatch, suffix, archive_bytes):
+@pytest.mark.parametrize("force", [False, True], ids=["modified", "forced"])
+def test_scan_one_conversion_and_cancel_refresh(tmp_path, monkeypatch, suffix, archive_bytes, force):
+    import os
     from threading import Event
     from copy import deepcopy
     from adofai_publisher.level_library import LevelLibraryDB, ScanCancelled
@@ -147,6 +185,13 @@ def test_scan_one_conversion_and_cancel_refresh(tmp_path, monkeypatch, suffix, a
     assert [item[0] for item in seen] == [event]
     assert seen[0][1].closed
     assert db.all()[0]["variant"] == "level.adofai"
+    # 未变更时应跳过转换。取消钩子需要命中实际转换分支。
+    cached = db.scan(tmp_path, cancel_event=event)
+    assert cached.cached_count == 1 and len(seen) == 1
+    if not force:
+        info = path.stat()
+        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns + 2_000_000_000))
+        assert path.stat().st_mtime_ns != info.st_mtime_ns
     before = deepcopy(db.all())
 
     def interrupt(source, output, cancel):
@@ -155,7 +200,7 @@ def test_scan_one_conversion_and_cancel_refresh(tmp_path, monkeypatch, suffix, a
 
     monkeypatch.setattr(chart_formats, "_convert", interrupt)
     with pytest.raises(ScanCancelled):
-        db.scan(tmp_path, cancel_event=event)
+        db.scan(tmp_path, cancel_event=event, force_rescan=force)
     assert [item[0] for item in seen] == [event, event]
     assert seen[-1][1].closed
     assert db.all() == before and path.read_bytes() == archive_bytes
@@ -251,6 +296,8 @@ def test_read_package_without_extracting(tmp_path, suffix, payload):
     (_RAR4_ARCHIVE[:45], "7z / RAR"),
     (_build_rar4_stored([("../outside.adofai", _CHART_BYTES)]), "不安全"),
     (_build_rar5_stored([("con.adofai", _CHART_BYTES)]), "不安全"),
+    (_build_rar5_stored([("../outside", None), *_DIRECTORY_ENTRIES]), "不安全"),
+    (_build_rar4_stored([("Pack/Empty", b"x"), *_DIRECTORY_ENTRIES]), "重名|冲突"),
     (_build_rar4_stored([("level.adofai", b"{}"), ("LEVEL.adofai", b"{}")]), "压缩包包含重名成员"),
 ])
 def test_reject_invalid_package(tmp_path, payload, reason):

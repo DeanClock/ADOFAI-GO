@@ -63,6 +63,37 @@ class LookupError(RuntimeError):
     pass
 
 
+class LookupNetworkError(LookupError):
+    pass
+
+
+class LookupServerError(LookupError):
+    pass
+
+
+class LookupResponseError(LookupError):
+    pass
+
+
+def _search_hit(item: Any) -> LevelInfo:
+    """在后台校验候选，防止坏编号被当成空结果或进入绑定列表。"""
+    if not isinstance(item, dict):
+        raise ValueError("无效候选")
+    raw = item["level"] if isinstance(item.get("level"), dict) else item
+    identity = raw.get("id")
+    if isinstance(identity, str) and identity.isascii() and identity.isdecimal():
+        identity = int(identity)
+    if isinstance(identity, bool) or not isinstance(identity, int) or identity <= 0:
+        raise ValueError("无效 TUF 编号")
+    difficulty = raw.get("difficulty")
+    label = difficulty.get("name") if isinstance(difficulty, dict) else None
+    if any(s is not None and not isinstance(s, str) for s in (raw.get("song"), label)):
+        raise ValueError("无效候选字段")
+    level = LevelInfo.from_tuf(item)
+    level.tuf_id = identity
+    return level
+
+
 class LookupCancelled(LookupError):
     pass
 
@@ -153,7 +184,7 @@ class LevelLookup:
         except TransportConfigurationError as exc:
             raise LookupConfigurationError(str(exc)) from None
         except TransportError as exc:
-            raise LookupError(str(exc)) from None
+            raise LookupNetworkError(str(exc)) from None
 
     def close(self) -> None:
         if self._cancelable_transport is not None:
@@ -187,15 +218,17 @@ class LevelLookup:
                 cancel_event=cancel_event,
             )
         except requests.RequestException as exc:
-            raise LookupError(f"网络请求失败：{exc}") from exc
+            raise LookupNetworkError(f"网络请求失败：{exc}") from exc
         if response.status_code != 200:
-            raise LookupError(f"TUF 返回 {response.status_code}")
+            raise LookupServerError(f"TUF 返回 {response.status_code}")
         try:
             payload = response.json()
-        except ValueError as exc:
-            raise LookupError("TUF 返回了无法解析的数据") from exc
-        results = payload.get("results") or []
-        return [LevelInfo.from_tuf(item) for item in results if isinstance(item, dict)]
+            results = payload.get("results") if isinstance(payload, dict) else None
+            if not isinstance(results, list):
+                raise ValueError("缺少候选列表")
+            return [_search_hit(item) for item in results]
+        except (ValueError, TypeError, AttributeError, OverflowError) as exc:
+            raise LookupResponseError("TUF 返回了无法解析的数据") from exc
 
     def search_with_fallback(
         self, query: str, limit: int = DEFAULT_SEARCH_LIMIT

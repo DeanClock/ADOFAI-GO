@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from PySide6.QtCore import QObject, Signal
 
-from .batch_match import LocalNumbers, numeric_queries
+from .batch_match import LocalNumbers, check_numeric, format_bpm, numeric_queries, speed_queries
 from .browser import (
     BILI_HOME_URL,
     BILI_UPLOAD_URL,
@@ -80,6 +80,9 @@ from .levellookup import (
     LevelLookup,
     LookupCancelled,
     LookupConfigurationError,
+    LookupNetworkError,
+    LookupResponseError,
+    LookupServerError,
     search_candidates,
 )
 from .models import JUDGEMENT_KEYS, JUDGEMENT_LABELS, LevelInfo
@@ -320,6 +323,8 @@ class BatchLevelLookupWorker(QObject):
     def __init__(self, targets: list[dict[str, Any]]) -> None:
         super().__init__()
         self.targets = [dict(target) for target in targets]
+        # 每行发布后不再修改，UI 按当前任务和行键读取，不混入 TUF 原始数据。
+        self.row_meta: dict[str, dict[str, Any]] = {}
         self._cancelled = threading.Event()
         self.outcome: dict[str, Any] | None = None
 
@@ -340,20 +345,50 @@ class BatchLevelLookupWorker(QObject):
         except (TypeError, ValueError):
             return None
 
-    def _search(self, lookup: Any, query: str, limit: int) -> list[Any]:
-        try:
+    def _lookup_row(self, lookup: Any, target: dict[str, Any]) -> tuple[list[LevelInfo], dict[str, Any]]:
+        local = self._local_from_target(target)
+        hits: dict[str, LevelInfo] = {}
+        sources: dict[str, str] = {}
+        errors: list[str] = []
+
+        def search(query: str, source: str, limit: int = self.NUMERIC_LIMIT) -> None:
             self._check_cancelled()
-            results = lookup.search(query, limit=limit, cancel_event=self._cancelled) or []
+            try:
+                rows = lookup.search(query, limit=limit, cancel_event=self._cancelled)
+            except (LookupCancelled, LookupConfigurationError):
+                raise
+            except LookupNetworkError:
+                errors.append("网络异常")
+            except LookupServerError:
+                errors.append("服务器异常")
+            except LookupResponseError:
+                errors.append("响应解析异常")
+            except Exception:
+                errors.append("查询异常")
+            else:
+                for level in rows or ():
+                    if level.tuf_id:
+                        key = str(level.tuf_id)
+                        hits.setdefault(key, level)
+                        sources.setdefault(key, source)
             self._check_cancelled()
-            return results
-        except (LookupCancelled, LookupConfigurationError):
-            raise
-        except Exception as exc:
-            # 单条查询失败当空结果继续，不打断整批。
-            _logger.debug(
-                "批量绑定查询失败（%s，limit=%s）：%s", query, limit, exc
-            )
-            return []
+
+        if local is not None:
+            queries = numeric_queries(local)
+            if queries:
+                bpm = format_bpm(local.bpm)
+                search(queries[0], f"起始 BPM {bpm} + 物量")
+                if not any(check_numeric(item, local).equal for item in hits.values()):
+                    for speed in speed_queries(local, target.get("speed_bpms")):
+                        search(f"bpm={speed}, tilecount={local.tilecount}", f"变速 BPM {speed} + 物量")
+                if not hits:
+                    search(queries[1], f"起始 BPM {bpm}")
+        if not hits:
+            for candidate in _lookup_queries(str(target.get("name") or "")):
+                search(candidate, "曲名搜索", self.NAME_LIMIT)
+                if hits:
+                    break
+        return list(hits.values()), {"sources": sources, "error": "、".join(dict.fromkeys(errors))}
 
     def _check_cancelled(self) -> None:
         if self._cancelled.is_set():
@@ -369,39 +404,9 @@ class BatchLevelLookupWorker(QObject):
             for target in self.targets:
                 self._check_cancelled()
                 key = str(target.get("key") or "")
-                name = str(target.get("name") or "")
-                local = self._local_from_target(target)
-                results: list[Any] = []
-                strategy = "name"
-                if local is not None:
-                    for query in numeric_queries(local):
-                        self._check_cancelled()
-                        results = self._search(lookup, query, self.NUMERIC_LIMIT)
-                        _logger.debug(
-                            "批量绑定 %s：数值查询 %r → %d 条",
-                            key,
-                            query,
-                            len(results),
-                        )
-                        if results:
-                            strategy = "numeric"
-                            break
-                if not results and not self._cancelled.is_set():
-                    for candidate in _lookup_queries(name):
-                        self._check_cancelled()
-                        results = self._search(lookup, candidate, self.NAME_LIMIT)
-                        _logger.debug(
-                            "批量绑定 %s：名称查询 %r → %d 条",
-                            key,
-                            candidate,
-                            len(results),
-                        )
-                        if results:
-                            break
-                _logger.debug(
-                    "批量绑定 %s：策略=%s，候选=%d 条", key, strategy, len(results)
-                )
+                results, meta = self._lookup_row(lookup, target)
                 self._check_cancelled()
+                self.row_meta[key] = meta
                 self.progress.emit(key, [item.to_dict() for item in results])
                 count += 1
             self._check_cancelled()
@@ -1065,6 +1070,7 @@ class TufChartAnalyzeWorker(QObject):
             self.finished.emit(
                 {
                     "analysis": analysis.to_dict(),
+                    "segments": analysis.segments,
                     "level": level.to_dict() if level is not None else None,
                 }
             )
@@ -1081,11 +1087,15 @@ class LevelScanWorker(QObject):
         self, library_path: str, directory: str, *,
         cancel_event: threading.Event | None = None,
         extract_archives: bool = False,
+        retry_paths: list[str] | None = None,
+        force_rescan: bool = False,
     ) -> None:
         super().__init__()
         self.library_path = library_path
         self.directory = directory
         self.extract_archives = extract_archives
+        self.force_rescan = force_rescan
+        self.retry_paths = list(retry_paths) if retry_paths is not None else None
         self._cancel_event = cancel_event or threading.Event()
         self._terminal_lock = threading.Lock()
         self._committing = False
@@ -1122,9 +1132,15 @@ class LevelScanWorker(QObject):
                 prepared_archives[str(archive)] = extraction
                 return extraction
 
+            scan_options: dict[str, Any] = {}
+            if self.force_rescan:
+                scan_options["force_rescan"] = True
+            if self.extract_archives:
+                scan_options["archive_prepare"] = prepare_archive
+            if self.retry_paths is not None:
+                scan_options["retry_paths"] = self.retry_paths
             result = db.scan(
-                self.directory, cancel_event=self._cancel_event,
-                **({"archive_prepare": prepare_archive} if self.extract_archives else {}),
+                self.directory, cancel_event=self._cancel_event, **scan_options,
             )
             if self.extract_archives:
                 for key, entry in list(result.items()):
@@ -1144,6 +1160,12 @@ class LevelScanWorker(QObject):
                         message = f"自动解压失败：{archive}：{exc}"
                         result.extract_errors.append(message)
                         result.scan_errors.append(message)
+                        add_issue = getattr(result, "add_issue", None)
+                        if callable(add_issue):
+                            add_issue(
+                                archive, "压缩包迁移失败",
+                                f"自动解压迁移失败：{exc}", retryable=True,
+                            )
                         if extraction is not None:
                             _discard_extraction(extraction)
                             extractions.remove(extraction)
@@ -1165,12 +1187,19 @@ class LevelScanWorker(QObject):
                 "count": len(result),
                 "created": getattr(result, "created_count", len(result)),
                 "updated": getattr(result, "updated_count", 0),
+                "cached": getattr(result, "cached_count", 0),
+                "force_rescan": self.force_rescan,
                 "failed": getattr(result, "failed_count", 0),
                 "skipped": getattr(result, "skipped_count", 0),
                 "scan_errors": list(getattr(result, "scan_errors", ())),
                 "extracted": getattr(result, "extracted_count", 0),
                 "extract_errors": list(getattr(result, "extract_errors", ())),
                 "directory": self.directory,
+                "extract_archives": bool(self.extract_archives),
+                "issues": [
+                    dict(issue) for issue in getattr(result, "issues", ())
+                    if isinstance(issue, dict)
+                ],
             }
             # 最终提交开始后不再接收取消；锁不跨文件 I/O，避免阻塞界面。
             with self._terminal_lock:

@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from functools import lru_cache
 from typing import Any, Callable
 
 from .design_tokens import (
@@ -84,12 +85,15 @@ LIGHT = _legacy_palette(LIGHT_TOKENS)
 
 
 def palette(theme: str) -> dict[str, str]:
+    if _ACCENT_COLOR:
+        return _legacy_palette(tokens(theme))
     return LIGHT if theme == "light" else DARK
 
 
 _ACTIVE_THEME = "dark"
 _THEME_PREFERENCE = "dark"
 _TEXT_SCALE = 100
+_ACCENT_COLOR = ""
 
 
 def set_active_theme(theme: str) -> None:
@@ -107,7 +111,26 @@ def active_palette() -> dict[str, str]:
 
 def tokens(theme: str | None = None) -> ThemeTokens:
     """取主题 token；``theme=None`` 时使用当前激活主题。"""
-    return tokens_for(_ACTIVE_THEME if theme is None else theme)
+    base = tokens_for(_ACTIVE_THEME if theme is None else theme)
+    if not _ACCENT_COLOR:
+        return base
+    return _accent_tokens(base, _ACCENT_COLOR)
+
+
+@lru_cache(maxsize=16)
+def _accent_tokens(base, color):
+    from PySide6.QtGui import QColor
+    ink = QColor(color)
+    def linear(channel):
+        return channel / 12.92 if channel <= 0.04045 else ((channel + 0.055) / 1.055) ** 2.4
+    luminance = sum(k * linear(v) for k, v in zip((0.2126, 0.7152, 0.0722), ink.getRgbF()[:3]))
+    # 在交互状态下始终向远离文字的方向调整亮度。
+    dark_text = luminance >= 0.179
+    target = 255 if dark_text else 0
+    def shade(weight):
+        return QColor(*(round(v + (target-v)*weight) for v in ink.getRgb()[:3])).name()
+    return replace(base, clay=ink.name(), clay_hover=shade(0.12), clay_pressed=shade(0.23),
+                   on_accent="#000000" if dark_text else "#ffffff")
 
 
 def metrics() -> Metrics:
@@ -176,7 +199,7 @@ def _foundation(t: ThemeTokens, m: Metrics) -> str:
                 "QToolTip",
                 f"background: {t.surface}",
                 f"color: {t.ink}",
-                f"border: 1px solid {t.line}",
+                f"border: 1px solid {t.selection}",
                 f"border-radius: {m.radius_control}px",
                 f"padding: {m.space_4 + 2}px {m.space_8 + 1}px",
             ),
@@ -193,20 +216,22 @@ def _foundation(t: ThemeTokens, m: Metrics) -> str:
             _rule(
                 "QMenu",
                 f"background: {t.surface}",
+                f"color: {t.ink}",
                 f"border: 1px solid {t.line}",
                 f"border-radius: {m.radius_control}px",
                 f"padding: {m.space_4 + 2}px",
             ),
             _rule(
                 "QMenu::item",
-                "padding: 6px 24px 6px 10px",
+                f"padding: {m.space_4 + 2}px {m.space_12 * 2}px {m.space_4 + 2}px {m.space_8 + 2}px",
                 f"border-radius: {m.radius_control}px",
             ),
             _rule(
-                "QMenu::item:selected",
+                "QMenu::item:selected:enabled",
                 f"background: {t.selection_soft}",
                 f"color: {t.selection}",
             ),
+            _rule("QMenu::item:disabled", f"color: {t.ink_faint}", "background: transparent"),
             _rule(
                 "QMenu::separator",
                 "height: 1px",
@@ -1145,7 +1170,7 @@ _SECTION_BUILDERS: tuple[tuple[str, Callable[[ThemeTokens, Metrics], str]], ...]
 
 def qss_sections(theme: str) -> list[tuple[str, str]]:
     """返回 ``[(段名, QSS 片段)]``，顺序固定，便于测试与调试。"""
-    t = tokens_for(theme)
+    t = tokens(theme)
     return [(name, builder(t, metrics())) for name, builder in _SECTION_BUILDERS]
 
 
@@ -1163,7 +1188,7 @@ def build_qpalette(theme: str) -> Any:
     """构造与 QSS 一致的 QPalette，供原生控件与系统对话框使用。"""
     from PySide6.QtGui import QColor, QPalette
 
-    t = tokens_for(theme)
+    t = tokens(theme)
     p = QPalette()
     p.setColor(QPalette.ColorRole.Window, QColor(t.paper_top))
     p.setColor(QPalette.ColorRole.WindowText, QColor(t.ink))
@@ -1284,6 +1309,9 @@ def apply_appearance(values: Any, app: Any = None) -> str:
     from ..config import normalize_appearance_values
     from .interactions import set_reduce_motion
     appearance = normalize_appearance_values(values)
+    global _ACCENT_COLOR
+    accent_changed = appearance["accent_color"] != _ACCENT_COLOR
+    _ACCENT_COLOR = appearance["accent_color"]
     previous_scale = text_scale()
     set_text_scale(appearance["text_scale"])
     set_reduce_motion(appearance["reduce_motion"])
@@ -1296,7 +1324,8 @@ def apply_appearance(values: Any, app: Any = None) -> str:
         app.setFont(font)
         motion_changed = getattr(app, "_adofai_reduce_motion", False) != appearance["reduce_motion"]
         app._adofai_reduce_motion = appearance["reduce_motion"]
-    return apply_theme(appearance["theme"], app, force=previous_scale != text_scale() or motion_changed)
+    return apply_theme(appearance["theme"], app,
+                       force=previous_scale != text_scale() or motion_changed or accent_changed)
 
 
 _THEME_BUS: Any = None

@@ -30,6 +30,21 @@ def window(tmp_path, monkeypatch):
     app.processEvents()
 
 
+def test_force_rescan_menu_and_normal_import(window, tmp_path, monkeypatch):
+    captured = []
+    monkeypatch.setattr(ui.QFileDialog, "getExistingDirectory", lambda *a: str(tmp_path))
+    monkeypatch.setattr(window, "_adopt_import_root", lambda *a: None)
+    monkeypatch.setattr(window, "_start_worker", lambda worker, **kw: captured.append(worker))
+    menu = window.library.local_tools_menu
+    action, = [action for action in menu.actions() if action.text() == "强制重新扫描…"]
+    action.trigger()
+    window.library.local_import_button.click()
+    assert [worker.force_rescan for worker in captured] == [True, False]
+    monkeypatch.setattr(ui.QFileDialog, "getExistingDirectory", lambda *a: "")
+    action.trigger()
+    assert len(captured) == 2
+
+
 def test_import_routes_cancel_without_publishing_success(window, tmp_path, monkeypatch):
     directory = tmp_path / "synthetic-charts"
     directory.mkdir()

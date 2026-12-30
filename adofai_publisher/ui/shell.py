@@ -42,6 +42,7 @@ from ..config import log_dir
 from ..resources import icon_path
 from .icons import line_icon
 from .interactions import animations_enabled
+from .motion import PAGE_MS
 from .theme import active_theme, metrics, palette, role_font, theme_bus, tokens
 
 
@@ -424,7 +425,7 @@ class SideBar(QWidget):
 class AnimatedStack(QStackedWidget):
     """切页交叉淡出：先同步切页，再用旧页快照覆盖淡出。"""
 
-    DURATION_MS = 160
+    DURATION_MS = PAGE_MS
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -491,12 +492,16 @@ class AnimatedStack(QStackedWidget):
         overlay = self._overlay
         self._overlay = None
         if overlay is not None:
+            overlay.hide()
             overlay.deleteLater()
 
     def resizeEvent(self, event) -> None:  # type: ignore[override]
         super().resizeEvent(event)
-        if self._overlay is not None:
-            self._overlay.setGeometry(self.rect())
+        self._finish_overlay()
+
+    def hideEvent(self, event) -> None:
+        self._finish_overlay()
+        super().hideEvent(event)
 
 
 class StatusSpinner(QWidget):

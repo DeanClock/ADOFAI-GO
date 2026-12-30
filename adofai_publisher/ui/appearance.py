@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import struct
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QRectF, QSaveFile, QSize, Qt
+from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QRectF, QSaveFile, QSize, Qt, QTimer, QPointF
 from PySide6.QtGui import QColor, QImage, QImageReader, QLinearGradient, QPainter
 from PySide6.QtWidgets import QWidget
 
@@ -125,6 +126,11 @@ class BackgroundWidget(QWidget):
         super().__init__(parent)
         self.scope = scope
         self._image = QImage()
+        self._soft = QImage()
+        self._phase = 0.0
+        self._timer = QTimer(self)
+        self._timer.setInterval(50)
+        self._timer.timeout.connect(self._advance)
         self._path = ""
         self._fit = "cover"
         self._strength = 20
@@ -138,6 +144,7 @@ class BackgroundWidget(QWidget):
     def set_appearance(self, values: Any) -> None:
         appearance = normalize_appearance(values)
         path = appearance["background_path"]
+        rebuild = path != self._path or appearance["background_blur"] != self._appearance["background_blur"]
         if path != self._path:
             try:
                 self._image = load_background(path) if path else QImage()
@@ -147,13 +154,82 @@ class BackgroundWidget(QWidget):
         self._fit = appearance["background_fit"]
         self._strength = appearance["background_strength"]
         self._appearance = appearance
+        if rebuild:
+            self._soft = QImage()
+            blur = appearance["background_blur"]
+            if blur and not self._image.isNull():
+                side = max(12, round(960 / (1 + blur * 0.55)))
+                self._soft = self._image.scaled(side, side, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        self._sync_timer()
         self.update()
+
+    def _sync_timer(self):
+        from .interactions import animations_enabled
+        if (self.isVisible() and not self.window().isMinimized()
+                and self._appearance["background_motion"] != "off"
+                and not self._appearance["reduce_motion"] and animations_enabled()):
+            self._timer.start()
+        else:
+            self._timer.stop()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_timer()
+
+    def hideEvent(self, event):
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def _advance(self):
+        if self.window().isMinimized():
+            self._timer.stop()
+            return
+        self._phase = (self._phase + 0.05) % 120
+        self.update()
+
+    def _draw_sky(self, painter, theme):
+        mode = self._appearance["background_motion"]
+        if mode == "off":
+            return
+        painter.setOpacity(1)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        color = QColor(theme.ink_muted)
+        w, h, phase = self.width(), self.height(), self._phase
+        for i in range(52):
+            color.setAlpha(round(80 + 45 * math.sin(i + phase * math.pi / 3)))
+            painter.setBrush(color)
+            point = QPointF(w * ((i * .618 + .08) % 1), h * ((i * .414 + .13) % 1))
+            radius = 1.5 if i % 7 == 0 else .85
+            painter.drawEllipse(point, radius, radius)
+        if mode == "meteor":
+            for i in range(3):
+                u = (phase / 8 + i / 3) % 1
+                head = QPointF(w * (1.15 - 1.5*u), h * (.03 + i*.22 + .5*u))
+                for j in range(25):
+                    color.setAlpha(150 - j*6)
+                    painter.setBrush(color)
+                    painter.drawEllipse(head + QPointF(2*j, -j), 1.4, 1.4)
+        elif mode == "orbit":
+            painter.translate(w*.72, h*.54)
+            painter.rotate(-23)
+            for i, shade in enumerate((theme.clay, theme.data)):
+                a, b = w*(.29 + i*.08), h*(.23 + i*.07)
+                angle = phase * math.tau / (20 + 10*i) + i*math.pi
+                color.setAlpha(55)
+                painter.setPen(color)
+                painter.setBrush(Qt.NoBrush)
+                painter.drawEllipse(QPointF(), a, b)
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor(shade))
+                painter.drawEllipse(QPointF(a*math.cos(angle), b*math.sin(angle)), 5, 5)
 
     def set_preview(self, path: str | Path, fit: str = "cover", strength: int = 20) -> None:
         """预览只在内存中替换图片；取消时调用 set_appearance 恢复保存值。"""
         image = load_background(path) if path else QImage()
         values = normalize_appearance({"background_fit": fit, "background_strength": strength})
         self._image = image
+        self._soft = QImage()
         # 标记为预览，保证取消即使恢复同一路径也会重新载入。
         self._path = "<preview>"
         self._fit = values["background_fit"]
@@ -175,5 +251,10 @@ class BackgroundWidget(QWidget):
             target = QRectF((self.width() - width) / 2, (self.height() - height) / 2, width, height)
             painter.setOpacity(self._strength / 100)
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-            painter.drawImage(target, self._image)
+            painter.drawImage(target, self._soft if not self._soft.isNull() else self._image)
+        self._draw_sky(painter, t)
+        if self._appearance["background_mask"]:
+            painter.resetTransform()
+            painter.setOpacity(self._appearance["background_mask"] / 100)
+            painter.fillRect(self.rect(), QColor(t.paper_top))
         painter.end()

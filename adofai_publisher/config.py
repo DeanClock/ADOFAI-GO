@@ -111,6 +111,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "background_path": "",
     "background_fit": "cover",
     "background_strength": 20,
+    "background_blur": 0,
+    "background_mask": 0,
+    "background_motion": "off",
+    "accent_color": "",
     "browser_channel": "chrome",
     "browser_profile_dir": "",
     "restore_last_draft": True,
@@ -140,6 +144,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "obs_exe_path": "",
     "update_repo": "DeanClock/ADOFAI-GO",
     "auto_check_updates": True,
+    "read_announcement": "",
     # 仅保留已完成的更新包元数据；退出不等于同意安装。
     "pending_update": {},
     "publish_mode": "dual",
@@ -154,6 +159,7 @@ PUBLISH_MODES = ("dual", "bili_only")
 APPEARANCE_KEYS = (
     "theme", "text_scale", "reduce_motion", "background_path",
     "background_fit", "background_strength",
+    "background_blur", "background_mask", "background_motion", "accent_color",
 )
 
 _MODULE_PREFERENCE_KEYS = (
@@ -313,6 +319,10 @@ def _validate_update_repo(value: Any) -> str:
 
 
 def _validate_setting_field(field: str, value: Any) -> Any:
+    if field == "read_announcement":
+        if value != "" and (not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value)):
+            raise ValueError("公告已读标记无效。")
+        return value
     if field in _BOOLEAN_SETTING_KEYS:
         if type(value) is not bool:
             raise ValueError(f"设置字段 {field} 应为布尔值。")
@@ -331,9 +341,17 @@ def _validate_setting_field(field: str, value: Any) -> Any:
         if value not in ("cover", "contain"):
             raise ValueError("设置字段 background_fit 无效。")
         return value
-    if field == "background_strength":
+    if field == "accent_color":
+        if value != "" and (not isinstance(value, str) or not re.fullmatch(r"#[0-9A-Fa-f]{6}", value)):
+            raise ValueError("强调色应为 #RRGGBB 格式。")
+        return value
+    if field == "background_motion":
+        if value not in ("off", "stars", "meteor", "orbit"):
+            raise ValueError("动态背景选项无效。")
+        return value
+    if field in ("background_strength", "background_mask", "background_blur"):
         if type(value) is not int or not 0 <= value <= 100:
-            raise ValueError("设置字段 background_strength 应在 0 到 100 之间。")
+            raise ValueError(f"设置字段 {field} 应在 0 到 100 之间。")
         return value
     if field == "browser_channel":
         if not isinstance(value, str) or value not in _BROWSER_CHANNELS:
@@ -460,7 +478,17 @@ def normalize_appearance_values(values: Any) -> dict[str, Any]:
     except (TypeError, ValueError, OverflowError):
         strength = 20
     path = getter("background_path", "")
+    accent = getter("accent_color", "")
+    motion = getter("background_motion", "off")
+    def percent(key):
+        value = getter(key, 0)
+        return max(0, min(100, value)) if type(value) is int else 0
+
     return {
+        "accent_color": accent if isinstance(accent, str) and re.fullmatch(r"#[0-9A-Fa-f]{6}", accent) else "",
+        "background_motion": motion if motion in ("stars", "meteor", "orbit") else "off",
+        "background_blur": percent("background_blur"),
+        "background_mask": percent("background_mask"),
         "theme": theme if theme in ("system", "light", "dark") else "dark",
         "text_scale": scale if scale in (100, 125, 150, 200) else 100,
         "reduce_motion": getter("reduce_motion", False) is True,

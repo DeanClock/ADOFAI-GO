@@ -169,7 +169,12 @@ def _convert(source, output, cancel_event):
                 )
                 if found is None:
                     return
-                _directory, _parts, name, length, total = found
+                directory, _parts, name, length, total = found
+                if directory:
+                    # 目录头已校验且大小为零。RAR5 对目录读数据可能报错，
+                    # 保留目录条目，让下一次 read_next_header 推进到下一项。
+                    archive.writestr(name, b"")
+                    continue
                 with archive.open(name, "w") as writer:
                     remaining = length
                     while True:

@@ -27,7 +27,8 @@ from .appearance import BackgroundWidget
 from ..continuation import ContinuationItem
 from ..download_tasks import ACTIVE_STATUSES, STATUS_CANCELLING, STATUS_PENDING
 from ..modules import ACTIONS, DEFAULT_ACTIONS, HOME_SECTIONS, MAX_ACTIONS, MODULES
-from .theme import metrics, text_scale, theme_bus
+from .theme import metrics, text_scale, theme_bus, tokens
+from .orbit_art import install_feedback
 from .widgets import Card
 from .wrapped_label import WrappedLabel
 from .home_guide import HomeGuide
@@ -42,7 +43,7 @@ class _HomeHeroBackground(BackgroundWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
 
     def paintEvent(self, event: Any) -> None:
-        if self._image.isNull() or not self._strength:
+        if (self._image.isNull() or not self._strength) and self._appearance["background_motion"] == "off":
             return
         super().paintEvent(event)
 
@@ -79,6 +80,7 @@ class HomePage(QWidget):
     guidePageRequested = Signal(str)
     obsLaunchRequested = Signal()
     obsSettingsRequested = Signal()
+    personalRequested = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -135,6 +137,9 @@ class HomePage(QWidget):
         self.guide_toggle.setCheckable(True)
         self.guide_toggle.toggled.connect(self._toggle_guide)
         header.addWidget(self.guide_toggle)
+        self.controls_button = QPushButton("控制中心")
+        self.controls_button.setObjectName("GhostButton")
+        header.addWidget(self.controls_button)
         self.modules_button = QPushButton("功能与个性化")
         self.modules_button.setObjectName("GhostButton")
         self.modules_button.clicked.connect(lambda: self.actionRequested.emit("modules"))
@@ -186,6 +191,24 @@ class HomePage(QWidget):
         self.submission_summary.setObjectName("Muted")
         library_details.addWidget(self.library_heading)
         library_details.addWidget(self.library_summary)
+        self.starred_button = QPushButton("我的星标")
+        self.starred_button.setToolTip("查看我的星标谱面")
+        self.recent_opened_button = QPushButton("最近打开")
+        self.recent_opened_button.setToolTip("查看最近打开过的谱面")
+        personal_actions = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self._personal_actions = personal_actions
+        personal_actions.setSpacing(8)
+        for key, button in (
+            ("starred", self.starred_button), ("recent", self.recent_opened_button),
+        ):
+            button.setObjectName("GhostButton")
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.clicked.connect(
+                lambda checked=False, value=key: self.personalRequested.emit(value)
+            )
+            personal_actions.addWidget(button)
+        personal_actions.addStretch(1)
+        library_details.addLayout(personal_actions)
         library_details.addWidget(self.submission_summary)
         library.addLayout(library_details, 1)
         hero.addLayout(library)
@@ -402,7 +425,16 @@ class HomePage(QWidget):
             row.setSpacing(12)
         layout.addStretch(1)
         theme_bus().changed.connect(self._reflow_layouts)
+        theme_bus().changed.connect(self._refresh_feedback)
+        self._refresh_feedback()
         self.set_modules(MODULES.keys(), DEFAULT_ACTIONS)
+
+    def _refresh_feedback(self, *_args) -> None:
+        color = tokens().selection
+        for button in self.findChildren(QPushButton, "ToolTile"):
+            install_feedback(button, color)
+        for button in (self.starred_button, self.recent_opened_button):
+            install_feedback(button, color)
 
     def set_modules(self, enabled: Set[str], actions: Iterable[str], *,
                     home_order=tuple(HOME_SECTIONS), hidden_sections=()) -> None:
@@ -426,6 +458,9 @@ class HomePage(QWidget):
             previous = button
         for widget in (self.library_heading, self.library_summary):
             widget.setVisible(local)
+        for button in (self.starred_button, self.recent_opened_button):
+            button.setVisible(local)
+            button.setEnabled(local)
         self.submission_summary.setVisible(queue)
         self.resume_draft_button.setVisible(create)
         self.new_draft_button.setVisible(create)
@@ -539,6 +574,10 @@ class HomePage(QWidget):
         for row in self._group_rows:
             row.setDirection(QBoxLayout.Direction.TopToBottom if narrow
                              else QBoxLayout.Direction.LeftToRight)
+        self._personal_actions.setDirection(
+            QBoxLayout.Direction.TopToBottom if narrow
+            else QBoxLayout.Direction.LeftToRight
+        )
         self._pack_grid(self._continuation_actions, self._continuation_buttons, 1 if narrow else 2)
         self._hero_grid.removeWidget(self.observatory)
         if compact:

@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-import random
 import re
 import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from copy import deepcopy
 from pathlib import Path
@@ -10,8 +10,12 @@ from typing import Any, Callable, Iterable
 
 from PySide6.QtCore import (
     QAbstractListModel,
+    QEasingCurve,
     QEvent,
+    QItemSelection,
+    QItemSelectionModel,
     QModelIndex,
+    QPoint,
     QObject,
     QRect,
     QRectF,
@@ -21,6 +25,7 @@ from PySide6.QtCore import (
     Qt,
     QTimer,
     QUrl,
+    QVariantAnimation,
     Signal,
 )
 from PySide6.QtGui import (
@@ -86,6 +91,8 @@ from ..download_tasks import (
 from ..archive_extract import ArchiveExtractionCancelled
 from ..ard_parser import list_chart_variants
 from ..chart_formats import package_suffix
+from ..config import base_dir
+from ..daily_pick import DailyPick
 from ..models import LevelInfo
 from ..difficulty_icons import difficulty_pixmap
 from ..level_library import (
@@ -111,7 +118,11 @@ from ..tuf_browse import (
 from .theme import active_palette, active_theme, metrics, palette, role_font, text_scale, theme_bus, tokens
 from .design_tokens import METRICS
 from .dialog_layout import DialogActionLayout, DialogLayoutController
+from .chart_motion import CardMotion
+from .interactions import animations_enabled
+from .motion import ART_MS
 from .wrapped_label import WrappedLabel
+from .personal_library import PersonalMenu
 
 
 def _choice_combo() -> QComboBox:
@@ -219,6 +230,16 @@ def _qss_color(color: str, alpha: int = 255, fallback: str = "#7DD3FC") -> str:
         value = QColor(fallback)
     value.setAlpha(max(0, min(255, int(alpha))))
     return value.name(QColor.NameFormat.HexArgb)
+
+
+def _mix_color(first: QColor, second: QColor, amount: float) -> QColor:
+    ratio = min(1.0, max(0.0, float(amount)))
+    return QColor(
+        round(first.red() + (second.red() - first.red()) * ratio),
+        round(first.green() + (second.green() - first.green()) * ratio),
+        round(first.blue() + (second.blue() - first.blue()) * ratio),
+        round(first.alpha() + (second.alpha() - first.alpha()) * ratio),
+    )
 
 
 def _middle_elide(text: str, limit: int = 44) -> str:
@@ -352,7 +373,20 @@ class ChartCardDelegate(QStyledItemDelegate):
         self.download_visible = True
         self.downloading_ids: set[int] = set()
         self.thumbnail_loader: ThumbnailLoader | None = None
-        self._scaled_thumbnails: dict[tuple[int, int], QPixmap] = {}
+        self._scaled_thumbnails: OrderedDict[tuple[int, int, int], QPixmap] = OrderedDict()
+        self._motion: CardMotion | None = None
+
+    @property
+    def motion(self) -> CardMotion | None:
+        return self._motion
+
+    def attach_view(self, view: QListView) -> CardMotion:
+        if self._motion is not None and self._motion.view is view:
+            return self._motion
+        if self._motion is not None:
+            self._motion.dispose()
+        self._motion = CardMotion(view)
+        return self._motion
 
     def set_theme(self, theme: str) -> None:
         self._theme = theme
@@ -484,13 +518,26 @@ class ChartCardDelegate(QStyledItemDelegate):
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
-        selected = bool(option.state & QStyle.StateFlag.State_Selected)
-        hover = bool(option.state & QStyle.StateFlag.State_MouseOver)
-        bg = QColor(c["card_hover"] if selected or hover else c["card"])
-        border = QColor(tokens(self._theme).selection if selected else c["border"])
+        if self._motion is not None:
+            visual = self._motion.visuals(index)
+            hover = visual.hover
+            pressed = visual.press
+            selected = visual.select
+        else:
+            hover = 1.0 if option.state & QStyle.StateFlag.State_MouseOver else 0.0
+            pressed = 0.0
+            selected = 1.0 if option.state & QStyle.StateFlag.State_Selected else 0.0
+        theme_tokens = tokens(self._theme)
+        bg = _mix_color(QColor(c["card"]), QColor(c["card_hover"]), max(hover, selected))
+        if pressed > 0.0:
+            bg = _mix_color(bg, QColor(theme_tokens.shadow), pressed * 0.18)
+        emphasis = 1.0 - (1.0 - 0.62 * hover) * (1.0 - selected)
+        border = _mix_color(QColor(c["border"]), QColor(theme_tokens.selection), emphasis)
+        inset = 1.5 * pressed
+        surface = QRectF(card).adjusted(inset, inset, -inset, -inset)
         painter.setBrush(bg)
-        painter.setPen(QPen(border, 1))
-        painter.drawRoundedRect(card, 10, 10)
+        painter.setPen(QPen(border, 1.0 + 0.45 * emphasis + 0.25 * pressed))
+        painter.drawRoundedRect(surface, 10, 10)
 
         diff_color = QColor(level.difficulty_color or "")
         if not diff_color.isValid():
@@ -535,6 +582,17 @@ class ChartCardDelegate(QStyledItemDelegate):
             header = " · ".join(header_parts)
         else:
             header = "本地谱面" if item.source == "local" else (level.artist or "")
+        if item.source == "local" and item.entry:
+            labels = []
+            if item.entry.get("starred"):
+                labels.append("★")
+            if item.entry.get("personal_note"):
+                labels.append("有备注")
+            if item.entry.get("favorite_folders"):
+                folders = item.entry["favorite_folders"]
+                labels.append(folders[0] if len(folders) == 1 else f"{folders[0]} 等 {len(folders)} 个收藏夹")
+            if labels:
+                header = " · ".join([*labels, header])
         stats = self.stats_text(item)
         if card.width() < 420:
             stats = ""
@@ -546,11 +604,12 @@ class ChartCardDelegate(QStyledItemDelegate):
                 stats,
             )
         if header:
+            header_rect = QRect(text_left, card.top() + 6, max(40, (stats_rect.left() - 8
+                                if stats else card.right() - 14) - text_left), 20)
             painter.drawText(
-                QRect(text_left, card.top() + 6, max(40, (stats_rect.left() - 8
-                      if stats else card.right() - 14) - text_left), 20),
+                header_rect,
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                header,
+                QFontMetrics(small_font).elidedText(header, Qt.ElideRight, header_rect.width()),
             )
 
         title_font = self._font("card_title", True)
@@ -683,9 +742,10 @@ class ChartCardDelegate(QStyledItemDelegate):
         pixmap = loader.pixmap(key)
         if pixmap is None or pixmap.isNull():
             return None
-        cache_key = (key, size)
+        cache_key = (key, size, pixmap.cacheKey())
         cached = self._scaled_thumbnails.get(cache_key)
         if cached is not None:
+            self._scaled_thumbnails.move_to_end(cache_key)
             return cached
         scaled = pixmap.scaled(
             size,
@@ -693,8 +753,8 @@ class ChartCardDelegate(QStyledItemDelegate):
             Qt.AspectRatioMode.KeepAspectRatioByExpanding,
             Qt.TransformationMode.SmoothTransformation,
         )
-        if len(self._scaled_thumbnails) > 256:
-            self._scaled_thumbnails.clear()
+        if len(self._scaled_thumbnails) >= 256:
+            self._scaled_thumbnails.popitem(last=False)
         self._scaled_thumbnails[cache_key] = scaled
         return scaled
 
@@ -1328,16 +1388,33 @@ class _CoverView(QWidget):
     """详情弹窗 header 左侧的 TUF 曲绘框。
 
     尺寸固定，图片按 cover 语义（等比铺满 + 居中裁剪）绘制，占位与贴图之间
-    只换内容不换尺寸，不会把标题挤动。
+    只换内容不换尺寸，不会把标题挤动；异步到货时在占位框上渐显。
     """
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._pixmap: QPixmap | None = None
         self._placeholder = "加载中…"
+        self._cover_opacity = 1.0
+        self._fade_over_placeholder = False
+        self._art_animation = QVariantAnimation(self)
+        self._art_animation.setDuration(ART_MS)
+        self._art_animation.setStartValue(0.0)
+        self._art_animation.setEndValue(1.0)
+        self._art_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._art_animation.valueChanged.connect(self._set_art_progress)
+        self._art_animation.finished.connect(self._finish_art_fade)
         self.setFixedSize(DETAIL_COVER_SIZE, DETAIL_COVER_SIZE)
         self.setFont(role_font("caption"))
         self.setToolTip("TUF 曲绘加载中…")
+
+    @property
+    def art_animation_active(self) -> bool:
+        return self._art_animation.state() == QVariantAnimation.State.Running
+
+    @property
+    def cover_opacity(self) -> float:
+        return float(self._cover_opacity)
 
     def pixmap(self) -> QPixmap | None:
         return self._pixmap
@@ -1346,13 +1423,54 @@ class _CoverView(QWidget):
         return self._placeholder if self._pixmap is None else ""
 
     def set_placeholder(self, text: str) -> None:
+        self._art_animation.stop()
+        self._cover_opacity = 1.0
+        self._fade_over_placeholder = False
         self._pixmap = None
         self._placeholder = text
         self.update()
 
-    def set_cover(self, pixmap: QPixmap) -> None:
+    def set_cover(self, pixmap: QPixmap, *, animate: bool = False) -> None:
+        if pixmap.isNull():
+            self.set_placeholder("无曲绘")
+            return
+        same = (
+            self._pixmap is not None
+            and not self._pixmap.isNull()
+            and self._pixmap.cacheKey() == pixmap.cacheKey()
+        )
         self._pixmap = pixmap
+        if same:
+            self.update()
+            return
+        if animate and animations_enabled() and self.isVisible():
+            self._art_animation.stop()
+            self._cover_opacity = 0.0
+            self._fade_over_placeholder = True
+            self._art_animation.start()
+        else:
+            self._art_animation.stop()
+            self._cover_opacity = 1.0
+            self._fade_over_placeholder = False
         self.update()
+
+    def _set_art_progress(self, value: Any) -> None:
+        if not animations_enabled():
+            self._finish_art_fade()
+            return
+        self._cover_opacity = min(1.0, max(0.0, float(value)))
+        self.update()
+
+    def _finish_art_fade(self) -> None:
+        self._art_animation.stop()
+        self._cover_opacity = 1.0
+        self._fade_over_placeholder = False
+        self.update()
+
+    def hideEvent(self, event: Any) -> None:  # type: ignore[override]
+        if self.art_animation_active:
+            self._finish_art_fade()
+        super().hideEvent(event)
 
     def _cover_source(self, pixmap: QPixmap) -> QRect:
         """取居中裁剪区域：宽图裁两边，高图裁上下。"""
@@ -1365,6 +1483,8 @@ class _CoverView(QWidget):
         return QRect(0, (source_h - crop_h) // 2, source_w, crop_h)
 
     def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802 - Qt 事件
+        if not animations_enabled() and self.art_animation_active:
+            self._finish_art_fade()
         painter = QPainter(self)
         painter.setRenderHints(
             QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform
@@ -1382,9 +1502,20 @@ class _CoverView(QWidget):
                 self.rect(), Qt.AlignmentFlag.AlignCenter, self._placeholder
             )
             return
+        painter.fillPath(path, QColor(palette_colors["surface"]))
+        if self._cover_opacity < 1.0 and self._fade_over_placeholder:
+            painter.save()
+            painter.setOpacity(1.0 - self._cover_opacity)
+            painter.setPen(QColor(palette_colors["muted"]))
+            painter.drawText(
+                self.rect(), Qt.AlignmentFlag.AlignCenter, self._placeholder
+            )
+            painter.restore()
+        painter.save()
+        painter.setOpacity(self._cover_opacity)
         painter.setClipPath(path)
         painter.drawPixmap(self.rect(), self._pixmap, self._cover_source(self._pixmap))
-        painter.setClipping(False)
+        painter.restore()
         painter.setPen(QPen(QColor(palette_colors["border"]), 1))
         painter.drawPath(path)
 
@@ -1972,7 +2103,7 @@ class ChartDetailDialog(QDialog):
             return None
         return key if key > 0 else None
 
-    def _apply_cover(self) -> None:
+    def _apply_cover(self, *, animate: bool = False) -> None:
         """按当前条目请求并贴曲绘；无编号、加载中或无图都保持固定占位框。"""
         if self._cover_pending:
             return
@@ -1992,7 +2123,7 @@ class ChartDetailDialog(QDialog):
         loader.request(tuf_id)
         pixmap = loader.pixmap(tuf_id)
         if pixmap is not None and not pixmap.isNull():
-            self._cover_view.set_cover(pixmap)
+            self._cover_view.set_cover(pixmap, animate=animate)
             self._cover_view.setToolTip(f"TUF #{tuf_id} 曲绘")
             return
         if loader.is_loaded(tuf_id):
@@ -2007,7 +2138,7 @@ class ChartDetailDialog(QDialog):
         current = self._cover_tuf_id()
         if current is None or int(tuf_id) != current:
             return
-        self._apply_cover()
+        self._apply_cover(animate=True)
 
     def _apply_parse_banner(self) -> None:
         error = self.item.parse_error
@@ -2839,6 +2970,36 @@ def pending_charts(entries: list[dict[str, Any]], submitted_ids: set[int]) -> li
     return items
 
 
+class _LocalChartList(QListView):
+    """右击已选行只切换操作目标，右击未选行则改为单选。"""
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.MouseButton.RightButton:
+            super().mousePressEvent(event)
+            return
+        index = self.indexAt(event.position().toPoint())
+        if index.isValid():
+            selection = self.selectionModel()
+            flag = QItemSelectionModel.SelectionFlag
+            selection.setCurrentIndex(index, flag.NoUpdate if selection.isSelected(index)
+                                      else flag.ClearAndSelect)
+            self.setFocus()
+        event.accept()
+
+    def contextMenuEvent(self, event):
+        if event.reason() == event.Reason.Mouse and not self.indexAt(event.pos()).isValid():
+            return
+        if not self.currentIndex().isValid():
+            return
+        menu = QMenu(self)
+        menu.addActions(self.actions())
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        pos = event.globalPos() if event.reason() == event.Reason.Mouse else (
+            self.viewport().mapToGlobal(self.visualRect(self.currentIndex()).center())
+        )
+        menu.popup(pos)
+
+
 class ChartLibraryPage(QWidget):
     searchRequested = Signal(dict)
     loadMoreRequested = Signal(dict)
@@ -2849,6 +3010,7 @@ class ChartLibraryPage(QWidget):
     profileRequested = Signal(str)
     refreshRequested = Signal()
     importRequested = Signal()
+    rescanRequested = Signal()
     pruneRequested = Signal()
     openDirRequested = Signal()
     redownloadRequested = Signal(dict)
@@ -2858,6 +3020,11 @@ class ChartLibraryPage(QWidget):
     manageCollectionsRequested = Signal()
     diskOrganizeRequested = Signal()
     organizeHistoryRequested = Signal()
+    reportRequested = Signal()
+    personalRequested = Signal(list, str, str)
+    gameOpenRequested = Signal(object)
+    publishRequested = Signal(object)
+    locateRequested = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -2867,6 +3034,7 @@ class ChartLibraryPage(QWidget):
         self._has_download_tasks = False
         self._has_unfinished_tasks = False
         self._request_id = 0
+        self._online_failed = False
         self._loading = False
         self._has_more = False
         self._next_offset = 0
@@ -2875,8 +3043,9 @@ class ChartLibraryPage(QWidget):
         self._tuf_submitted_ids: set[int] = set()
         self._tuf_submitted_counts: dict[int, int] = {}
         self._local_entries: list[dict[str, Any]] = []
+        self._local_search_text: list[str] | None = None
         self._collection_names: list[str] = []
-        self._last_random_key = ""
+        self._daily_pick = DailyPick(base_dir() / "daily_pick.json")
         self._download_song = ""
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
@@ -2903,8 +3072,8 @@ class ChartLibraryPage(QWidget):
         self._responsive_grids: list[tuple[QGridLayout, list[QWidget], int, int]] = []
         m = metrics()
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(m.page_pad_x, 6, m.page_pad_x, 10)
-        outer.setSpacing(m.space_8)
+        outer.setContentsMargins(m.page_pad_x, m.space_4, m.page_pad_x, m.space_4)
+        outer.setSpacing(m.space_4)
 
         switch_row = QHBoxLayout()
         switch_row.setSpacing(m.space_8)
@@ -2919,6 +3088,13 @@ class ChartLibraryPage(QWidget):
         self.local_button.clicked.connect(lambda: self._switch_view(1))
         switch_row.addWidget(self.online_button)
         switch_row.addWidget(self.local_button)
+        self.immersive = None
+        self.local_view_combo = _choice_combo()
+        self.local_view_combo.setAccessibleName("本地视图")
+        self.local_view_combo.addItems(["标准视图", "紧凑视图", "沉浸选曲"])
+        self.local_view_combo.hide()
+        self.local_view_combo.currentIndexChanged.connect(self._local_mode)
+        switch_row.addWidget(self.local_view_combo)
         switch_row.addStretch(1)
         self.download_dir_button = QPushButton("设置下载目录")
         self.download_dir_button.setObjectName("GhostButton")
@@ -2975,6 +3151,8 @@ class ChartLibraryPage(QWidget):
         self.thumbnail_loader = shared_thumbnail_loader()
         self.thumbnail_loader.thumbnailReady.connect(self._on_thumbnail_ready)
         self.online_delegate.set_thumbnail_loader(self.thumbnail_loader)
+        self.online_delegate.attach_view(self.online_list)
+        self.local_delegate.attach_view(self.local_list)
         self._reflow_controls()
 
     def _build_online_view(self) -> QWidget:
@@ -3129,6 +3307,11 @@ class ChartLibraryPage(QWidget):
         self.online_empty.hide()
         layout.addWidget(self.online_list, 1)
         layout.addWidget(self.online_empty, 1)
+        self.online_empty_action = QPushButton("重置筛选")
+        self.online_empty_action.setObjectName("GhostButton")
+        self.online_empty_action.clicked.connect(self._online_empty_clicked)
+        self.online_empty_action.hide()
+        layout.addWidget(self.online_empty_action, 0, Qt.AlignmentFlag.AlignHCenter)
         self.online_list.verticalScrollBar().valueChanged.connect(self._on_scroll)
 
         more_row = QHBoxLayout()
@@ -3155,12 +3338,32 @@ class ChartLibraryPage(QWidget):
         self.local_count.setObjectName("Muted")
         toolbar.addWidget(self.local_count)
         toolbar.addStretch(1)
+        self.personal_folders = []
+        self.personal_filter = _choice_combo()
+        self.personal_filter.setAccessibleName("个人谱面筛选")
+        self.personal_filter.setMinimumContentsLength(8)
+        self.personal_filter.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.personal_filter.addItem("全部谱面", "")
+        self.personal_filter.addItem("我的星标", "starred")
+        self.personal_filter.addItem("最近打开", "recent")
+        self.personal_filter.currentIndexChanged.connect(self._apply_local_filter)
+        toolbar.addWidget(self.personal_filter)
+        self.personal_button = QPushButton("收藏")
+        self.personal_button.setObjectName("GhostButton")
+        self.personal_button.setToolTip("管理星标、收藏夹和个人备注，可用 Ctrl 或 Shift 多选谱面")
+        self.personal_menu = PersonalMenu(self)
+        self.personal_menu.requested.connect(self.personalRequested)
+        self.personal_button.setMenu(self.personal_menu)
+        toolbar.addWidget(self.personal_button)
         self.local_tools_button = QPushButton("谱面库工具")
+        self.local_tools_button.setAccessibleName("谱面库工具")
         self.local_tools_button.setObjectName("GhostButton")
         self.local_tools_menu = QMenu(self.local_tools_button)
         for text, signal in (
             ("刷新", self.refreshRequested),
             ("导入本地目录", self.importRequested),
+            ("强制重新扫描…", self.rescanRequested),
+            ("最近导入报告", self.reportRequested),
             ("批量匹配TUF编号", self.batchBindRequested),
             ("合集管理", self.manageCollectionsRequested),
             ("磁盘整理", self.diskOrganizeRequested),
@@ -3170,6 +3373,7 @@ class ChartLibraryPage(QWidget):
         ):
             if text == "导入本地目录":
                 self.local_import_button = QPushButton(text)
+                self.local_import_button.setAccessibleName(text)
                 self.local_import_button.setObjectName("PrimaryButton")
                 self.local_import_button.clicked.connect(signal.emit)
                 toolbar.addWidget(self.local_import_button)
@@ -3178,6 +3382,9 @@ class ChartLibraryPage(QWidget):
                 action.triggered.connect(signal.emit)
                 if signal == self.batchBindRequested:
                     self._batch_bind_action = action
+                if signal == self.reportRequested:
+                    self.report_action = action
+                    action.setEnabled(False)
         self.local_tools_button.setMenu(self.local_tools_menu)
         toolbar.addWidget(self.local_tools_button)
         self.local_delete_button = QPushButton("删除选中")
@@ -3197,6 +3404,15 @@ class ChartLibraryPage(QWidget):
         self.local_search.textChanged.connect(self._apply_local_filter)
         search_row = QHBoxLayout()
         search_row.addWidget(self.local_search, 1)
+        self.rank_jump = _choice_combo()
+        self.rank_jump.setPlaceholderText("定位难度")
+        self.rank_jump.setAccessibleName("定位到指定难度的第一张谱面")
+        self.rank_jump.setToolTip("跳到当前结果中该难度的第一张谱面，不改变筛选条件")
+        self.rank_jump.setMinimumContentsLength(11)
+        self.rank_jump.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.rank_jump.activated.connect(self._jump_to_rank)
+        self.rank_jump.hide()
+        search_row.addWidget(self.rank_jump)
         self.local_filters_button = QPushButton("筛选与排序")
         self.local_filters_button.setObjectName("GhostButton")
         self.local_filters_button.setCheckable(True)
@@ -3254,6 +3470,7 @@ class ChartLibraryPage(QWidget):
         slider_layout.addWidget(self.local_difficulty_slider, 0, 0)
 
         self.local_sort_combo = _choice_combo()
+        self.local_sort_combo.setPlaceholderText("打开时间")
         self.local_sort_combo.addItem("最近更新", "recent")
         self.local_sort_combo.addItem("名称排序", "name")
         self.local_sort_combo.addItem("难度排序", "difficulty")
@@ -3268,6 +3485,7 @@ class ChartLibraryPage(QWidget):
         self.local_order_button.clicked.connect(self._toggle_local_order)
 
         self.local_random_button = QPushButton("随机抽谱")
+        self.local_random_button.setToolTip("只在筛选结果中抽取，今天抽过的谱面会降低再次出现的概率")
         self.local_random_button.setObjectName("GhostButton")
         self.local_random_button.clicked.connect(self._pick_random)
 
@@ -3316,6 +3534,18 @@ class ChartLibraryPage(QWidget):
         current_actions = self._current_actions(self.local_list)
         current_actions.addWidget(self.local_delete_button)
         layout.addLayout(current_actions)
+        self.local_list.addAction(self.personal_menu.menuAction())
+        self.local_game_action = self.local_list.addAction("在游戏中打开")
+        self.local_folder_action = self.local_list.addAction("打开所在目录")
+        self.local_publish_action = self.local_list.addAction("用这张谱面去投稿")
+        for action in (self.local_game_action, self.local_folder_action, self.local_publish_action):
+            action.triggered.connect(lambda checked=False, a=action: self._local_action(a))
+        self.local_list.selectionModel().currentChanged.connect(self._update_local_actions)
+        self.local_model.modelReset.connect(self._update_local_actions)
+        self._update_local_actions()
+        divider = QAction(self.local_list)
+        divider.setSeparator(True)
+        self.local_list.addAction(divider)
         self.local_remove_action = QAction("从谱面库移除选中", self.local_list)
         self.local_remove_action.setEnabled(False)
         self.local_remove_action.triggered.connect(self._request_delete_selected)
@@ -3333,10 +3563,14 @@ class ChartLibraryPage(QWidget):
         self.local_empty.show()
         layout.addWidget(self.local_list, 1)
         layout.addWidget(self.local_empty, 1)
+        self.local_empty_action = QPushButton("导入本地目录")
+        self.local_empty_action.setObjectName("GhostButton")
+        self.local_empty_action.clicked.connect(self._local_empty_clicked)
+        layout.addWidget(self.local_empty_action, 0, Qt.AlignmentFlag.AlignHCenter)
         return page
 
     def _make_list(self, model: ChartListModel) -> QListView:
-        view = QListView()
+        view = QListView() if model is self.online_model else _LocalChartList()
         view.setObjectName("ChartList")
         view.setModel(model)
         view.setUniformItemSizes(True)
@@ -3358,9 +3592,10 @@ class ChartLibraryPage(QWidget):
         view.addActions([detail, download])
         if model is self.online_model:
             self._online_download_action = download
+            view.setContextMenuPolicy(Qt.ContextMenuPolicy.ActionsContextMenu)
         else:
             self._local_download_action = download
-        view.setContextMenuPolicy(Qt.ContextMenuPolicy.ActionsContextMenu)
+
         def update_actions(*_: Any) -> None:
             item = view.currentIndex().data(ChartListModel.ItemRole)
             detail.setEnabled(isinstance(item, ChartItem))
@@ -3415,6 +3650,7 @@ class ChartLibraryPage(QWidget):
     def _reflow_local_filters(self) -> None:
         if not hasattr(self, "local_filters_area"):
             return
+        self._fit_personal_toolbar()
         self._reflow_local_tool_row()
         compact = self.height() < 650
         if compact != self._local_filters_compact:
@@ -3443,6 +3679,16 @@ class ChartLibraryPage(QWidget):
             extra = max(0, self.local_sort_panel.minimumSizeHint().height() - row_height)
             height_limit = min(height_limit, natural_height - extra)
         self.local_filters_area.setFixedHeight(min(natural_height, height_limit))
+
+    def _fit_personal_toolbar(self) -> None:
+        total = len(self._local_entries)
+        shown = self.local_model.rowCount()
+        full = f"显示 {shown} / {total} 个谱面" if shown != total else f"{total} 个谱面"
+        narrow = self.width() < 650 * text_scale() / 100 or text_scale() >= 150
+        self.local_count.setText(f"{shown}/{total}" if narrow else full)
+        self.local_count.setToolTip(full)
+        self.local_import_button.setText("导入" if narrow else "导入本地目录")
+        self.local_tools_button.setText("工具" if narrow else "谱面库工具")
 
     def _reflow_local_tool_row(self) -> None:
         """优先把横向空间留给难度滑块，操作控件保持完整标签宽度。"""
@@ -3559,6 +3805,7 @@ class ChartLibraryPage(QWidget):
         self._queue_action.setVisible(queue)
         self._batch_bind_action.setVisible(local and online)
         self._local_download_action.setVisible(local and online)
+        self._update_local_actions()
         self._online_download_action.setVisible(online)
         self.local_delegate.download_visible = online
         self.online_delegate.set_thumbnail_loader(self.thumbnail_loader if online else None)
@@ -3585,15 +3832,32 @@ class ChartLibraryPage(QWidget):
             settings.set("level_dir", previous)
             QMessageBox.warning(self, "无法保存下载目录", "请检查设置文件的写入权限和磁盘空间。")
 
+    def _local_mode(self, index: int) -> None:
+        if index < 2:
+            self.local_delegate.set_compact(index == 1)
+            self.local_list.scheduleDelayedItemsLayout()
+        self._switch_view(1)
+
     def _switch_view(self, index: int) -> None:
         if "online" not in self.enabled_modules:
             index = 1 if "local" in self.enabled_modules else -1
         elif "local" not in self.enabled_modules:
             index = 0
+        if index == 2:
+            index = 1
+        self.local_view_combo.setVisible(index == 1)
         self.online_button.setChecked(index == 0)
         self.local_button.setChecked(index == 1)
+        if index == 1 and self.local_view_combo.currentIndex() == 2:
+            if self.immersive is None:
+                from .immersive import ImmersiveSelector
+                self.immersive = ImmersiveSelector(self)
+                self.stack.addWidget(self.immersive)
+            index = 2
         if index >= 0:
             self.stack.setCurrentIndex(index)
+        if index == 2:
+            self.immersive.refresh()
 
     def show_tab(self, name: str) -> None:
         self._switch_view(1 if name == "local" else 0)
@@ -3634,6 +3898,71 @@ class ChartLibraryPage(QWidget):
             self.local_order_button.setText("↓ 降序")
         self._apply_local_filter()
 
+    def _update_local_actions(self) -> None:
+        item = self.local_list.currentIndex().data(ChartListModel.ItemRole)
+        local = "local" in self.enabled_modules
+        entry = item.entry if local and isinstance(item, ChartItem) else None
+        can_open = bool(entry and (entry.get("folder") or entry.get("path")))
+        self.local_game_action.setEnabled(can_open)
+        self.local_folder_action.setEnabled(can_open)
+        publish = local and {"create", "publish"} <= self.enabled_modules
+        self.local_publish_action.setVisible(publish)
+        self.local_publish_action.setEnabled(bool(publish and entry and (item.level.song or item.tuf_id)))
+
+    def _local_action(self, action: QAction) -> None:
+        item = self.local_list.currentIndex().data(ChartListModel.ItemRole)
+        if "local" not in self.enabled_modules or not isinstance(item, ChartItem) or not item.entry:
+            return
+        if action is self.local_game_action:
+            self.gameOpenRequested.emit(item)
+        elif action is self.local_folder_action:
+            self.locateRequested.emit(str(item.entry.get("path") or item.entry.get("folder") or ""))
+        elif action is self.local_publish_action and {"create", "publish"} <= self.enabled_modules:
+            self.publishRequested.emit(item.level)
+
+    def _jump_to_rank(self, pos: int) -> None:
+        row = self.rank_jump.itemData(pos)
+        if row is not None:
+            self._focus_local_row(row)
+
+    def _focus_local_row(self, row: int) -> None:
+        index = self.local_model.index(row, 0)
+        if not index.isValid():
+            return
+        self.local_list.setCurrentIndex(index)
+        self.local_list.scrollTo(index, QAbstractItemView.ScrollHint.PositionAtTop)
+        self.local_list.setFocus()
+        self.rank_jump.setCurrentIndex(-1)
+
+    def _update_rank_jump(self, items: list[ChartItem]) -> None:
+        self.rank_jump.clear()
+        if self.local_sort_combo.currentData() == "difficulty":
+            groups: dict[int, tuple[int, int]] = {}
+            for row, item in enumerate(items):
+                rank = difficulty_value(item.entry or {})
+                if rank is not None:
+                    first, count = groups.get(rank, (row, 0))
+                    groups[rank] = (first, count + 1)
+            if groups:
+                self.rank_jump.addItem("全部难度", 0)
+            for rank, (row, count) in groups.items():
+                self.rank_jump.addItem(f"{pgu_name(rank)} · {count} 首", row)
+        self.rank_jump.setCurrentIndex(-1)
+        self.rank_jump.setVisible(self.rank_jump.count() > 0)
+
+    def _local_empty_clicked(self) -> None:
+        if self._local_entries:
+            self._reset_local_filters()
+        elif "local" in self.enabled_modules:
+            self.importRequested.emit()
+
+    def _online_empty_clicked(self) -> None:
+        if self._online_failed:
+            self._emit_search()
+        else:
+            self.search_input.clear()
+            self._reset_filters()
+
     def selected_local_keys(self) -> list[str]:
         """当前多选的本地条目 key；只读取选中索引，不遍历整张列表。"""
         selection = self.local_list.selectionModel()
@@ -3666,6 +3995,7 @@ class ChartLibraryPage(QWidget):
             self.deleteManyRequested.emit(keys)
 
     def _reset_local_filters(self) -> None:
+        self.personal_filter.setCurrentIndex(0)
         self.local_search.clear()
         self.local_filter_combo.setCurrentIndex(0)
         self.local_category_combo.setCurrentIndex(0)
@@ -3681,18 +4011,14 @@ class ChartLibraryPage(QWidget):
         if not items:
             self.local_status.setText("当前筛选下没有可抽取的谱面")
             return
-        pool = items
-        if len(items) > 1 and self._last_random_key:
-            fresh = [item for item in items if self._item_key(item) != self._last_random_key]
-            pool = fresh or items
-        choice = random.choice(pool)
-        self._last_random_key = self._item_key(choice)
-        row = next(pos for pos, item in enumerate(items) if item is choice)
+        row = self._daily_pick.pick([self._item_key(item) for item in items])
+        choice = items[row]
         index = self.local_model.index(row, 0)
         self.local_list.setCurrentIndex(index)
         self.local_list.scrollTo(index, QAbstractItemView.ScrollHint.PositionAtCenter)
         difficulty = choice.level.difficulty or entry_band(choice.entry or {}) or "未评级"
         self.local_status.setText(f"随机抽到：{choice.level.song}（{difficulty}）")
+        self.local_list.setToolTip(self.local_status.text())
 
     def _on_category_filter_changed(self) -> None:
         if (
@@ -3743,7 +4069,11 @@ class ChartLibraryPage(QWidget):
     def _set_compact(self, index: int) -> None:
         compact = index == 1
         self.online_delegate.set_compact(compact)
-        self.local_delegate.set_compact(compact)
+        if self.local_view_combo.currentIndex() != 2:
+            self.local_view_combo.blockSignals(True)
+            self.local_view_combo.setCurrentIndex(index)
+            self.local_view_combo.blockSignals(False)
+            self.local_delegate.set_compact(compact)
         self.online_list.scheduleDelayedItemsLayout()
         self.local_list.scheduleDelayedItemsLayout()
 
@@ -3797,6 +4127,7 @@ class ChartLibraryPage(QWidget):
         self.online_model.clear()
         self.online_list.show()
         self.online_empty.hide()
+        self.online_empty_action.hide()
         self.more_button.hide()
         self.search_button.setEnabled(False)
         self.online_status.setText("正在查询 TUF…")
@@ -3947,21 +4278,27 @@ class ChartLibraryPage(QWidget):
         self.total_label.setText(f"{self._total:,} 条结果" if self._total else f"{count} 条")
         self.online_status.setText(f"已显示 {count} 条")
         self.more_button.setVisible(self._has_more)
+        self._online_failed = False
+        self.online_empty.setText("没有匹配的谱面，试试其他关键词或重置筛选")
+        self.online_empty_action.setText("清空搜索并重置筛选")
         self._show_empty(self.online_list, self.online_empty, count == 0)
 
     def _downloaded_ids(self) -> set[int]:
-        ids: set[int] = set()
-        for item in self.local_model.items():
-            if item.level.tuf_id:
-                ids.add(int(item.level.tuf_id))
-        return ids
+        return {int(e["tuf_id"]) for e in self._local_entries if e.get("tuf_id")}
 
-    def set_error(self, message: str) -> None:
+    def set_error(self, message: str, request_id: int | None = None) -> None:
+        if request_id not in (None, 0, self._request_id):
+            return
         self._loading = False
         self.search_button.setEnabled(True)
         self.more_button.setVisible(self._has_more and bool(self.online_model.items()))
         self.online_status.setText(message)
         self.total_label.setText("加载失败")
+        if not self.online_model.rowCount():
+            self._online_failed = True
+            self.online_empty.setText("谱面加载失败，请检查网络后重试")
+            self.online_empty_action.setText("重新加载")
+            self._show_empty(self.online_list, self.online_empty, True)
 
     def set_download_tasks(self, tasks: list[DownloadTask]) -> None:
         items = [task for task in tasks if isinstance(task, DownloadTask)]
@@ -4064,8 +4401,31 @@ class ChartLibraryPage(QWidget):
         if entry:
             self._refresh_local_item(entry)
 
-    def set_local_entries(self, entries: list[dict[str, Any]]) -> None:
+    def show_personal(self, mode: str) -> None:
+        self._reset_local_filters()
+        self.personal_filter.setCurrentIndex(max(0, self.personal_filter.findData(mode)))
+        if self.local_model.rowCount():
+            self._focus_local_row(0)
+
+    def set_local_entries(self, entries: list[dict[str, Any]], *, folders=None) -> None:
+        if self.immersive is not None:
+            self.immersive.invalidate_art()
         self._local_entries = [dict(entry) for entry in entries if isinstance(entry, dict)]
+        self._local_search_text = None
+        names = set(folders or [])
+        for entry in self._local_entries:
+            names.update(entry.get("favorite_folders", []))
+        self.personal_folders = sorted(names, key=str.casefold)
+        combo = self.personal_filter
+        previous = combo.currentData()
+        combo.blockSignals(True)
+        while combo.count() > 3:
+            combo.removeItem(combo.count() - 1)
+        for name in self.personal_folders:
+            combo.addItem("▸ " + name, "folder:" + name)
+            combo.setItemData(combo.count() - 1, name, Qt.ToolTipRole)
+        combo.setCurrentIndex(max(0, combo.findData(previous)))
+        combo.blockSignals(False)
         self._refresh_collection_filter()
         self._apply_local_filter()
 
@@ -4115,32 +4475,106 @@ class ChartLibraryPage(QWidget):
             reverse=descending,
         )
 
+    def _replace_local_items(self, items: list[ChartItem]) -> None:
+        """按稳定键保留当前行、多选和可见锚点，不把选择转给同位置的新谱。"""
+        view = self.local_list
+        selection = view.selectionModel()
+        current = view.currentIndex()
+        anchor = current
+        if not current.isValid() or not view.visualRect(current).intersects(view.viewport().rect()):
+            anchor = view.indexAt(QPoint(1, 1))
+        offset = view.visualRect(anchor).top() if anchor.isValid() else 0
+
+        def key(index: QModelIndex) -> str:
+            item = index.data(ChartListModel.ItemRole)
+            return self._item_key(item) if item else ""
+
+        anchor_key, current_key = key(anchor), key(current)
+        selected = set(self.selected_local_keys())
+        self.local_model.set_items(items)
+        if not items or not (anchor_key or current_key or selected):
+            return
+        rows = {self._item_key(item): i for i, item in enumerate(items)}
+        flags = QItemSelectionModel.SelectionFlag
+        if current_key in rows:
+            selection.setCurrentIndex(self.local_model.index(rows[current_key], 0), flags.NoUpdate)
+        restored = QItemSelection()
+        for name in selected.intersection(rows):
+            index = self.local_model.index(rows[name], 0)
+            restored.select(index, index)
+        if not restored.isEmpty():
+            selection.select(restored, flags.Select)
+        if anchor_key in rows:
+            view.doItemsLayout()
+            index = self.local_model.index(rows[anchor_key], 0)
+            bar = view.verticalScrollBar()
+            bar.setValue(bar.value() + view.visualRect(index).top() - offset)
+
+    @staticmethod
+    def _search_text(entry: dict[str, Any]) -> str:
+        fields = ("song", "artist", "charter", "difficulty")
+        return " ".join([
+            *(str(entry.get(field) or "") for field in fields),
+            entry_band(entry),
+            str(entry.get("collection") or ""),
+            str(entry.get("personal_note") or ""),
+            str(entry.get("tuf_id") or ""),
+            " ".join(map(str, entry.get("vfxers") or [])),
+            " ".join(str(tag.get("name") or "") for tag in (entry.get("tags") or [])
+                     if isinstance(tag, dict)),
+        ]).lower()
+
     def _apply_local_filter(self) -> None:
         query = self.local_search.text().strip().lower()
         mode = self.local_filter_combo.currentIndex()
         wanted_category = self.local_category_combo.currentData()
         wanted_collection = str(self.local_collection_combo.currentData() or "")
+        personal = self.personal_filter.currentData() or ""
+        self.personal_filter.setToolTip(self.personal_filter.currentText())
+        recent = personal == "recent"
+        if recent != hasattr(self, "_before_recent"):
+            self.local_sort_combo.blockSignals(True)
+            if recent:
+                self._before_recent = (self.local_sort_combo.currentIndex(), self.local_order_button.text())
+                self.local_sort_combo.setCurrentIndex(-1)
+                self.local_order_button.setText("↓ 降序")
+            else:
+                index, order = self._before_recent
+                del self._before_recent
+                self.local_sort_combo.setCurrentIndex(index)
+                self.local_order_button.setText(order)
+            self.local_sort_combo.blockSignals(False)
+            self.local_sort_combo.setEnabled(not recent)
+            self.local_order_button.setEnabled(not recent)
         low = self.local_difficulty_slider.low
         high = self.local_difficulty_slider.high
         items: list[ChartItem] = []
         pending_count = 0
-        for entry in self._local_entries:
-            level = LevelInfo.from_dict(entry)
-            if level is None:
+        if query and self._local_search_text is None:
+            self._local_search_text = [self._search_text(e) for e in self._local_entries]
+        for index, entry in enumerate(self._local_entries):
+            if not entry:
                 continue
-            tuf_id = int(level.tuf_id) if level.tuf_id else None
-            if level.tuf_id and tuf_id not in self._tuf_submitted_ids:
+            tuf_id = int(entry["tuf_id"]) if entry.get("tuf_id") else None
+            if entry.get("tuf_id") and tuf_id not in self._tuf_submitted_ids:
                 pending_count += 1
+            if query and query not in self._local_search_text[index]:
+                continue
             submitted = self._tuf_submitted_counts.get(tuf_id or 0, 0)
             matched = bool(tuf_id)
-            category = entry_category(entry)
+            if personal == "starred" and not entry.get("starred"):
+                continue
+            if personal == "recent" and not entry.get("last_opened_ns"):
+                continue
+            if personal.startswith("folder:") and personal[7:] not in entry.get("favorite_folders", []):
+                continue
             if mode == 1 and not matched:
                 continue
             if mode == 2 and matched:
                 continue
             if mode == 3 and not submitted:
                 continue
-            if wanted_category and category != wanted_category:
+            if wanted_category and entry_category(entry) != wanted_category:
                 continue
             if wanted_collection and str(entry.get("collection") or "") != wanted_collection:
                 continue
@@ -4148,22 +4582,9 @@ class ChartLibraryPage(QWidget):
                 value = difficulty_value(entry)
                 if value is None or not (low <= value <= high):
                     continue
-            if query:
-                haystack = " ".join(
-                    [
-                        level.song,
-                        level.artist,
-                        level.charter,
-                        level.difficulty,
-                        entry_band(entry),
-                        str(entry.get("collection") or ""),
-                        str(level.tuf_id or ""),
-                        " ".join(level.vfxers),
-                        " ".join(str(tag.get("name") or "") for tag in level.tags),
-                    ]
-                ).lower()
-                if query not in haystack:
-                    continue
+            level = LevelInfo.from_dict(entry)
+            if level is None:
+                continue
             items.append(
                 ChartItem(
                     level=level,
@@ -4174,21 +4595,26 @@ class ChartLibraryPage(QWidget):
                     matched=matched,
                 )
             )
-        items = self._sort_local_items(items)
-        self.local_model.set_items(items)
-        downloaded_ids = {int(item.level.tuf_id) for item in items if item.level.tuf_id}
+        if personal == "recent":
+            items.sort(key=lambda item: item.entry["last_opened_ns"], reverse=True)
+        else:
+            items = self._sort_local_items(items)
+        self._replace_local_items(items)
+        self._update_rank_jump([] if personal == "recent" else items)
+        downloaded_ids = self._downloaded_ids()
         online_items = self.online_model.items()
         for item in online_items:
             item.downloaded = bool(item.level.tuf_id and int(item.level.tuf_id) in downloaded_ids)
         if online_items:
-            self.online_model.set_items(online_items)
+            self.online_model.dataChanged.emit(self.online_model.index(0), self.online_model.index(len(online_items) - 1), [])
         self.online_list.viewport().update()
         total = len(self._local_entries)
-        self.local_count.setText(
-            f"显示 {len(items)} / {total} 个谱面" if len(items) != total else f"{total} 个谱面"
-        )
+        self._fit_personal_toolbar()
         self.local_empty.setText("谱面库还是空的" if not total else "没有匹配的本地谱面")
+        self.local_empty_action.setText("重置筛选" if total else "导入本地目录")
         self._show_empty(self.local_list, self.local_empty, not items)
+        if self.immersive is not None:
+            self.immersive.refresh()
         self._update_delete_button()
         self._update_queue_button(pending_count)
 
@@ -4207,7 +4633,7 @@ class ChartLibraryPage(QWidget):
         for item in online_items:
             item.submitted = tuf_counts.get(int(item.level.tuf_id or 0), 0)
         if online_items:
-            self.online_model.set_items(online_items)
+            self.online_model.dataChanged.emit(self.online_model.index(0), self.online_model.index(len(online_items) - 1), [])
 
     def records_for(self, tuf_id: int | None) -> list[dict[str, Any]]:
         if not tuf_id:
@@ -4231,12 +4657,17 @@ class ChartLibraryPage(QWidget):
             same_tuf = level.tuf_id and current.get("tuf_id") == level.tuf_id
             if same_key or same_tuf:
                 self._local_entries[index] = dict(entry)
+                if self._local_search_text is not None:
+                    self._local_search_text[index] = self._search_text(entry)
                 break
         else:
             self._local_entries.insert(0, dict(entry))
+            if self._local_search_text is not None:
+                self._local_search_text.insert(0, self._search_text(entry))
         self._apply_local_filter()
 
-    @staticmethod
-    def _show_empty(view: QListView, label: QLabel, empty: bool) -> None:
+    def _show_empty(self, view: QListView, label: QLabel, empty: bool) -> None:
         view.setVisible(not empty)
         label.setVisible(empty)
+        action = self.local_empty_action if view is self.local_list else self.online_empty_action
+        action.setVisible(empty)

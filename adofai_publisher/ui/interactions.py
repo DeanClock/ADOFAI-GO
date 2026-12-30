@@ -20,7 +20,7 @@ import os
 import tempfile
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, QPointF, QRect, QStandardPaths, Qt
+from PySide6.QtCore import QEasingCurve, QEvent, QObject, QPointF, QPropertyAnimation, QRect, QStandardPaths, Qt
 from PySide6.QtGui import QColor, QPainter, QPen, QPixmap, QPolygonF, QWheelEvent
 from PySide6.QtWidgets import (
     QAbstractButton,
@@ -30,7 +30,10 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDial,
+    QDialog,
+    QMenu,
     QRadioButton,
+    QScrollArea,
     QSlider,
     QStyle,
     QStyleOptionButton,
@@ -39,6 +42,7 @@ from PySide6.QtWidgets import (
 )
 
 from .theme import active_palette, theme_bus
+from .motion import HOVER_MS, POPUP_MS
 
 try:  # PySide 自带，用于判断包装对象是否已被删除
     from shiboken6 import isValid as _is_valid
@@ -192,6 +196,38 @@ def set_tone(widget: QWidget, tone: str | None) -> None:
     repolish(widget)
 
 
+def reveal_control(area: QScrollArea, target: QWidget, margin: int = 12) -> None:
+    """按控件外框定位，避免输入法光标可见时 Qt 仍裁掉下边缘。"""
+    bar = area.verticalScrollBar()
+    top = target.mapTo(area.viewport(), target.rect().topLeft()).y()
+    height = area.viewport().height()
+    if top < margin or target.height() + 2 * margin > height:
+        bar.setValue(bar.value() + top - margin)
+    elif top + target.height() + margin > height:
+        bar.setValue(bar.value() + top + target.height() + margin - height)
+
+
+class _PopupFade(QPropertyAnimation):
+    """仅改变窗口透明度，不延迟菜单的键盘、焦点或点击事件。"""
+
+    def __init__(self, popup: QWidget):
+        super().__init__(popup, b"windowOpacity", popup)
+        self.setDuration(HOVER_MS if isinstance(popup, QMenu) else POPUP_MS)
+        self.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.setStartValue(0.72)
+        self.setEndValue(1.0)
+        theme_bus().changed.connect(self._appearance_changed)
+
+    def finish_now(self):
+        if self.state() == self.State.Running:
+            self.stop()
+            self.targetObject().setWindowOpacity(1.0)
+
+    def _appearance_changed(self, _theme):
+        if not animations_enabled():
+            self.finish_now()
+
+
 class PointerCursorFilter(QObject):
     """全局交互过滤器：手型光标 + 复选框勾选纹理 + 滚轮防误操作。
 
@@ -206,8 +242,28 @@ class PointerCursorFilter(QObject):
         if QApplication.closingDown():
             return False
         etype = event.type()
+        if etype in (QEvent.Type.Show, QEvent.Type.Hide) and isinstance(obj, (QMenu, QDialog)):
+            fade = getattr(obj, "_stellar_fade", None)
+            if etype == QEvent.Type.Hide:
+                if fade is not None:
+                    fade.finish_now()
+            elif (obj.isWindow() and animations_enabled() and obj.windowOpacity() == 1.0
+                  and (isinstance(obj, QMenu) or obj.objectName() in {
+                      "ChartDetailDialog", "ScanReportDialog", "SubmissionQueueDialog"})):
+                if fade is None:
+                    fade = obj._stellar_fade = _PopupFade(obj)
+                fade.start()
         if etype == QEvent.Type.Wheel and isinstance(obj, WHEEL_GUARD_TYPES):
             return self.guard_wheel(obj, event)  # type: ignore[arg-type]
+        if (etype == QEvent.Type.FocusIn and isinstance(obj, QWidget)
+                and event.reason() in (Qt.TabFocusReason, Qt.BacktabFocusReason)):
+            # 只揭示键盘焦点所在的滚动容器，不抢其他列表的浏览位置。
+            parent = obj.parentWidget()
+            while parent is not None:
+                if isinstance(parent, QScrollArea) and parent.widget() is not None:
+                    if parent.widget().isAncestorOf(obj):
+                        reveal_control(parent, obj)
+                parent = parent.parentWidget()
         if etype in (QEvent.Type.Show, QEvent.Type.Polish, QEvent.Type.EnabledChange):
             # Polish 是控件构造完成后第一个能拿到正确类型的信号（ChildAdded
             # 里的子对象还是半构造状态，不能判别类型也不能延迟捕获）。
