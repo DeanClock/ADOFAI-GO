@@ -4,6 +4,7 @@ from PySide6.QtGui import QContextMenuEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMenu
 
+from adofai_publisher.download_tasks import DownloadTask
 from adofai_publisher.ui.chart_library import ChartLibraryPage
 from adofai_publisher.ui.theme import apply_appearance
 
@@ -116,6 +117,74 @@ def test_local_refresh_is_not_an_online_model_reset(page):
     assert view.currentIndex().row() == 41
     assert view.verticalScrollBar().value() == before
     assert not page.online_model.item_at(54).downloaded
+
+
+def _click_download(view):
+    index = view.model().index(0, 0)
+    item = view.model().item_at(0)
+    button, _ = view.itemDelegate()._action_rects(view.visualRect(index), item)
+    assert button.isValid() and view.viewport().rect().contains(button.center())
+    QTest.mouseClick(view.viewport(), Qt.LeftButton, Qt.NoModifier, button.center())
+
+
+def test_downloaded_online_card_does_not_download_again(page):
+    """#7：下载结束后，原按钮位置不能再次入队，也不能误开详情。"""
+    page.show_tab("online")
+    entry = dict(entries()[0], tuf_id=55)
+    page.set_page({"items": [entry]})
+    view = page.online_list
+    index = page.online_model.index(0, 0)
+    view.setCurrentIndex(index)
+    QApplication.processEvents()
+    item = page.online_model.item_at(0)
+    clicks, downloads, details = [], [], []
+    page.online_delegate.downloadClicked.connect(clicks.append)
+    page.downloadRequested.connect(downloads.append)
+    page.detailRequested.connect(details.append)
+
+    _click_download(view)
+    assert clicks == [item] and downloads == [item.level]
+    page.mark_downloaded(55, entry["path"], entry)
+    assert item.downloaded and not page._online_download_action.isEnabled()
+    for _ in range(3):
+        _click_download(view)
+    page._on_download(item)  # 即使绕过委托，页面也不能再发下载请求。
+    assert clicks == [item] and downloads == [item.level]
+    assert not details
+
+    _, detail = page.online_delegate._action_rects(view.visualRect(index), item)
+    QTest.mouseClick(view.viewport(), Qt.LeftButton, Qt.NoModifier, detail.center())
+    assert details == [item]
+    page.set_local_entries([])
+    QApplication.processEvents()
+    _click_download(view)
+    assert downloads == [item.level, item.level]
+
+
+def test_queued_card_does_not_emit_another_click(page):
+    page.show_tab("online")
+    page.set_page({"items": [{"song": "Pending", "tuf_id": 55}]})
+    item = page.online_model.item_at(0)
+    page.set_download_tasks([DownloadTask(item.level)])
+    QApplication.processEvents()
+    clicks = []
+    page.online_delegate.downloadClicked.connect(clicks.append)
+    _click_download(page.online_list)
+    assert not clicks
+    page.set_download_tasks([])
+    QApplication.processEvents()
+    _click_download(page.online_list)
+    assert clicks == [item]
+
+
+def test_local_card_still_allows_explicit_redownload(page):
+    entry = dict(entries()[0], tuf_id=55)
+    page.set_local_entries([entry])
+    QApplication.processEvents()
+    redownloads = []
+    page.redownloadRequested.connect(redownloads.append)
+    _click_download(page.local_list)
+    assert redownloads == [entry]
 
 
 def test_no_repeat_after_return_and_single_candidate(page):

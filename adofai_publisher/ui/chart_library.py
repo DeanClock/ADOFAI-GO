@@ -280,6 +280,11 @@ class ChartItem:
         return self.level.tuf_id
 
     @property
+    def can_download(self) -> bool:
+        """在线卡片的「已下载」只显示状态；本地卡片允许主动重新下载。"""
+        return bool(self.tuf_id) and (self.source == "local" or not self.downloaded)
+
+    @property
     def local_path(self) -> str:
         if self.entry:
             return str(self.entry.get("path") or "")
@@ -446,6 +451,15 @@ class ChartCardDelegate(QStyledItemDelegate):
             return QRect(), download
         detail = QRect(download.left() - 62, download.top(), 54, btn_h)
         return download, detail
+
+    def _download_button_state(self, item: ChartItem) -> tuple[str, bool]:
+        if not item.tuf_id:
+            return "无编号", False
+        if item.tuf_id in self.downloading_ids:
+            return "下载中…", False
+        if not item.can_download:
+            return "已下载", False
+        return ("重新下载" if item.source == "local" else "下载"), True
 
     @staticmethod
     def badge_text(item: ChartItem) -> str:
@@ -712,12 +726,7 @@ class ChartCardDelegate(QStyledItemDelegate):
 
         if self.actions_visible:
             if self.download_visible:
-                can_download = bool(level.tuf_id)
-                download_text = "下载中…" if level.tuf_id in self.downloading_ids else (
-                    "已下载" if item.downloaded else ("重新下载" if item.source == "local" else "下载")
-                )
-                if not can_download:
-                    download_text = "无编号"
+                download_text, can_download = self._download_button_state(item)
                 self._draw_button(
                     painter,
                     download_rect,
@@ -899,7 +908,9 @@ class ChartCardDelegate(QStyledItemDelegate):
         point = event.position().toPoint()  # type: ignore[attr-defined]
         download_rect, detail_rect = self._action_rects(option.rect, item)
         if download_rect.contains(point) and item.level.tuf_id:
-            self.downloadClicked.emit(item)
+            _, enabled = self._download_button_state(item)
+            if enabled:
+                self.downloadClicked.emit(item)
             return True
         # 单击卡片主体交还给视图处理选中，Ctrl / Shift 多选才不会被吞掉；
         # 详情只走「详情」按钮和双击两个入口。
@@ -3599,8 +3610,7 @@ class ChartLibraryPage(QWidget):
         def update_actions(*_: Any) -> None:
             item = view.currentIndex().data(ChartListModel.ItemRole)
             detail.setEnabled(isinstance(item, ChartItem))
-            download.setEnabled(isinstance(item, ChartItem) and bool(item.tuf_id)
-                                and (item.source == "local" or not item.downloaded))
+            download.setEnabled(isinstance(item, ChartItem) and item.can_download)
             download.setText("重新下载谱面…" if isinstance(item, ChartItem)
                              and item.source == "local" else "下载谱面…")
         view.selectionModel().currentChanged.connect(update_actions)
@@ -3877,7 +3887,7 @@ class ChartLibraryPage(QWidget):
             self._emit_detail(item)
             return
         delegate = self.local_delegate if item.source == "local" else self.online_delegate
-        if int(item.level.tuf_id) in delegate.downloading_ids:
+        if not item.can_download or int(item.level.tuf_id) in delegate.downloading_ids:
             return
         if item.source == "local" and item.entry:
             self.redownloadRequested.emit(item.entry)
